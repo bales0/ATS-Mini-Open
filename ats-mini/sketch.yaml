@@ -1,0 +1,65 @@
+profiles:
+  esp32s3-ospi:
+    # If you change this line, change it in build.yml as well
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=8M,PSRAM=opi,CPUFreq=80,USBMode=hwcdc,FlashMode=qio,PartitionScheme=custom,DebugLevel=none
+    platforms:
+      - platform: esp32:esp32 (3.3.13)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    libraries:
+      - PU2CLR SI4735 (2.1.8)
+      - LovyanGFX (1.3.0)
+      - Async TCP (3.6.1)
+      - ESP Async WebServer (3.12.1)
+
+  esp32s3-qspi:
+    # If you change this line, change it in build.yml as well
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=8M,PSRAM=enabled,CPUFreq=80,USBMode=hwcdc,FlashMode=qio,PartitionScheme=custom,DebugLevel=none
+    platforms:
+      - platform: esp32:esp32 (3.3.13)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    libraries:
+      - PU2CLR SI4735 (2.1.8)
+      - LovyanGFX (1.3.0)
+      - Async TCP (3.6.1)
+      - ESP Async WebServer (3.12.1)
+
+  open-n16r8:
+    # Keep the upstream 8 MiB partition layout on the 16 MiB flash.
+    # Keep the FQBN in build.yml in sync.
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,CPUFreq=80,USBMode=hwcdc,FlashMode=qio,PartitionScheme=custom,DebugLevel=none
+    platforms:
+      - platform: esp32:esp32 (3.3.13)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    libraries:
+      - PU2CLR SI4735 (2.1.8)
+      - LovyanGFX (1.3.0)
+      - Async TCP (3.6.1)
+      - ESP Async WebServer (3.12.1)
+
+  adc1-n8r2:
+    notes: Use scripts/firmware.ps1 or add compiler.cpp.extra_flags=-DATS_ADC1_MOD.
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=8M,PSRAM=enabled,CPUFreq=80,USBMode=hwcdc,FlashMode=qio,PartitionScheme=custom,DebugLevel=none
+    platforms:
+      - platform: esp32:esp32 (3.3.13)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    libraries:
+      - PU2CLR SI4735 (2.1.8)
+      - LovyanGFX (1.3.0)
+      - Async TCP (3.6.1)
+      - ESP Async WebServer (3.12.1)
+      - dir: ../dsp/AtsOpenDsp
+
+  adc1-n16r8:
+    notes: Use scripts/firmware.ps1 or add compiler.cpp.extra_flags=-DATS_ADC1_MOD.
+    fqbn: esp32:esp32:esp32s3:CDCOnBoot=cdc,FlashSize=16M,PSRAM=opi,CPUFreq=80,USBMode=hwcdc,FlashMode=qio,PartitionScheme=custom,DebugLevel=none
+    platforms:
+      - platform: esp32:esp32 (3.3.13)
+        platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+    libraries:
+      - PU2CLR SI4735 (2.1.8)
+      - LovyanGFX (1.3.0)
+      - Async TCP (3.6.1)
+      - ESP Async WebServer (3.12.1)
+      - dir: ../dsp/AtsOpenDsp
+
+default_profile: esp32s3-ospi

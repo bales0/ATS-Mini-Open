@@ -1,0 +1,7 @@
+#include "../../../third_party/ft8_lib/common/monitor.c"
+#include "../../../third_party/ft8_lib/ft8/constants.c"
+#include "../../../third_party/ft8_lib/ft8/crc.c"
+#include "../../../third_party/ft8_lib/ft8/decode.c"
+#include "../../../third_party/ft8_lib/ft8/ldpc.c"
+#include "../../../third_party/ft8_lib/ft8/message.c"
+#include "../../../third_party/ft8_lib/ft8/text.c"

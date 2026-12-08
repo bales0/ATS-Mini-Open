@@ -1,0 +1,428 @@
+#ifdef ATS_ADC1_MOD
+
+#include <Arduino.h>
+#include <AtsOpenDsp.h>
+#include <algorithm>
+#include <memory>
+#include <new>
+#include "Common.h"
+#include "Digital.h"
+#include "DigitalEngine.h"
+#include "Menu.h"
+#include "Themes.h"
+#include "Utils.h"
+
+namespace {
+
+using digital::Mode;
+using digital::State;
+digital::Config settings;
+bool czech = false;
+bool setupMenu = false;
+bool editing = false;
+bool monochrome = false;
+int option = 0;
+int row = 0;
+unsigned rfDepth = 0;
+
+constexpr int LastField = 19;
+constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
+constexpr int ChartX = 8;
+constexpr int ChartY = 37;
+constexpr int ChartWidth = digital::SpectrumBins * 2;
+
+const char *tr(const char *en, const char *cs) { return czech ? cs : en; }
+
+const char *modeName(Mode mode) {
+  switch(mode) {
+    case Mode::Spectrum: return tr("Spectrum", "Spektrum");
+    case Mode::Ft8: return "FT8";
+    case Mode::Ft4: return "FT4";
+    case Mode::Ft2: return "FT2";
+    case Mode::Cw: return "CW";
+    case Mode::Rtty: return "RTTY";
+    case Mode::RttyDwd: return "RTTY DWD";
+    case Mode::Navtex: return "NAVTEX";
+    case Mode::Psk31: return "PSK31";
+    case Mode::Sstv: return "SSTV";
+    case Mode::Wefax: return "WEFAX";
+    case Mode::Back: return tr("Back", "Zpet");
+  }
+  return "";
+}
+
+const char *stateName(State state) {
+  switch(state) {
+    case State::Idle: return tr("Ready", "Pripraveno");
+    case State::Starting: return tr("Starting ADC", "Start ADC");
+    case State::Receiving: return tr("Receiving", "Prijem");
+    case State::WaitingUtc: return tr("Set UTC / Wi-Fi time", "Nastavte cas UTC");
+    case State::WaitingSlot: return tr("Waiting for FT slot", "Cekam na FT slot");
+    case State::Gap: return tr("Audio gap", "Vypadek audia");
+    case State::Busy: return tr("Decoder backlog", "Dekoder nestiha");
+    case State::Error: return tr("ADC/DSP error", "Chyba ADC/DSP");
+  }
+  return "";
+}
+
+void drawText(const char *text, int x, int y, const lgfx::IFont *font = FONT_SMALL) {
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(TFT_WHITE, TH.bg);
+  spr.drawString(text, x, y, font);
+}
+
+const char *fieldName(int index) {
+  switch(index) {
+    case 0: return tr("Language", "Jazyk");
+    case 1: return tr("CW tone", "Ton CW");
+    case 2: return tr("CW speed", "Rychlost CW");
+    case 3: return tr("PSK tone", "Ton PSK");
+    case 4: return "RTTY mark";
+    case 5: return tr("RTTY baud", "RTTY rychlost");
+    case 6: return tr("RTTY polarity", "RTTY polarita");
+    case 7: return tr("RTTY shift", "RTTY zdvih");
+    case 8: return "RTTY AFC";
+    case 9: return tr("Waterfall palette", "Paleta waterfallu");
+    case 10: return tr("Waterfall rate", "Rychlost waterfallu");
+    case 11: return tr("Waterfall range", "Rozsah waterfallu");
+    case 12: return tr("NAVTEX mark", "Ton NAVTEX");
+    case 13: return tr("NAVTEX polarity", "NAVTEX polarita");
+    case 14: return tr("NAVTEX station", "NAVTEX stanice");
+    case 15: return tr("NAVTEX subject", "NAVTEX typ");
+    case 16: return tr("WEFAX line rate", "WEFAX radky/min");
+    case 17: return tr("WEFAX start", "WEFAX zacatek");
+    case 18: return tr("WEFAX polarity", "WEFAX polarita");
+    case 19: return tr("WEFAX slant", "WEFAX sklon");
+  }
+  return "";
+}
+
+void fieldValue(int index, char *out, size_t size) {
+  constexpr const char *bauds[] = {"45.45", "50", "75", "100"};
+  switch(index) {
+    case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
+    case 1: if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone); else snprintf(out, size, "Auto"); break;
+    case 2: if(settings.cwWpm) snprintf(out, size, "%u WPM", settings.cwWpm); else snprintf(out, size, "Auto"); break;
+    case 3: snprintf(out, size, "%u Hz", settings.pskTone); break;
+    case 4: snprintf(out, size, "%u Hz", settings.mark); break;
+    case 5: snprintf(out, size, "%s Bd", bauds[settings.baud]); break;
+    case 6: snprintf(out, size, "%s", settings.reverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
+    case 7: snprintf(out, size, "%u Hz", settings.shift); break;
+    case 8: snprintf(out, size, "%u Hz", settings.afc); break;
+    case 9: snprintf(out, size, "%s", monochrome ? tr("Gray", "Seda") : tr("Color", "Barva")); break;
+    case 10: snprintf(out, size, "%u / s", settings.waterfallRate); break;
+    case 11: snprintf(out, size, "%u dB", settings.waterfallRange); break;
+    case 12: snprintf(out, size, "%u Hz", settings.navtexMark); break;
+    case 13:
+      snprintf(out, size, "%s", settings.navtexReverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni"));
+      break;
+    case 14:
+    case 15: {
+      const char filter = index == 14 ? settings.navtexStation : settings.navtexSubject;
+      if(filter) snprintf(out, size, "%c", filter);
+      else snprintf(out, size, "%s", tr("All", "Vse"));
+      break;
+    }
+    case 16: snprintf(out, size, "%u LPM", settings.faxLpm); break;
+    case 17: snprintf(out, size, "%s", settings.faxAutoPhase ? tr("Phasing", "Fazovani") : tr("Manual", "Rucne")); break;
+    case 18: snprintf(out, size, "%s", settings.faxReverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
+    case 19: snprintf(out, size, "%+.1f px", settings.faxSlant * 0.1); break;
+  }
+}
+
+void adjust(int amount) {
+  switch(option) {
+    case 0: czech = !czech; break;
+    case 1: {
+      const int selection = settings.cwTone ? (settings.cwTone - 300) / 10 + 1 : 0;
+      const int next = std::clamp(selection + amount, 0, 91);
+      settings.cwTone = next ? 300 + 10 * (next - 1) : 0;
+      break;
+    }
+    case 2: {
+      const int selection = settings.cwWpm ? settings.cwWpm - 5 : 0;
+      const int next = std::clamp(selection + amount, 0, 55);
+      settings.cwWpm = next ? next + 5 : 0;
+      break;
+    }
+    case 3: settings.pskTone = std::clamp(settings.pskTone + 10 * amount, 300, 2900); break;
+    case 4: settings.mark = std::clamp(settings.mark + 5 * amount, 300, 3000 - int(settings.shift)); break;
+    case 5: settings.baud = std::clamp(settings.baud + amount, 0, 3); break;
+    case 6: settings.reverse = !settings.reverse; break;
+    case 7: settings.shift = std::clamp(settings.shift + 5 * amount, 70, std::min(850, 3000 - int(settings.mark))); break;
+    case 8: settings.afc = std::clamp(settings.afc + 5 * amount, 0, 100); break;
+    case 9: monochrome = !monochrome; break;
+    case 10: settings.waterfallRate = std::clamp(settings.waterfallRate + amount, 4, 12); break;
+    case 11: settings.waterfallRange = std::clamp(settings.waterfallRange + 5 * amount, 50, 100); break;
+    case 12: settings.navtexMark = std::clamp(settings.navtexMark + 5 * amount, 300, 2900); break;
+    case 13: settings.navtexReverse = !settings.navtexReverse; break;
+    case 14:
+    case 15: {
+      char &filter = option == 14 ? settings.navtexStation : settings.navtexSubject;
+      const int letter = filter ? filter - 'A' + 1 : 0;
+      const int next = std::clamp(letter + amount, 0, 26);
+      filter = next ? 'A' + next - 1 : '\0';
+      break;
+    }
+    case 16: {
+      const auto index = std::find(faxRates, faxRates + 6, settings.faxLpm) - faxRates;
+      settings.faxLpm = faxRates[std::clamp(int(index) + amount, 0, 5)];
+      break;
+    }
+    case 17: settings.faxAutoPhase = !settings.faxAutoPhase; break;
+    case 18: settings.faxReverse = !settings.faxReverse; break;
+    case 19: settings.faxSlant = std::clamp(settings.faxSlant + amount, -40, 40); break;
+  }
+}
+
+uint16_t intensity(uint8_t value) {
+  if(monochrome) return spr.color565(value, value, value);
+  return spr.color565(value > 128 ? (value - 128) * 2 : 0, value, value < 128 ? value * 2 : 255);
+}
+
+const digital::Result &historyAt(const digital::Snapshot &snapshot, int position) {
+  return snapshot.history[(snapshot.head + digital::HistoryRows - 1 - position) % digital::HistoryRows];
+}
+
+void drawResults(const digital::Snapshot &data) {
+  if(!data.count || settings.mode != data.mode) return;
+  const bool ft = digital::isFt(data.mode);
+  const int selected = std::min(row, int(data.count) - 1);
+  const auto &active = historyAt(data, selected);
+  char meta[65];
+  if(ft) {
+    const time_t stamp = active.utcUs / 1000000;
+    tm utc{};
+    gmtime_r(&stamp, &utc);
+    char snr[16] = "SNR --";
+    if(isfinite(active.snrDb)) snprintf(snr, sizeof(snr), "SNR~%+.0f", active.snrDb);
+    snprintf(meta, sizeof(meta), "%02d:%02d:%02dZ %.0f Hz DT~%+.2fs %s", utc.tm_hour, utc.tm_min,
+             utc.tm_sec, active.hz, active.dt, snr);
+  } else {
+    snprintf(meta, sizeof(meta), "%.0f Hz  %.2f %s", active.hz, active.metric, data.mode == Mode::Cw ? "WPM" : "Bd");
+  }
+  drawText(meta, ChartX, 107, FONT_DEFAULT);
+  for(int i = 0; i < 3 && selected + i < data.count; ++i) {
+    const auto &entry = historyAt(data, selected + i);
+    char line[51];
+    snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
+    drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
+  }
+  if(active.hz >= 0 && active.hz < 3000) {
+    const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
+    spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
+  }
+}
+
+void drawImage(const digital::Snapshot &data) {
+  constexpr int ImageY = 26;
+  constexpr int InfoX = ChartX + digital::ImagePreviewWidth + 10;
+  constexpr unsigned PreviewRows = 128;
+  const bool fax = settings.mode == Mode::Wefax;
+  const auto image = digital::imageInfo(settings.mode);
+  const bool active = digitalRunning();
+  const bool currentFrame = image.limit != 0;
+  char line[52];
+  if(currentFrame) {
+    lgfx::rgb565_t pixels[digital::ImagePreviewWidth];
+    uint16_t colors[digital::ImagePreviewWidth];
+    const unsigned start = fax && image.rows > PreviewRows * 2 ? image.rows - PreviewRows * 2 : 0;
+    for(unsigned y = 0; y < PreviewRows && start + y * 2 < image.rows; ++y) {
+      if(!digital::imagePreviewRow(settings.mode, image.serial, start + y * 2, colors)) break;
+      for(unsigned x = 0; x < digital::ImagePreviewWidth; ++x) pixels[x] = colors[x];
+      spr.pushImage(ChartX, ImageY + y, digital::ImagePreviewWidth, 1, pixels);
+    }
+    if(fax) snprintf(line, sizeof(line), "WEFAX  %u LPM", settings.faxLpm);
+    else snprintf(line, sizeof(line), "%s  VIS %u", ats::sstvName(image.vis), image.vis);
+    drawText(line, InfoX, ImageY);
+    snprintf(line, sizeof(line), "%u / %u", image.rows, image.limit);
+    drawText(line, InfoX, ImageY + 22);
+    if(image.complete) drawText(fax ? "BMP: /wefax.bmp" : "BMP: /sstv.bmp", InfoX, ImageY + 43, FONT_DEFAULT);
+    else if(image.interrupted) drawText(tr("Image interrupted", "Snimek prerusen"), InfoX, ImageY + 43, FONT_DEFAULT);
+  } else {
+    const char *waiting = fax ? (settings.faxAutoPhase ? tr("Waiting for phasing", "Cekam na fazovani")
+                                                     : tr("Starting WEFAX", "Spoustim WEFAX"))
+                              : tr("Waiting for VIS", "Cekam na VIS");
+    const char *status = data.state == State::Error && data.mode == settings.mode ? stateName(data.state) :
+                         active ? waiting : tr("Click to start", "Kliknutim spustit");
+    drawText(status, ChartX, ImageY + 11);
+  }
+  if(active) {
+    snprintf(line, sizeof(line), "%.0f dBFS   %s %lu", data.rmsDbfs, tr("gaps", "mezery"),
+             (unsigned long)data.gaps);
+    drawText(line, InfoX, ImageY + 65, FONT_DEFAULT);
+    drawText(fax ? tr("Click: save and stop   Short: mute", "Klik: ulozit a stop   Kratky: ztlumit")
+                 : tr("Click: stop   Short: mute", "Klik: stop   Kratky: ztlumit"), ChartX, 160, FONT_DEFAULT);
+  } else {
+    drawText(tr("Turn: mode   Click: start", "Otocit: rezim   Klik: start"), ChartX, 160, FONT_DEFAULT);
+  }
+}
+
+void drawSetup() {
+  char line[56];
+  const int first = std::clamp(option - 4, 0, LastField - 6);
+  for(int i = first; i <= first + 6; ++i) {
+    char value[22];
+    fieldValue(i, value, sizeof(value));
+    snprintf(line, sizeof(line), "%c %-21s %s", i == option ? (editing ? '*' : '>') : ' ',
+             fieldName(i), value);
+    drawText(line, ChartX, 30 + (i - first) * 16);
+  }
+  drawText(tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
+}
+
+} // namespace
+
+bool digitalRunning() { return digital::running(); }
+void digitalDiscontinuity() { digital::invalidate(); }
+void digitalSetRfBusy(bool busy) {
+  if(busy) ++rfDepth;
+  else if(rfDepth) --rfDepth;
+  digital::setRfBusy(rfDepth != 0);
+}
+
+void digitalStop() {
+  digital::stop();
+  receiverCaptureAudio(false);
+}
+
+bool digitalTick() {
+  if(!usesAdc1Audio()) return false;
+  if(currentCmd != CMD_DIGITAL && digitalRunning()) digitalStop();
+  digital::poll(clockAvailable());
+  if(!digitalRunning()) receiverCaptureAudio(false);
+  static uint32_t lastDraw;
+  if(currentCmd != CMD_DIGITAL || millis() - lastDraw < 180) return false;
+  lastDraw = millis();
+  return true;
+}
+
+void digitalRotate(int16_t amount) {
+  if(digitalRunning()) {
+    if(!digital::isImage(settings.mode)) row = std::clamp(row + amount, 0, digital::HistoryRows - 1);
+  } else if(setupMenu && editing) adjust(amount);
+  else if(setupMenu) option = std::clamp(option + amount, 0, LastField);
+  else {
+    const int modes = int(Mode::Back) + 1;
+    settings.mode = Mode(((int(settings.mode) + amount) % modes + modes) % modes);
+  }
+}
+
+bool digitalClick(bool shortPress) {
+  if(!usesAdc1Audio()) return false;
+  if(digitalRunning()) {
+    if(shortPress) muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN));
+    else {
+      if(settings.mode == Mode::Wefax) digital::finishWefax();
+      digitalStop();
+    }
+  } else if(setupMenu) {
+    if(shortPress) setupMenu = editing = false;
+    else editing = !editing;
+  } else if(shortPress) setupMenu = true;
+  else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
+  else if(!rfDepth) {
+    row = 0;
+    if(digital::start(settings)) receiverCaptureAudio(true);
+  }
+  return true;
+}
+
+void digitalDraw() {
+  static digital::Snapshot data;
+  digital::snapshot(data);
+  char line[65];
+  snprintf(line, sizeof(line), "ADC1 Audio / %s", modeName(settings.mode));
+  drawText(line, ChartX, 3);
+  snprintf(line, sizeof(line), "%lu Hz %s", (unsigned long)currentFrequency, bandModeDesc[currentMode]);
+  drawText(line, 204, 6, FONT_DEFAULT);
+  if(setupMenu) { drawSetup(); return; }
+  if(digital::isImage(settings.mode)) { drawImage(data); return; }
+
+  if(!digitalRunning()) {
+    drawText(tr("Turn to select decoder or Back", "Otacenim vyberte dekoder nebo Zpet"), ChartX, 39);
+    drawText(tr("Click: start   Short: settings", "Klik: start   Kratky: nastaveni"), ChartX, 61);
+    if(rfDepth) drawText(tr("Radio setup incomplete", "Nedokoncene nastaveni prijimace"), ChartX, 86);
+    else if(data.state == State::Error) drawText(stateName(data.state), ChartX, 86);
+    drawResults(data);
+    return;
+  }
+
+  const bool quiet = volume == 0 || muteOn(MUTE_MAIN) || muteOn(MUTE_SQUELCH);
+  const bool ft = digital::isFt(settings.mode);
+  const char *clockLabel = ft && clockAvailable() ? (ntpIsAvailable() ? "NTP" : "UTC~") : "";
+  snprintf(line, sizeof(line), "%s  %s  %s", stateName(data.state), clockLabel, quiet ? tr("listen off", "poslech vyp") : "");
+  drawText(line, ChartX, 22, FONT_DEFAULT);
+  for(int i = 0; i < digital::SpectrumBins; ++i) {
+    const uint8_t level = data.waterfall[0][i];
+    if(level) spr.drawFastVLine(ChartX + 2 * i, ChartY + 19 - level * 19 / 255, 1 + level * 19 / 255, TFT_CYAN);
+  }
+  for(int y = 0; y < digital::SpectrumRows; ++y) {
+    for(int x = 0; x < digital::SpectrumBins; ++x) {
+      const uint8_t level = data.waterfall[y][x];
+      if(level) spr.drawFastHLine(ChartX + 2 * x, ChartY + 22 + y, 2, intensity(level));
+    }
+  }
+  spr.drawFastHLine(ChartX, ChartY + 44, ChartWidth, TFT_DARKGREY);
+  for(int hz = 0; hz <= 3000; hz += 1000) {
+    const int x = ChartX + hz * 2 / digital::SpectrumBinHz;
+    snprintf(line, sizeof(line), "%d", hz);
+    drawText(line, x, ChartY + 46, FONT_DEFAULT);
+  }
+  snprintf(line, sizeof(line), "%s %lu  %s %lu  %s %u", tr("gaps", "mezery"), (unsigned long)data.gaps,
+           tr("skipped", "preskoceno"), (unsigned long)data.skipped, tr("rail", "limit"), data.rail);
+  drawText(line, ChartX, 96, FONT_DEFAULT);
+  snprintf(line, sizeof(line), "%.0f dBFS", data.rmsDbfs);
+  drawText(line, 275, 48, FONT_DEFAULT);
+  if(data.maxDecodeUs) {
+    snprintf(line, sizeof(line), "%.2f s", data.maxDecodeUs / 1e6);
+    drawText(line, 275, 58, FONT_DEFAULT);
+  }
+  if(data.adcStackFree) {
+    snprintf(line, sizeof(line), "A %lu B", (unsigned long)data.adcStackFree);
+    drawText(line, 270, 69, FONT_DEFAULT);
+  }
+  if(data.decoderStackFree) {
+    snprintf(line, sizeof(line), "D %lu B", (unsigned long)data.decoderStackFree);
+    drawText(line, 270, 79, FONT_DEFAULT);
+  }
+  drawResults(data);
+  drawText(tr("Click: stop   Short: mute   Hold+turn: volume", "Klik: stop   Kratky: ztlumit   Drzet+otocit: hlasitost"), ChartX, 155, FONT_DEFAULT);
+}
+
+String digitalExport() {
+  const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
+  if(!data) return {};
+  digital::snapshot(*data);
+  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\n";
+  if(!content.reserve(3200)) return {};
+  for(int i = data->count - 1; i >= 0; --i) {
+    const auto &item = historyAt(*data, i);
+    char line[180];
+    const char *mode = modeName(data->mode);
+    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\n", mode, (long long)item.utcUs,
+             item.hz, item.dt, item.snrDb, item.metric, item.text);
+    content += line;
+  }
+  return content;
+}
+
+String digitalSpectrumCsv() {
+  const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
+  if(!data) return {};
+  digital::snapshot(*data);
+  if(!data->spectrumValid) return {};
+  String content = "sample_mono_us,utc_epoch_us,utc_valid,frequency_hz,level_dbfs,floor_dbfs\n";
+  if(!content.reserve(8500)) return {};
+  for(int bin = 0; bin < digital::SpectrumBins; ++bin) {
+    const float dbfs = (data->waterfall[0][bin] / 255.0f - 1.0f) * data->waterfallRange;
+    char line[97];
+    snprintf(line, sizeof(line), "%lld,%lld,%u,%.3f,%.2f,-%u\n", (long long)data->spectrumSampleUs,
+             (long long)data->spectrumUtcUs, unsigned(data->spectrumUtcUs != 0), bin * digital::SpectrumBinHz,
+             dbfs, data->waterfallRange);
+    content += line;
+  }
+  return content;
+}
+
+#endif

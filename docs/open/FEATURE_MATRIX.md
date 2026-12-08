@@ -1,0 +1,71 @@
+# Matice funkcí
+
+Stav `implemented-unverified` znamená, že zdroj je v projektu a příslušná HW zkouška dosud chybí. `verified` uvádí prostředí kontroly. `planned` označuje cílovou vhodnou funkci, `blocked` čeká na vstup nebo důkaz a `unsupported` je mimo rozsah zvoleného hardwaru. Sloupec HW uvádí cílové varianty paměti. Testy jsou popsány v [TEST_PLAN](TEST_PLAN.md).
+
+## Převzatý STOCK a nový základ
+
+Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LICENSE_AUDIT.md). Relevantní zdroj je [upstream v2.50](https://github.com/esp32-si4732/ats-mini/tree/8c33ad47d71a1fa05ae7cdacd26bd2438440aa54).
+
+| Funkce | Zdroj | Stav a priorita | HW a test |
+| --- | --- | --- | --- |
+| LW/MW/SW AM a FM/OIRT, místní a amatérské rozsahy | `Common.h`, `ats-mini.ino`, manuál Bands | `implemented-unverified`, P0 | Obě varianty, RF sada |
+| USB/LSB, BFO, SSB patch a volitelné AM patche | `SI4735-fixed.h`, `Patches.cpp`, `patch_init.h` | `implemented-unverified`, P0 | Obě, naladit referenční signál a přepínat AM/SSB |
+| Kroky, přímo zadaná frekvence, jemné ladění, lock, seznam pásem | `Menu.cpp`, `ats-mini.ino`, manuál Controls | `implemented-unverified`, P0 | Obě, enkodér a remote |
+| FM/AM seek a pásmový scan, SSB podle omezení čipu | `Scan.cpp`, `Menu.cpp` | `implemented-unverified`, P0 | Obě, start/cancel a změna pásma |
+| Šířka pásma, AGC/RF attenuator, AVC, squelch, AM anténní kondenzátor, soft mute | `Menu.cpp`, `Utils.cpp`, `SI4735-fixed.h` | `implemented-unverified`, P0 | Obě, různé úrovně/šířky na generátoru |
+| FM RDS, mono/stereo, RSSI/SNR a zobrazení síly | `ats-mini.ino`, `Station.cpp`, `Menu.cpp`, `Draw.cpp` | `implemented-unverified`, P0 | Obě, FM nosná a známé RDS |
+| NVS paměti a oblíbené, webová editace, import/export dle upstream | `Memories.cpp`, `Storage.cpp`, `Web.cpp` | `implemented-unverified`, P0 | Obě, opakovaný restart a round-trip dat |
+| Kalibrace BFO a napětí, baterie, USB nabíjení | `Battery.cpp`, `Menu.cpp`, `Storage.cpp` | `implemented-unverified`, P0 | Obě, referenční signál a multimetr |
+| Enkodér, alternativní LCD, motivy, S‑meter layout, screenshot | `Display.h`, `Layout-*.cpp`, `Themes.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, test displeje a zátěže |
+| Čas/UTC, EiBi a plán stanic | `EIBI.cpp`, `Station.cpp`, `Network.cpp` | `implemented-unverified`, P0 | Obě, čas a platný stažený rozpis |
+| USB CDC adhoc/Kenwood/FM‑DX, TCP, BLE/UART/HID, síťové a webové nastavení | `Remote*.cpp`, `UsbMode.cpp`, `TcpMode.cpp`, `Ble*.cpp`, `Web.cpp` | `verified` na hostu jen syntaktické parsery, P0 | Obě, CAT příkazy a Wi‑Fi/BLE souběh |
+| Boot, režimy spánku, vypnutí, OTA, export diagnostiky | `Utils.cpp`, `Ota.cpp`, `Web.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, boot a recovery podle oddílů |
+| ADC1 GPIO4 a ADC2 GPIO12 bench | `hardware/adc1_probe`, ESP-IDF ADC API | `implemented-unverified`, P0 | Obě s ADC1_MOD, měření a Wi‑Fi |
+| Záznam ADC1 do WAV přes USB | `hardware/adc1_probe`, `scripts/record_adc1.py` | `verified` převod protokolu a plánování FT na PC. Oba obrazy sestaveny, `implemented-unverified` na zařízení, P0 | Obě s ADC1_MOD, 15 s, zkoušky PCM‑1 a PCM‑2 |
+| Referenční audio FFT z mono WAV | `tests/host/audio_spectrum.py`, Python standardní knihovna | `verified` na hostu, P0 | PC, syntetický tón a validace vstupů |
+
+## Cílové přírůstky
+
+| Funkce | Stav a priorita | Závislost a test | HW |
+| --- | --- | --- | --- |
+| ADC1 PCM, umlčení poslechu, ADC2 baterie | `implemented-unverified` na zařízení, P0 | Společný PCM a audio politika. Ověřit ADC, jack, Wi‑Fi a kalibraci baterie. Automatická reakce na podvybití vyžaduje měření. | Obě s ADC1_MOD |
+| ADC2 STOCK audio | `planned`, P0 | ESP-IDF oneshot. Měřit časy a dropout, nejprve bez Wi‑Fi. | Obě, volitelný GPIO11 |
+| FT8 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P0 | Hranice UTC, více výsledků a odhady SNR a DT. Kalibrace na rádiu zbývá. | Obě s ADC1_MOD |
+| FT4 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P0 | Syntetický signál a 12 skutečných slotů s porovnáním proti WSJT‑X. Na rádiu 7,5s UTC okna. | Obě s ADC1_MOD |
+| CW | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | Automatický a ruční tón a WPM. Ověřeno na 17 a 32 WPM. | Obě s ADC1_MOD |
+| RTTY | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | FSK/ITA2, mark, shift, rychlost, inverze a AFC. | Obě s ADC1_MOD |
+| PSK31 | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | DBPSK/Varicode s časováním a korekcí konstantního offsetu. | Obě s ADC1_MOD |
+| Audio FFT a digitální waterfall na displeji | `implemented-unverified` na zařízení, P0 | Živá úroveň dBFS, nastavitelná historie, značka výsledku, počty chyb a export spektra CSV. Porovnat s host FFT. | Obě s ADC1_MOD |
+| CZ/EN digitální panel, identifikace HW a export výsledků | `implemented-unverified` na zařízení, P0 | CZ/EN panelu, označení ADC1_MOD, historie a export TSV po přihlášení. | Obě s ADC1_MOD |
+| Výběr STOCK / ADC1_MOD | `implemented-unverified` na zařízení, P1 | Volba zapojení po restartu, výchozí STOCK, oddělené kalibrace. | Obě V4/V4B |
+| VFO A/B, další FM/RDS a kalibrace podle dostupných příkazů | `planned`, P1 | Skyworks AN332 a existující driver. Uložení a obnovitelnost stavu. | Obě |
+| ETM/ETM+, RF bandscope se sweepem, historie a RF auto-optimize | `planned`, P1 | Si4732 seek/RSQ. Změřit dwell a návrat na původní VFO. | Obě |
+| Současné širokopásmové RF I/Q spektrum | `unsupported` | Si4732 nenabízí potřebný širokopásmový I/Q výstup. | Vyžadovalo by jiný HW |
+| SAM, externí konvertory a Lo-offset | `planned`, P1 | SAM podmíněno doloženou metodou. Konvertor se testuje s externím LO. | Obě |
+| WSPR | `verified` přes externí wsprd na PC, `planned` na zařízení, P1 | WSJT‑X v3.0.2, devět výsledků na referenčním záznamu. | PC, rádio podmíněně |
+| NAVTEX | `verified` referenční WAV ve stávajícím PC dekodéru, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, průběžná historie a TSV, nastavitelná polarita, filtry stanice a typu. | Obě s ADC1_MOD |
+| RTTY DWD | `verified` na syntetickém WAV, `implemented-unverified` na zařízení, P1 | Profil 50 Bd a 450 Hz s testem polarity a posunu nosné. | Obě s ADC1_MOD |
+| SSTV | `verified` ve stávajícím PC dekodéru na syntetickém WAV, `implemented-unverified` na zařízení, P1 | VIS, synchronizace řádků, náhled na displeji a export BMP pro Robot 36, Martin M1/M2 a Scottie S1/S2. | Obě s ADC1_MOD |
+| WEFAX | `verified` na syntetickém WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Ruční konec nebo limit 1 200 řádků. | Obě s ADC1_MOD |
+| FT2 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P1 | 3,75s UTC okna. Shoda s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
+| USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
+| SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
+| PSK63/125, DTMF | `verified` na syntetickém WAV, `planned` na zařízení, P2 | PSK s posunutou nosnou, DTMF s opakováním kláves. | Obě podmíněně |
+| Pokročilé audio DSP, Hell, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
+| Internetové rádio, Local FM, další audio výstupy | `planned`, P2 | Volitelné. Test kodeků, runtime paměti, emisí a obnovy. | Podmíněně |
+| Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
+
+## Funkční reference
+
+| Zdroj | Doložené funkce | Využití a stav |
+| --- | --- | --- |
+| [Diamond Build 13 release notes](https://github.com/khanfar/diamond-radio-ats-mini/blob/31451d1ee8e0b538d394546a7b778e237636719c/RELEASE_NOTES.md) | VFO A/B, korekce LSB BFO, nové AM kroky, SW ALL seek, Quick Set, návrat z dekodéru, AIR LO a CB. Add-ons zabírají protilehlý slot. JTTY experimentální, WSPR nedostupný. | Veřejná dokumentace a binární distribuce. Funkce Open v matici výše. |
+| [Diamond manifest](https://github.com/khanfar/diamond-radio-ats-mini/blob/31451d1ee8e0b538d394546a7b778e237636719c/diamond-mini-ota.json) | 1.1.1 Build 13, oba app obrazy 2 203 248 B. | Srovnání velikosti. Licenční podmínky výslovně odlišují freeware binárky od MIT upstreamu. |
+| [Extended Edition 1.18](https://github.com/eldontyrellcorp/ats-mini-extended-edition/tree/31fa29c152b23fe9e4369e49bafe2964c0076d2b) | ETM+, Local FM, audio z externího DAC/PDM, FT8/FT4/WSPR/CW/RTTY/PSK31/SSTV/WEFAX/NAVTEX, web/MQTT, DX mapa a SWL log dle README. | Jako funkční reference. Ve stromu je README a screenshoty. Distribuční archivy nebyly auditovány. |
+| [ATS Mini Pro](https://github.com/sirruf/ats-mini-pro/tree/298f9dc6e2464257eaa85b7d37de4a197eda25e8) | LVGL, pásmový sweep a waterfall, BLE/HTTP, web a MCP. | MIT dle README s vlastními licencemi bundlů. Architektonická reference. |
+| [GNBD miniradio](https://github.com/GNBD/miniradio/tree/1279c92557cf35f172eb19332e7e85231a1083f3) | Veřejný alternativní kód pro Si4732. | MIT na úrovni repozitáře, audit komponent při případném převzetí. |
+| [GNBD DBFM](https://github.com/GNBD/ats-mini-dualboot/tree/1ffc3a6e9d02b99f557005fa9aeeaaab1eda52e0) | Dualboot správce a obnovovací oddíly. | Dokumentace kompatibility, vlastní mapa oddílů. |
+| [Monster fork](https://github.com/Ho52198/ats-mini-monster/tree/7ac1805492dfd79131e841000e5ff7f5583a09a8) | MIT fork s rozšířenými stavovými informacemi. | Srovnání UI, vlastní build se nepřebírá. |
+| [Bostoneboy](https://github.com/bostoneboy/ats-mini/tree/aaad0f859db9edb9e60ec55a3d9725bdaa65af1a) | MIT fork. Sleep timer s vypnutím zesilovače dle [popisu autora](https://github.com/esp32-si4732/ats-mini/discussions/338). | Reference pro spotřebu a probuzení. |
+| [F4DHY](https://github.com/F4DHY/ats-mini/tree/d85b6b255f8bfac02c25b70ce1cb63ca695e5ed3) | MIT fork s experimenty včetně měření baterie V4. | Porovnat skutečný dělič, převod a napájecí uzel. |
+| [Kizito](https://github.com/kizomanizo/ats-mini-kizito/tree/d3c9196b736cfa4f1226ff6f18c8b32f8f17c62e) | MIT fork s herními doplňky dle autora. | Mimo rozsah přijímače. |

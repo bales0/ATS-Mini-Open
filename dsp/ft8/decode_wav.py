@@ -1,0 +1,153 @@
+"""Decode digital radio modes from a mono PCM16 WAV file."""
+
+import argparse
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import wave
+
+
+def wspr(wav, backend, dial_mhz):
+    if not re.fullmatch(r"\d{6}_\d{4}\.wav", wav.name, re.IGNORECASE):
+        raise ValueError("WSPR expects a WSJT-style UTC filename YYMMDD_HHMM.wav")
+    if not math.isfinite(dial_mhz) or not 0 < dial_mhz < 1000:
+        raise ValueError("invalid USB dial frequency in MHz")
+    with wave.open(str(wav), "rb") as source:
+        if (source.getframerate(), source.getnchannels(), source.getsampwidth(), source.getcomptype()) != (
+            12000, 1, 2, "NONE"
+        ) or not 110 * 12000 <= source.getnframes() <= 121 * 12000:
+            raise ValueError("WSPR requires a roughly two-minute 12000 Hz mono PCM16 WAV slot")
+        pcm = source.readframes(source.getnframes())
+        if len(pcm) != source.getnframes() * 2:
+            raise ValueError("truncated WSPR PCM data")
+    command = str(backend.resolve()) if backend else shutil.which("wsprd")
+    if command is None:
+        raise ValueError("supply WSJT-X's wsprd executable via --wsprd or PATH")
+    with tempfile.TemporaryDirectory(prefix="ats-wspr-") as temp:
+        # wsprd uses a standard WAV layout and writes auxiliary files in its working directory.
+        prepared = Path(temp) / wav.name.lower()
+        with wave.open(str(prepared), "wb") as out:
+            out.setparams((1, 2, 12000, 0, "NONE", "not compressed"))
+            out.writeframes(pcm)
+        return subprocess.run([command, "-f", str(dial_mhz), prepared.name], cwd=temp,
+                              capture_output=True, check=False, timeout=120)
+
+
+def deliver(result, output):
+    if result.stderr:
+        sys.stderr.buffer.write(result.stderr)
+    if result.returncode == 0:
+        if output:
+            with output.open("xb") as stream:
+                stream.write(result.stdout)
+        else:
+            sys.stdout.buffer.write(result.stdout)
+    return result.returncode
+
+
+def main():
+    project = Path(__file__).resolve().parents[2]
+    executable = "ats-ft8-pcm.exe" if os.name == "nt" else "ats-ft8-pcm"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("wav", type=Path)
+    parser.add_argument("--start-sample", type=int, default=0, help="first sample of a slot or the beginning of a WEFAX line")
+    parser.add_argument("--decoder", type=Path, default=project / "build" / "ft8" / executable)
+    parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
+                                           "dtmf", "navtex", "sstv", "wefax", "wspr"), default="ft8")
+    parser.add_argument("--tone", type=float, help="CW or PSK31 audio tone (Hz), CW default is auto")
+    parser.add_argument("--wpm", type=float, default=0, help="CW speed, zero for auto")
+    parser.add_argument("--mark", type=float, help="RTTY or NAVTEX mark tone (Hz)")
+    parser.add_argument("--space", type=float, help="RTTY space tone (Hz)")
+    parser.add_argument("--baud", type=float, help="RTTY symbol rate")
+    parser.add_argument("--afc", type=float, default=0, help="RTTY frequency search radius (Hz)")
+    parser.add_argument("--reverse", action="store_true", help="swap FSK tones or invert the WEFAX grayscale")
+    parser.add_argument("--output", type=Path, help="new output file, required for SSTV (PPM) and WEFAX (PGM)")
+    parser.add_argument("--lpm", type=float, default=120, help="WEFAX lines per minute")
+    parser.add_argument("--width", type=int, default=576, help="WEFAX output width in pixels")
+    parser.add_argument("--slant", type=float, default=0, help="WEFAX horizontal correction in pixels per row")
+    parser.add_argument("--phasing", action="store_true", help="find periodic phasing pulses before WEFAX image lines")
+    parser.add_argument("--lines", type=int, default=0, help="limit WEFAX output to this many lines; zero for no limit")
+    parser.add_argument("--station", help="accept NAVTEX station letters from this set")
+    parser.add_argument("--subject", help="accept NAVTEX subject letters from this set")
+    parser.add_argument("--wsprd", type=Path, help="path to the optional WSJT-X WSPR decoder")
+    parser.add_argument("--dial-mhz", type=float, help="USB dial frequency for WSPR reporting")
+    args = parser.parse_args()
+
+    try:
+        if args.mode == "wspr":
+            if args.dial_mhz is None or args.start_sample:
+                raise ValueError("WSPR requires --dial-mhz and an intact UTC-aligned recording")
+            return deliver(wspr(args.wav, args.wsprd, args.dial_mhz), args.output)
+        with wave.open(str(args.wav), "rb") as source:
+            rate = source.getframerate()
+            if (source.getnchannels(), source.getsampwidth(), source.getcomptype()) != (1, 2, "NONE"):
+                raise ValueError("input must be a mono PCM16 WAV file")
+            if not 0 <= args.start_sample < source.getnframes():
+                raise ValueError("start sample lies outside the WAV data")
+            frames = source.getnframes() - args.start_sample
+            native = [str(args.decoder.resolve()), args.mode]
+            if args.mode in ("ft8", "ft4", "ft2"):
+                if rate not in (12000, 24000, 48000):
+                    raise ValueError("FT modes require a 12000, 24000 or 48000 Hz WAV file")
+                frames = min(frames, {"ft8": 180000, "ft4": 90000, "ft2": 45000}[args.mode] * (rate // 12000))
+                native.append(str(rate))
+            elif args.mode in ("sstv", "wefax"):
+                if args.output is None:
+                    raise ValueError("image modes require --output")
+                limit = 150 if args.mode == "sstv" else 900
+                if not 8000 <= rate <= 48000 or frames > limit * rate:
+                    raise ValueError(f"image mode accepts up to {limit} seconds at 8000 to 48000 Hz")
+                native.append(str(rate))
+                if args.mode == "wefax":
+                    if not 0 <= args.lines <= 3600:
+                        raise ValueError("WEFAX line limit must be within 0 to 3600")
+                    if not 128 <= args.width <= 2048:
+                        raise ValueError("WEFAX width must be within 128 to 2048 pixels")
+                    native += [str(args.lpm), str(args.width), str(args.slant), str(int(args.reverse)),
+                               str(int(args.phasing)), str(args.lines)]
+            else:
+                if not 8000 <= rate <= 48000 or frames > 120 * rate:
+                    raise ValueError("text modes accept up to 120 seconds at 8000 to 48000 Hz")
+                native.append(str(rate))
+                if args.mode == "cw":
+                    native += [str(args.tone if args.tone is not None else 0), str(args.wpm)]
+                elif args.mode.startswith("psk"):
+                    native.append(str(args.tone if args.tone is not None else 1000))
+                elif args.mode != "dtmf":
+                    dwd = args.mode == "rtty-dwd"
+                    navtex = args.mode == "navtex"
+                    native[1] = "navtex" if navtex else "rtty"
+                    mark = args.mark if args.mark is not None else (1585 if navtex else 2125)
+                    space = args.space if args.space is not None else mark + (-170 if navtex else (450 if dwd else 170))
+                    tones = [mark, space]
+                    if args.reverse:
+                        tones.reverse()
+                    baud = args.baud if args.baud is not None else (50 if dwd else 45.454545)
+                    native += [str(tone) for tone in tones]
+                    if not navtex:
+                        native += [str(baud), str(args.afc)]
+            source.setpos(args.start_sample)
+            pcm = source.readframes(frames)
+            if len(pcm) != frames * source.getsampwidth():
+                raise ValueError("truncated WAV PCM data")
+        filters = args.mode == "navtex" and (args.station or args.subject)
+        result = subprocess.run(native, input=pcm, capture_output=bool(args.output or filters), check=False)
+        if filters and result.returncode == 0:
+            text = result.stdout.decode("ascii", errors="replace").replace("\r", "")
+            pattern = r"(?ms)^ZCZC +([A-Z])([A-Z])\d{2}\s+.*?^NNNN(?=\s|$)"
+            frames = (m.group(0) for m in re.finditer(pattern, text)
+                      if (not args.station or m.group(1) in args.station.upper()) and
+                         (not args.subject or m.group(2) in args.subject.upper()))
+            result.stdout = "\n".join(frames).encode("ascii")
+        return deliver(result, args.output) if args.output or filters else result.returncode
+    except (OSError, EOFError, ValueError, wave.Error, subprocess.TimeoutExpired) as error:
+        parser.exit(2, f"{error}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

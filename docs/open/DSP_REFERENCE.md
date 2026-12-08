@@ -1,0 +1,59 @@
+# DSP a ověřovací signály
+
+Host checkout poskytuje `tests/host/audio_spectrum.py`. Vstup je 16bitový mono PCM WAV a výstup je CSV s audio frekvencí a amplitudou v dBFS vůči špičce plného rozsahu. Jeden rámec odečítá DC průměr, používá periodické Hannovo okno, jednosměrnou FFT a korekci činitele okna. Referenční test generuje tón 800 Hz ve vzorcích při 8192 Hz a ověřuje −6,021 dBFS, odstranění DC, validaci rozsahu, ticho a chybnou délku FFT.
+
+```powershell
+py -3 -m unittest discover -s tests/host
+py -3 tests/host/audio_spectrum.py recording.wav --size 2048 --offset 0
+```
+
+## Dekódování na PC
+
+Ve VS Code spusťte **Build host decoders** s CMake, Ninja, `gcc` a `g++` v `PATH`. Vstupem je mono PCM16 WAV. Přepínač `--start-sample` platí ve vzorcích vstupního souboru a umožňuje vybrat další slot nebo začátek obrazu WEFAX. Přepínač `--output` uloží výstup do nového souboru. Arduino CLI dál sestavuje firmware přijímače.
+
+```powershell
+cmake -S dsp/ft8 -B build/ft8 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+cmake --build build/ft8
+py -3 dsp/ft8/decode_wav.py recording.wav
+py -3 dsp/ft8/decode_wav.py recording.wav --mode ft2
+py -3 dsp/ft8/decode_wav.py morse.wav --mode cw --tone 700
+py -3 dsp/ft8/decode_wav.py weather.wav --mode rtty-dwd --afc 30
+py -3 dsp/ft8/decode_wav.py navtex.wav --mode navtex --station C --subject AE
+py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --output image.ppm
+py -3 dsp/ft8/decode_wav.py fax.wav --mode wefax --lpm 120 --width 1809 --phasing --output chart.pgm
+py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --wsprd C:/WSJTX/bin/wsprd.exe --dial-mhz 14.0956
+```
+
+| Režim | Obsluha a rozsah na PC |
+| --- | --- |
+| FT8, FT4, FT2 | Jedno okno, minimálně 12,64 / 5,04 / 2,52 s, nejvýše 15 / 7,5 / 3,75 s. WAV 12, 24 nebo 48 kHz. Pro vyšší vstupní frekvence se použije 97koeficientový FIR a decimace na 12 kHz. FT2 označuje 3,75s variantu kompatibilní s JTDX‑VU s rámcem FT4 a 24ms symbolem. [FT2 parametry JTDX‑VU](https://github.com/vu2cpl/jtdx-vu/blob/eecb8139a762b5c0162f83376be5b7d65a1282e0/lib/ft2/ft2_params.f90) |
+| CW | Automatické hledání dominantního tónu v 300–1200 Hz a odhad rychlosti. `--tone` a `--wpm` umožňují ruční nastavení. [ITU‑R M.1677](https://www.itu.int/rec/R-REC-M.1677-1-200910-I/) |
+| RTTY, RTTY DWD | 45,45 Bd / 170 Hz a 50 Bd / 450 Hz. ITA2, přepnutí písmena/číslice, `--mark`, `--space`, `--baud`, `--reverse` a hledání frekvenčního posunu přes `--afc`. [Provozní parametry DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2) |
+| PSK31, PSK63, PSK125 | Diferenciální BPSK, ASCII Varicode, vyhledání časové fáze a korekce malého frekvenčního posunu kolem nastaveného `--tone`. [Specifikace PSK31](https://www.arrl.org/psk31-spec) |
+| NAVTEX | 100 Bd, CCIR 476 a SITOR‑B s opakovanými kódy. Výchozí mark/space 1585/1415 Hz. `--station` a `--subject` filtrují celé zprávy. [Popis SITOR‑B a rámců NAVTEX](https://github.com/airframesio/xng/blob/master/docs/notes/NAVTEX.md) |
+| SSTV | Detekce VIS s paritou. Robot 36, Martin M1/M2, Scottie S1/S2. Export RGB PPM s příponou `.ppm`. Vyžaduje celý snímek od hlavičky VIS. [Specifikace časování SSTV](https://www.classicsstv.com/downloads/daytonpaper.pdf) |
+| WEFAX | Grayscale PGM s příponou `.pgm`, ruční LPM a šířka rastru podle profilu stanice, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup. Automatické rozpoznání koncového APT se zatím nepoužívá. [Profily a tóny WEFAX](https://sstv.org.uk/docs/weather-fax/) |
+| WSPR | Externí `wsprd` z WSJT‑X jako samostatný proces. Celý slot 12 kHz s názvem `YYMMDD_HHMM.wav` a frekvencí USB dial v MHz. Ve Windows použijte `wsprd.exe` s potřebnými DLL. [WSJT‑X v3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) |
+| DTMF | Rozpoznání dvojic tónů 4 × 4 včetně A–D. |
+
+Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 150 s pro SSTV a 900 s pro WEFAX. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
+
+Výstup TSV pro FT režimy obsahuje audio frekvenci, odhad pozice synchronizace v okně, skóre synchronizace a text zprávy. Čas zahrnuje posun analýzy FFT a slouží pro relativní porovnání v témže nástroji. Skóre se uvádí v jednotkách dekodéru. UTC, kalibrované SNR a ekvivalent WSJT‑X `DT` vyžadují samostatnou časovou a úrovňovou kalibraci. Hashovaný volací znak bez známého protějšku se zobrazí jako `<...>`.
+
+Referenční nahrávky zůstávají u upstreamu. Nahrávka `191111_110130.wav` obsahuje například `CQ R7IW LN35` kolem 1291 Hz a `CQ DX R6WA LN32` kolem 2096 Hz. [Referenční WAV a výpisy revize 9fec6ca](https://github.com/kgoba/ft8_lib/tree/9fec6ca39886edbf96f4f5e71edc76da5074e871/test/wav)
+
+Ve Windows prošlo všech devět nahrávek `191111_*.wav`. Z 87 položek v referenčních výpisech se shodoval text a audio frekvence v toleranci 10 Hz u 71 položek. Jeden dekódovaný text nebyl v referenčním výpisu a zůstává neověřený. Běh včetně WAV adaptéru po zahřátí trval 0,10–0,12 s na nahrávku. Zkoušky na tichém záznamu, poškozeném souboru, nesprávné vzorkovací frekvenci a příliš krátkém či dlouhém vstupu prošly.
+
+FT4 přečetl `CQ K1ABC FN42` z referenčního generátoru ft8_lib. FT2 přečetl 10 z 27 položek, jejichž základní audio tón je v analyzovaném úseku 200–3000 Hz. Všech deset odpovídalo textem a frekvencí v toleranci 25 Hz nezávislému manifestu vícesignálového syntetického WAV. `wsprd` dekódoval devět WSPR zpráv z referenčního záznamu WSJT‑X. Syntetické zkoušky potvrdily text CW, ITA2 s oběma polaritami, PSK s posunutou nosnou, obnovu vadného znaku NAVTEX z opakování, všech pět SSTV profilů a odhad začátku WEFAX podle phasingu. [FT2 nahrávka a manifest CE3TSK](https://ce3tsk.com/download/wav/crowded_band/index.html) · [WSPR nahrávka WSJT‑X](https://github.com/WSJTX/wsjtx/blob/v3.0.2/samples/WSPR/150426_0918.wav)
+
+Na prvních 12 skutečných FT4 slotech CE3TSK (`260829_233845.wav` až `260829_234115.wav`, ověřené SHA‑256) zachytil ATS Mini Open 36 ze 48 zpráv referenčního `jt9 --ft4` z WSJT‑X 3.0.2. Po přidání 250 ms ticha na začátek zachytil 38 ze 48. V obou bězích se každý výsledek v pásmu 200–3000 Hz shodoval textem a audio frekvencí v toleranci 25 Hz. [Nahrávky CE3TSK a SHA‑256](https://ce3tsk.com/download/wav/ft4_onair_1h/index.html) · [WSJT‑X 3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2)
+
+| Protokoly | Reference | První validace |
+| --- | --- | --- |
+| FT8 a FT4 | [FT8 Library](https://github.com/kgoba/ft8_lib), [WSJT‑X](https://wsjt.sourceforge.io/) | UTC slot 15 s / 7,5 s, různé SNR, dt, audio offset, více stanic, RSSI vs. skutečné SNR |
+| CW, RTTY, PSK31 | [Fldigi](https://www.w1hkj.org/) | Časování, ITA2, Varicode, chybné vektory a nosné mimo pásmo |
+| WSPR | [WSJT‑X](https://wsjt.sourceforge.io/), [WSPRnet](https://www.wsprnet.org/) | Dvouminutové sloty s driftem a záznam očekávaných call/grid/power |
+| NAVTEX a RTTY DWD | [ITU‑R M.540](https://www.itu.int/rec/R-REC-M.540), [DWD marine weather](https://www.dwd.de/EN/specialusers/shipping/shipping_node.html) | SITOR‑B FEC, ověřený tón, rychlost a profily reálných stanic |
+| SSTV a WEFAX | [Fldigi](https://www.w1hkj.org/), [NOAA radiofax](https://www.weather.gov/marine/radiofax_charts) | VIS vs. fax phasing, slant, obrazové testy a zahození poškozeného řádku |
+
+U vlastních vektorů dokumentujte generátor, seed, přesné parametry a očekávaný výsledek. U převzatých WAV zaznamenejte původ, revizi a právo k redistribuci. V benchmarku sledujte chybné dekódy, čas, peak RAM/PSRAM, latenci, drift a chování při hlášených mezerách. Výsledky porovnání patří ke konkrétnímu commitu a vstupu.

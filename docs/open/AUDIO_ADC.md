@@ -1,0 +1,77 @@
+# Audio ADC a měřicí firmware
+
+## Digitální příjem v hlavním firmwaru
+
+Po proměření [úpravy ADC1_MOD](HARDWARE.md) vyberte toto zapojení v nabídce univerzálního firmwaru, případně použijte pevný profil `adc1-n8r2` nebo `adc1-n16r8`. V nabídce **Digital audio** otočením vyberte spektrum, FT8, FT4, FT2, CW, RTTY, RTTY DWD, NAVTEX, PSK31, SSTV nebo WEFAX. Kliknutí spustí a zastaví příjem. Podržením tlačítka na 0,5 až 2 s v klidu otevřete nastavení a při příjmu přepnete poslechové umlčení. Při běžícím příjmu otáčením listujete výsledky a otáčením se stisknutým tlačítkem měníte hlasitost. Volba **Back** zavře panel. Nastavení panelu včetně CZ/EN zůstává v aktuálním běhu přijímače.
+
+FT8, FT4 a FT2 používají hranice UTC po 15 s, 7,5 s a 3,75 s. FT2 uvádí čas relativně k začátku slotu. RTTY DWD používá 50 Bd a posun 450 Hz s nastavitelným mark tónem, polaritou a AFC. Pro krátkovlnný FT příjem nalaďte stanici v USB ještě před otevřením panelu. Upřednostněte čas z NTP. U ručně nastavených hodin nebo RDS se zobrazí `UTC~`. Při chybějícím UTC běží spektrum a FT čeká na platné hodiny. `DT~` a `SNR~` jsou odhady, SNR se vztahuje k šířce pásma 2500 Hz. Úroveň audio ukazuje dBFS a `limit` počet raw vzorků na hranici ADC.
+
+Panel uchovává 20 posledních řádků, vybraný výsledek má značku audio frekvence. `/digital.tsv` exportuje historii, která se vymaže při startu dalšího režimu. `/spectrum.csv` exportuje poslední platné spektrum ve dBFS s časem středu FFT a příznakem platného UTC. Oba exporty používají stejnou autentizaci jako nastavení rádia. V nastavení panelu lze změnit paletu waterfallu, rychlost a dynamický rozsah. Při zátěži sledujte počet mezer a přeskočených oken, nejdelší dobu dekódování a rezervu zásobníků `A` (ADC) a `D` (dekodér). CW, RTTY, RTTY DWD a PSK31 zpracovávají překryvná okna, proto se text objevuje po blocích.
+
+Je-li ztlumen poslech, profil během příjmu ponechává audio výstup Si4732 aktivní a vypíná `AMP_EN`. Při hlasitosti nula používá jako počáteční hodnotu Si4732 úroveň 20. Chování sluchátkového jacku, úroveň a rezerva proti clippingu vyžadují měření na desce. Při přeladění se dotčené okno zahodí. Baterie používá samostatně uloženou kalibraci z ADC2 a při neplatné nebo staré hodnotě ukáže `-- V`. Poměr děliče ověřte multimetrem.
+
+### NAVTEX
+
+V režimu **NAVTEX** přijímač zpracovává SITOR‑B při 100 Bd se zdvihem 170 Hz a využívá opakování znaků pro opravu chyb. Při ladění podle waterfallu je výchozí dvojice tónů 1585 a 1415 Hz. V nastavení digitálního panelu je možné upravit **NAVTEX mark** a **NAVTEX polarity**. **NAVTEX station** filtruje první písmeno hlavičky, **NAVTEX subject** druhé. Hodnota **All** propustí všechny stanice nebo typy. Příjem textu začne po platné skupině `ZCZC B1B2B3B4` a skončí skupinou `NNNN`. Text se průběžně zobrazuje v historii a exportuje přes `/digital.tsv`. Delší zprávy využívají stejnou průběžnou historii 20 řádků. [ITU‑R M.540](https://www.itu.int/rec/R-REC-M.540-2-199006-I/en)
+
+### SSTV
+
+Po naladění SSTV signálu otevřete **Digital audio → SSTV** a kliknutím spusťte příjem ještě před hlavičkou VIS. Firmware podle VIS s kontrolou parity zvolí **Robot 36, Martin M1/M2 nebo Scottie S1/S2**. Na displeji průběžně přibývají obrazové řádky. Při výpadku záznamu, přeladění nebo čtyřech chybějících synchronizačních pulzech za sebou se rozpracovaný snímek označí jako přerušený a přijímač čeká na další VIS.
+
+Dokončený snímek lze při zapnuté Wi‑Fi stáhnout z webu rádia na cestě `/sstv.bmp`. BMP má rozlišení 320 × 240 u Robot 36 a 320 × 256 u Martin a Scottie. Používá stejné přihlášení jako nastavení rádia. K dispozici je do dalšího snímku nebo nového spuštění režimu SSTV. [Časování a kódy VIS](https://www.sstv-handbook.com/download/sstv-handbook.pdf)
+
+### WEFAX
+
+Nalaďte fax v USB tak, aby střed obrazového pásma ležel okolo 1 900 Hz, a otevřete **Digital audio → WEFAX**. Výchozí režim je 120 řádků za minutu a automatický začátek podle fázovacích impulsů. V nastavení panelu lze vybrat 60, 90, 100, 120, 180 nebo 240 LPM, ruční začátek, obrácenou polaritu i korekci sklonu v desetinách pixelu na řádek. Výstupní rastr 576 pixelů na řádek je velikost uloženého vzorkování obrazu.
+
+Po kliknutí se příjem spustí. Náhled sleduje nejnovější část snímku. Druhým kliknutím potvrďte konec a stáhněte BMP na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Při dosažení 1 200 řádků se příjem ukončí sám. Koncový tón APT se zatím nepoužívá. Přerušený snímek se neexportuje. [Referenční tóny a rychlosti WEFAX](https://sstv.org.uk/docs/weather-fax/)
+
+## Samostatný měřicí firmware
+
+`hardware/adc1_probe` je samostatný měřicí sketch pro V4/V4B se zapojením [ADC1_MOD](HARDWARE.md). Ovládá se z USB sériového terminálu na 115200 baud. Displej ani původní nastavení přijímače nepoužívá. Měřicí firmware drží `AMP_EN=LOW` a při startu drží napájení Si4732 vypnuté až do příkazu `f`, `+` nebo `-`. První zapnutí a test výstupu jacku proveďte sondou s odpojenými sluchátky. Chování sluchátkového zesilovače při `AMP_EN=LOW` závisí na desce.
+
+| Příkaz | Účinek |
+| --- | --- |
+| `?` | Nápověda, velikost flash a PSRAM, volná heap |
+| `f`, `+`, `-` | Zapne Si4732, ladí FM od 100,00 MHz v krocích 100 kHz. Před změnou zastavte ADC. |
+| `s`, `x` | Start nebo stop měření GPIO4 |
+| `p` | Zaznamená 15 sekund z GPIO4 a odešle PCM přes USB. Použijte `scripts/record_adc1.py`. Během záznamu jej zruší `x`. |
+| `w` | Zapíná nebo vypíná izolovaný Wi‑Fi AP s náhodným heslem v terminálu. Připojte jeden testovací počítač a zatěžte spoj průběžným pingem na zobrazenou adresu. Pro srovnání zapněte AP před zahájením sběru. |
+| `c` | Přepíná analogový clamp. Změnu následně vyhodnoťte osciloskopem na obou stranách vazebního kondenzátoru. |
+| `m` | Přepíná hard mute spuštěného čipu. Slouží jako kontrola změny audio signálu před clampem. |
+
+ADC1 DMA používá 48 ksample/s nominálně, 12 bitů, jeden vstup, 6 dB. Rámec má 512 B, pool 8192 B. Jednosekundový výpis udává počet validních vzorků, čas od startu systému, min, mean, max, počet vzorků na digitálním limitu a události přeplnění poolu. `rate` je odhad propustnosti spotřebitele za měřicí okno. `valid=0` znamená chybné nebo prázdné okno. Události přeplnění neudávají počet ztracených vzorků. Analogové omezení před ADC ověřte samostatným měřením.
+
+GPIO12 měří ADC2 oneshot s 12 dB. Skupina sbírá 16 platných hodnot, toleruje minimum 8 a končí nejpozději po 64 pokusech. Další skupina začíná po pěti sekundách. Timeout, jiné chyby a hodnoty na digitálním limitu jsou vykázány zvlášť. Medián se ukazuje v raw jednotkách a při dostupné kalibraci i v mV na padu. Po 30 s bez platné hodnoty výpis označí údaj za neaktuální. Měřicí sketch nepoužívá tyto hodnoty k řízení napájení a nenahrazuje ochranu Li‑ion.
+
+## Záznam WAV přes USB
+
+Použijte profil měřicího firmwaru odpovídající paměťové variantě. Až po ověření zapojení podle [návodu k ADC1_MOD](HARDWARE.md) připravte referenční audio signál. Měřicí firmware umí sám naladit FM. Pro ověření krátkovlnných dekodérů použijte referenční audio. V terminálu případně zastavte měření `x`, nastavte FM nebo Wi‑Fi a před spuštěním skriptu port zavřete.
+
+```powershell
+py -3 -m pip install pyserial==3.5
+py -3 scripts/record_adc1.py COM7 capture.wav
+py -3 dsp/ft8/decode_wav.py capture.wav --mode cw --tone 700
+py -3 tests/host/audio_spectrum.py capture.wav --size 4096
+```
+
+Nahraďte `COM7` portem přijímače a pro další pokus zvolte nový název WAV. Host dekodéry se sestavují podle [návodu k DSP](DSP_REFERENCE.md#dekódování-na-pc). [Dokumentace pySerial](https://pyserial.readthedocs.io/en/latest/pyserial_api.html)
+
+Jeden záznam má 720 000 vzorků, nominálně 48 kHz, mono PCM16. Převod centrovaný vůči středu rozsahu ADC zachovává případný zbytkový stejnosměrný posun. Přijímač uloží nejprve celý blok do PSRAM a po zastavení ADC ho odešle přes hardwarové USB CDC. Během sběru ADC2 dál měří a textový výpis baterie je pozastaven. Změny ladění, Wi‑Fi a mute se zadají před záznamem.
+
+Firmware zruší záznam při přeplnění poolu, chybě ADC, neplatném rámci nebo timeoutu. Skript uloží WAV po ověření délky a CRC‑32. Pro diagnostiku vypíše dobu sběru podle časovače ESP32 a počet vzorků na digitálním limitu. Doba sběru zahrnuje start driveru a doručení posledního bloku. Pro přesné měření vzorkovacího času použijte známý referenční tón.
+
+S volbou `--align-ft ft8`, `ft4` nebo `ft2` PC naplánuje odeslání příkazu 250 ms před příslušnou hranicí UTC. Použijte synchronizované hodiny počítače. Při odchylce host časovače přes 100 ms skript čekající požadavek ukončí. Skutečné zpoždění USB a start ADC je potřeba změřit na rádiu. Pro první dekódování použijte začátek WAV. [Časování FT8 a FT4](https://wsjt.sourceforge.io/wsjtx-main_en.html) · [Časování FT2](https://vu2cpl.com/projects/jtdx-vu/)
+
+```powershell
+py -3 scripts/record_adc1.py COM7 ft8-slot.wav --align-ft ft8
+py -3 dsp/ft8/decode_wav.py ft8-slot.wav --mode ft8
+```
+
+Protokol `PCM1` potvrzuje příkaz `p` řádkem `PCM1 CAPTURE`. Po úspěchu následuje `PCM1 DATA` se vzorkovací frekvencí, počtem vzorků, dobou sběru v mikrosekundách, počtem vzorků na limitu a osmimístným hexadecimálním CRC‑32 dat. Za koncem řádku následují vzorky signed PCM16 little endian. Chybu sběru hlásí řádek `PCM1 ERROR`.
+
+## Provozní ověření
+
+- Porovnejte čas DMA a vzorkovací frekvenci s osciloskopem a známým tónem. Změřte souběh TFT, Wi‑Fi a baterie, odchylku `DT~` a chování při časovém skoku. [Plán zkoušek](TEST_PLAN.md)
+- Podmínky tichého dekódování ověřte zvlášť pro reproduktor a jack. Proměřte úroveň na ADC při hlasitosti od nuly po maximum, při squelchi, při přeladění i při vypnutí přijímače.
+- STOCK GPIO11 vyžaduje na V4 ověřenou původní větev, na V4B kontrolu osazení. Případný příjem z ADC2 musí použít měřené oneshot časování. Espressif nedoporučuje digitální ovladač ADC2 pro S3 kvůli ADC‑183. ADC2 sdílený s Wi‑Fi může ztrácet vzorky. [ADC‑183](https://docs.espressif.com/projects/esp-chip-errata/en/latest/esp32s3/03-errata-description/index.html) · [ADC continuous](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/adc_continuous.html) · [ADC oneshot](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/adc_oneshot.html) · [ADC kalibrace](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/adc_calibration.html)
