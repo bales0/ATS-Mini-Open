@@ -8,12 +8,12 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 
 | Funkce | Zdroj | Stav a priorita | HW a test |
 | --- | --- | --- | --- |
-| LW/MW/SW AM a FM/OIRT, místní a amatérské rozsahy | `Common.h`, `ats-mini.ino`, manuál Bands | `implemented-unverified`, P0 | Obě varianty, RF sada |
+| LW/MW/SW AM a FM/OIRT, místní a amatérské rozsahy | `Common.h`, `Main.cpp`, manuál Bands | `implemented-unverified`, P0 | Obě varianty, RF sada |
 | USB/LSB, BFO, SSB patch a volitelné AM patche | `SI4735-fixed.h`, `Patches.cpp`, `patch_init.h` | `implemented-unverified`, P0 | Obě, naladit referenční signál a přepínat AM/SSB |
-| Kroky, přímo zadaná frekvence, jemné ladění, lock, seznam pásem | `Menu.cpp`, `ats-mini.ino`, manuál Controls | `implemented-unverified`, P0 | Obě, enkodér a remote |
+| Kroky, přímo zadaná frekvence, jemné ladění, lock, seznam pásem | `Menu.cpp`, `Main.cpp`, manuál Controls | `implemented-unverified`, P0 | Obě, enkodér a remote |
 | FM/AM seek a pásmový scan, SSB podle omezení čipu | `Scan.cpp`, `Menu.cpp` | `implemented-unverified`, P0 | Obě, start/cancel a změna pásma |
 | Šířka pásma, AGC/RF attenuator, AVC, squelch, AM anténní kondenzátor, soft mute | `Menu.cpp`, `Utils.cpp`, `SI4735-fixed.h` | `implemented-unverified`, P0 | Obě, různé úrovně/šířky na generátoru |
-| FM RDS, mono/stereo, RSSI/SNR a zobrazení síly | `ats-mini.ino`, `Station.cpp`, `Menu.cpp`, `Draw.cpp` | `implemented-unverified`, P0 | Obě, FM nosná a známé RDS |
+| FM RDS, mono/stereo, RSSI/SNR a zobrazení síly | `Main.cpp`, `Station.cpp`, `Menu.cpp`, `Draw.cpp` | `implemented-unverified`, P0 | Obě, FM nosná a známé RDS |
 | NVS paměti a oblíbené, webová editace, import/export dle upstream | `Memories.cpp`, `Storage.cpp`, `Web.cpp` | `implemented-unverified`, P0 | Obě, opakovaný restart a round-trip dat |
 | Kalibrace BFO a napětí, baterie, USB nabíjení | `Battery.cpp`, `Menu.cpp`, `Storage.cpp` | `implemented-unverified`, P0 | Obě, referenční signál a multimetr |
 | Enkodér, alternativní LCD, motivy, S‑meter layout, screenshot | `Display.h`, `Layout-*.cpp`, `Themes.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, test displeje a zátěže |

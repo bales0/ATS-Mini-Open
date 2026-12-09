@@ -1,6 +1,6 @@
 # Sestavení ATS Mini Open
 
-Otevřete složku `ATS-Mini-Open` ve VS Code. V nabídce **Terminal → Run Build Task** zvolte cíl podle skutečného modulu, který je na desce. Výchozí úloha **Build universal receiver** se zeptá na typ paměti. Zvolený obraz obslouží obě zapojení ADC. Zapojení přepnete v **Settings → HW wiring** a firmware volbu použije po restartu. Pro výběr měřicího buildu použijte **Build ADC1 probe**. Výstupy jsou v `build/<target>/`. Rozšíření C/C++ čte databázi z buildu `stock-n8r2`. Po sestavení jiného cíle lze cestu v `.vscode/settings.json` přepnout.
+V běžném VS Code sestavte přijímač pomocí rozšíření **PlatformIO IDE**. Pro samostatný měřicí sketch použijte níže uvedený profil Arduino CLI. Paměťový profil vyberte podle modulu osazeného v přijímači.
 
 | Cíl | Zapojení | Flash / PSRAM | Sketch a Arduino profil |
 | --- | --- | --- | --- |
@@ -17,14 +17,20 @@ Upstream nabízí také `esp32s3-ospi`, který používá 8MiB flash nastavení 
 
 ## PlatformIO
 
-Použijte PlatformIO Core 6.2 nebo novější. Otevřete v editoru složku s `platformio.ini` a z kořene projektu sestavte variantu podle modulu. Příkaz `pio run` sestaví obě varianty. Ve Windows úloha VS Code **Build universal receiver (PlatformIO)** používá projektovou cache `build/platformio-core`.
+1. Ve VS Code otevřete kořen projektu s `platformio.ini` a použijte rozšíření **PlatformIO IDE** (`platformio.platformio-ide`) s vestavěným PlatformIO Core 6.2 nebo novějším.
+2. V postranním panelu **PlatformIO → Project Tasks** rozbalte prostředí pro svůj modul. Pro 8 MiB flash a 2 MiB QSPI PSRAM zvolte `universal-n8r2`, pro 16 MiB flash a 8 MiB OPI PSRAM zvolte `universal-n16r8`.
+3. V části **General** vyberte **Build**. Při prvním sestavení PlatformIO potřebuje přístup k síti, aby stáhlo platformu, překladač a knihovny.
+
+Balík pioarduino si při instalaci spravuje také vlastní pomocné prostředí Pythonu. V logu se může objevit `uv`, který ten balík používá k instalaci svých nástrojů.
+
+Stejné cíle lze sestavit z terminálu PlatformIO v kořeni projektu. Samotné `pio run` sestaví obě varianty.
 
 ```sh
 pio run -e universal-n8r2
 pio run -e universal-n16r8
 ```
 
-PlatformIO používá stejný Arduino ESP32 3.3.13, knihovny a tabulku oddílů jako profily výše. Výstupní `firmware.bin` a sloučený `firmware.factory.bin` jsou v `build/platformio/build/<environment>/`. Pro ruční zápis zvolte konkrétní paměťový modul podle [postupu obnovy](RECOVERY.md). Oba obrazy univerzálního firmwaru startují ve STOCK při prvním spuštění a zapojení se volí v **Settings → HW wiring**. [Vydání pioarduino](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)
+Balík platformy pioarduino dodává Arduino ESP32 3.3.13. Oba profily používají stejné verze knihoven a stejnou tabulku oddílů jako odpovídající profily Arduino CLI. Aplikační `firmware.bin` a sloučený `firmware.factory.bin` najdete v `.pio/build/<environment>/`. Před použitím úlohy **Upload** u daného profilu ověřte paměť a rozložení flash podle [postupu obnovy](RECOVERY.md). Oba univerzální obrazy při prvním spuštění použijí STOCK. Zapojení změníte v **Settings → HW wiring** a volba se použije po restartu. [Vydání pioarduino](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)
 
 ## Příkazy Arduino CLI
 
@@ -58,6 +64,6 @@ make -C ats-mini test
 python3 -m unittest discover -s tests/host
 ```
 
-Ve VS Code sestaví úloha **Build universal receiver** firmware s [volbou zapojení v menu](HARDWARE.md#volba-zapojení-ve-firmwaru). Úloha **Build ADC1_MOD receiver** sestaví pevný profil pro upravený přijímač. Skript pro Windows před případným ručním uploadem ověří variantu paměti a generaci OTA. Generace `1` patří pevnému STOCK, `129` pevnému ADC1_MOD a `130` univerzálnímu firmwaru. První přechod mezi těmito generacemi použije [postup přes USB](RECOVERY.md). V univerzálním firmwaru stačí po fyzické změně zapojení vybrat odpovídající volbu v menu. [Profily a lokální knihovny Arduino CLI](https://arduino.github.io/arduino-cli/1.6/sketch-project-file/)
+Skript pro Arduino CLI před případným ručním uploadem ověří variantu paměti a generaci OTA. Generace `1` patří pevnému STOCK, `129` pevnému ADC1_MOD a `130` univerzálnímu firmwaru. První přechod mezi těmito generacemi použije [postup přes USB](RECOVERY.md). V univerzálním firmwaru stačí po fyzické změně zapojení vybrat odpovídající volbu v menu. [Profily a lokální knihovny Arduino CLI](https://arduino.github.io/arduino-cli/1.6/sketch-project-file/)
 
-Připnuté závislosti a jejich revize jsou v [auditu](LICENSE_AUDIT.md). Arduino CLI byl zvolen kvůli shodě s upstreamem a ověřené kombinaci parallel LCD, Si4732 ovladače, USB a SSB patche. GitHub workflow jsou ruční a pro publikování mají samostatný vstup.
+Připnuté závislosti a jejich revize jsou v [auditu](LICENSE_AUDIT.md).

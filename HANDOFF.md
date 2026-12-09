@@ -1,6 +1,6 @@
-# Stav projektu k 8. 12. 2026
+# Stav projektu k 9. 12. 2026
 
-Lokální větev `ats-mini-open` vychází z tagu v2.50 a commitu `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54` z 5. 12. 2026. `upstream` je veřejný zdroj ATS Mini. Úpravy jsou v pracovním stromu nad touto historií. Pro aktualizaci nejdřív načtěte upstream a prověřte rozsah změn před přebíráním jednotlivých oprav. [Upstream vydání v2.50](https://github.com/esp32-si4732/ats-mini/releases/tag/v2.50)
+Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a63376b`. Dokumentovaný původ firmwaru je upstream v2.50, commit `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54` z 5. 12. 2026. Lokální remote `upstream` odkazuje na `esp32-si4732/ats-mini`. [Upstream vydání v2.50](https://github.com/esp32-si4732/ats-mini/releases/tag/v2.50)
 
 | Oblast | Stav |
 | --- | --- |
@@ -11,11 +11,24 @@ Lokální větev `ats-mini-open` vychází z tagu v2.50 a commitu `8c33ad47d71a1
 | Dekodéry z WAV | `verified` na PC v rozsahu uvedených zkoušek. FT8, FT4, FT2, CW, RTTY, RTTY DWD, PSK31/63/125, NAVTEX, SSTV, WEFAX, DTMF a WSPR přes `wsprd`. |
 | Provozní RF a ADC zkoušky | `blocked`. Vyžadují fyzický V4/V4B, ověření měřicích bodů, zátěže, biasu a obou poslechových větví. |
 | Univerzální firmware V4/V4B | `implemented-unverified` na zařízení. `universal-n8r2` a `universal-n16r8` mají volbu STOCK / ADC1_MOD v **Settings → HW wiring**. Volba nabývá účinku po restartu. Digitální panel v ADC1_MOD zahrnuje FT2, RTTY DWD, NAVTEX, SSTV a WEFAX. VS Code nabízí univerzální sestavení jako výchozí. [Volba zapojení](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru) |
+| PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
 | Digitální příjem P0 v ADC1_MOD | `implemented-unverified` na zařízení. FT8, FT4, CW, RTTY, PSK31, audio FFT, waterfall, odhady SNR a DT, historie, digitální panel CZ/EN a webový export. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
 
 ## Kontroly
 
-- PlatformIO Core 6.2.0 s pioarduino 55.03.313 příkazem `pio run` sestavil obě výchozí prostředí. Aplikace N8R2 má 1 913 984 B a N16R8 má 1 916 256 B. Kontrola ověřila velikost flash v hlavičkách aplikace a bootloaderu, interní SHA‑256, generaci OTA 130, variantu PSRAM, shodu binárních oddílů s Arduino CLI a obsah sloučených obrazů. Návod a umístění výstupů jsou v [BUILD](docs/open/BUILD.md#platformio).
+- Při obnově se vstupní funkce přesunuly do `ats-mini/Main.cpp`. Arduino CLI nadále otevírá sketch `ats-mini/ats-mini.ino` a PlatformIO překládá vstupní funkce přímo jako C++. Výstupy standardního buildu jsou v `.pio/build/`. Paměťové profily, pinová mapa, závislosti a oddíly zůstaly beze změny.
+- `pio run --jobs 8` s PlatformIO Core 6.2.0 a pioarduino 55.03.313 sestavil oba profily. Kontrola ověřila ESP32‑S3, flash v hlavičce aplikace a bootloaderu, interní SHA‑256, generaci OTA 130, variantu PSRAM, dvě 3MiB OTA oblasti, shodu tabulek oddílů a obsah sloučených obrazů. RAM v tabulce je údaj z linkování bez měření dynamických alokací.
+
+  | Profil | `firmware.bin` | Statická RAM | SHA-256 aplikace |
+  | --- | ---: | ---: | --- |
+  | `universal-n8r2` | 1 914 048 B | 73 380 B | `b91048dba7970b1eba12cd7014ba64f895a26d61f0e58ebaaa37f00a8004a4d3` |
+  | `universal-n16r8` | 1 916 288 B | 73 760 B | `328002684adcf166ae7b362f5738b72cb85b8cecdf60fc20bd60c6f146600998` |
+
+- Oba profily prošly také v čerstvých kopiích s oficiálním PlatformIO Core 6.2.0 z PyPI. Ověření začalo s prázdnou cache balíků. PlatformIO stáhlo překladač, framework a knihovny podle `platformio.ini`. Aplikace z této kontroly mají 1 914 224 B a 1 916 464 B a prošly stejnou kontrolou obrazů a oddílů.
+
+- Příkaz `arduino-cli compile --jobs 8 --warnings all ats-mini` prošel s Arduino CLI 1.6.0 a výchozím STOCK profilem `esp32s3-ospi`. Linker vykázal 1 830 131 B programu a 63 120 B statické RAM. Převzatá knihovna PU2CLR SI4735 2.1.8 vydala známá varování. Kontroly `prek` prošly v oddělené pracovní kopii po normalizaci konců řádků.
+
+- Historický build PlatformIO před obnovou měl aplikace N8R2 1 913 984 B a N16R8 1 916 256 B. Zahrnoval kontrolu shody binárních oddílů s Arduino CLI.
 
 - Před přidáním PlatformIO vznikly aktuální univerzální obrazy s NAVTEX, SSTV a WEFAX. Aplikace N8R2 má 1 912 064 B a N16R8 má 1 914 336 B. Při zaseknutí detekce knihoven v Arduino CLI se překlad a linkování dokončily přímo recepty Espressif 3.3.13 se shodnými připnutými objekty ostatních knihoven a core. Esptool ověřil integritu obou obrazů, metadata OTA 130 a shodnou tabulku oddílů. Aplikační i sloučené obrazy jsou v `build/universal-n8r2-wefax/` a `build/universal-n16r8-wefax/`.
 
