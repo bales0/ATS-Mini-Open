@@ -8,6 +8,8 @@ FT8, FT4 a FT2 hledají zprávy průběžně. **AUTO** používá dostupný UTC 
 
 Pro krátkovlnný FT příjem nalaďte stanici v USB ještě před otevřením panelu. RTTY DWD používá 50 Bd a posun 450 Hz s nastavitelným mark tónem, polaritou a AFC.
 
+Digitální panel ukazuje stav signálu ještě před dokončením zprávy nebo snímku. Zelená označuje rozpoznanou synchronizaci FT, přijatá data, hlavičku SSTV VIS, opakované fázování WEFAX nebo pokračující obrazový signál. Žlutá označuje tón CW, nosnou v pásmu PSK nebo dvojici tónů FSK. Tyto žluté stavy pomáhají s naladěním. Jakmile důkaz o signálu zestárne nebo se změní příjem, panel se vrátí do hledání.
+
 V nastavení **FT hloubka analýzy** je pro FT8, FT4 a FT2 volba **AUTO DEEP**. Příjem běží jako v režimu **NORMAL**. Při volné kapacitě zkouší dodatečnou korekci driftu u kandidátů se silnou synchronizací, kteří prvním průchodem neprošli. Při nedostatku paměti panel ukáže **NORMAL**. Po uvolnění paměti lze AUTO DEEP obnovit novým spuštěním příjmu. Příchozí živý blok má před dodatečným pokusem přednost. `/digital.json` uvádí dostupnost AUTO DEEP, počet pokusů, výsledků s platným dekódem, přeskočení a nejdelší dobu pokusu.
 
 Panel uchovává 20 posledních řádků. `/digital.tsv` exportuje historii a u FT také monotónní čas signálu `signal_mono_us`. Výsledek bez přiřazeného UTC slotu má `utc_epoch_us` rovno nule. `/spectrum.csv` exportuje poslední platné spektrum ve dBFS s časem středu FFT, příznakem platného UTC, indexem PCM vzorku a epochou příjmu. V nastavení panelu lze změnit paletu waterfallu, rychlost a dynamický rozsah. Text CW, RTTY, RTTY DWD a PSK se objevuje po blocích.
@@ -26,15 +28,15 @@ Spusťte některý režim v **Digital audio**, včetně samotného spektra. Na w
 
 ### SSTV
 
-Po naladění SSTV signálu otevřete **Digital audio → SSTV** a kliknutím spusťte příjem. Podle platné hlavičky VIS přijímač zvolí **Robot 36, Martin M1/M2 nebo Scottie S1/S2**. V **SSTV without VIS** zvolte **AUTO** nebo známý formát pro příjem uprostřed obrázku. Takový snímek začíná prvním rozpoznaným řádkem a je označený jako částečný. **SSTV AFC** ovládá průběžnou frekvenční korekci. Po krátké ztrátě synchronizace se přijímač pokusí navázat. Chybějící řádky mezi zachycenými částmi zůstanou černé a panel zobrazí jejich počet.
+Po naladění SSTV signálu otevřete **Digital audio → SSTV** a kliknutím spusťte příjem. Podle platné hlavičky VIS přijímač zvolí **Robot 36/72, Martin M1/M2, Scottie S1/S2 nebo PD120/180/290**. V **SSTV without VIS** zvolte **AUTO** nebo známý formát pro příjem uprostřed obrázku. Takový snímek začíná prvním rozpoznaným řádkem a je označený jako částečný. **SSTV AFC** ovládá průběžnou frekvenční korekci. Po krátké ztrátě synchronizace se přijímač pokusí navázat. Chybějící řádky mezi zachycenými částmi zůstanou černé a panel zobrazí jejich počet.
 
-Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení k webu rádia. Plný BMP má 320 × 240 pixelů u Robot 36 a 320 × 256 u Martin a Scottie. Částečný export má v názvu `partial`. Poslední export zůstává k dispozici i při příjmu nového snímku. [Časování a kódy VIS](https://www.sstv-handbook.com/download/sstv-handbook.pdf)
+Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení k webu rádia. Plný BMP má 320 × 240 u Robot, 320 × 256 u Martin a Scottie, 640 × 496 u PD120/180 a 800 × 616 u PD290. Při nedostatku souvislé PSRAM se PD ukládá v šířce 320 pixelů se stejnou výškou. Částečný export má v názvu `partial`. Poslední export zůstává k dispozici i při příjmu nového snímku. [Časování a kódy VIS](https://www.classicsstv.com/downloads/daytonpaper.pdf)
 
 ### WEFAX
 
 Nalaďte fax v USB tak, aby střed obrazového pásma ležel okolo 1 900 Hz, a otevřete **Digital audio → WEFAX**. Výchozí režim je 120 řádků za minutu a automatický začátek podle fázovacích impulsů. V nastavení panelu lze vybrat 60, 90, 100, 120, 180 nebo 240 LPM, ruční začátek, obrácenou polaritu i korekci sklonu v desetinách pixelu na řádek. Výstupní rastr 576 pixelů na řádek je velikost uloženého vzorkování obrazu.
 
-Po kliknutí se příjem spustí. Náhled sleduje nejnovější část snímku. Druhým kliknutím potvrďte konec a stáhněte BMP na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Při dosažení 1 200 řádků se příjem ukončí sám. Koncový tón APT se zatím nepoužívá. Přerušený snímek se neexportuje. [Referenční tóny a rychlosti WEFAX](https://sstv.org.uk/docs/weather-fax/)
+Po kliknutí se příjem spustí. Náhled sleduje nejnovější část snímku. Druhým kliknutím potvrďte konec a stáhněte BMP na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Příjem se ukončí také při rozpoznání koncové sekvence APT 450 Hz nebo na 1 200 řádcích. Po přerušení se už uložené řádky exportují jako `partial`. [Referenční tóny a rychlosti WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
 
 ## Samostatný měřicí firmware
 

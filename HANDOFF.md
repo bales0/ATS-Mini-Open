@@ -58,6 +58,20 @@ Základ je revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16` s lokálními změn
 
 Lokální protokoly, ověřené obrazy, měření a diff jsou v ignorované složce `build/auto-deep-c-9f2cb2d/`.
 
+## Indikace příjmu, SSTV PD a fázování WEFAX
+
+Základ je `c5b13ceebdfd5532c24777c9e433f5f6fdfce9b5`. Digitální panel rozsvítí zelenou indikaci při synchronizaci FT, platné hlavičce SSTV, opakovaném fázování WEFAX nebo nových datech. U CW, PSK a FSK odlišuje žlutý tónový indikátor od dekódovaných dat. Stav zaniká po ztrátě důkazu o signálu nebo při přeladění. Piny, ADC 48 kHz, poměr decimace a konfigurace PlatformIO zůstaly stejné.
+
+- `verified` sestavení a obrazy. Standardní `pio run --jobs 8` prošel z kořene projektu. N8R2 má 1 942 016 B v obrazu a 73 988 B statické RAM, N16R8 má 1 944 240 B a 74 384 B. Ověření zahrnulo checksum, SHA‑256, variantu PSRAM, flash 8/16 MiB a dva 3MiB OTA sloty. Prošel výchozí STOCK přes `arduino-cli compile --jobs 8 --warnings all ats-mini`, dva host testy audio FFT a kontroly `uv run prek run --all-files` v normalizované pracovní kopii.
+- `verified` hostitelský DSP. Na šesti referenčních WAV pro každý režim se indikace objevila před první zprávou u 6/6 FT8, 6/6 FT4 a 5/6 FT2. První detekce přišla za 1,60–1,92 s u FT8, 2,30–5,57 s u FT4 a 1,06–1,95 s u FT2. Bílý šum a stejný souvislý tón za šest minut souhrnného testu indikaci nevyvolaly. Host měří okamžik v PCM. K latenci na rádiu se přidává čekání na blok a překreslení.
+- `verified` na PC. Robot 72 má 320 × 240 s jedním chybějícím řádkem. PD120 a PD180 mají 640 × 496, PD290 má 800 × 616. Na testovacích kartách PD se dekódovaly všechny řádky s totožným výsledkem při blocích 383 a 1 500 vzorků. Sedm záznamů ISS dalo šest úplných snímků PD120/180 a jeden částečný. [Robot a PD timing](https://www.classicsstv.com/downloads/daytonpaper.pdf)
+- `verified` na PC. Fázování testovací meteorologické mapy se podařilo udržet až do přechodu na obraz v čase 32,125 s. Průběžný režim vydal 1 132 řádků a uložil dostupný obraz jako částečný. Testovací karta skončila na APT po 302 řádcích. Na syntetickém obrazu se osm obrazových řádků zachovalo při koncové sekvenci 450 Hz. Kontrolní 300Hz sekvence příjem neukončila. [WEFAX APT](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
+- `verified` na PC. Výsledky 1 456 původních FT průchodů, 108 kontrol hranic bloků a přerušení a 36 průchodů CW, RTTY, NAVTEX, PSK a DTMF souhlasí s etapou C.
+- `verified` na PC jako lokální prototyp WSPR. Po převodu na 375 komplexních vzorků/s použil 395 500 B kvantizované spektrální historie a z místního `150426_0918.wav` přečetl 6 z 9 položek nezávislého výpisu. Po posunu stejného vstupu o 4,7 s přečetl 7 z 9. Souhlasily texty a frekvence s rozdílem do 0,3 Hz. Na 120 s generovaného šumu nedal žádný výsledek. Nižší práh vyrobil dva výsledky bez shody v referenčním výpisu. Prototyp je v ignorovaném `build/digital-signal-c5b13ce/wspr-prototype.py`. [Protokol WSPR](https://r9ofg.ru/_content/wspr_manual/download/wspr_coding_process.pdf) · [Nezávislý výpis](https://using.tech/posts/wspr-spread/)
+- `implemented-unverified` na přijímači. Ověřit odezvu indikace na slabé a rušené signály, zatížení FT fronty, rozměry a barvy BMP, úsporný režim PD a přerušený WEFAX na obou variantách. Nativní WSPR a další plánované režimy zůstávají otevřené. [Matice funkcí](docs/open/FEATURE_MATRIX.md#zbývající-dekodéry)
+
+Lokální protokoly, ověřené obrazy, rastry a diff jsou v ignorované složce `build/digital-signal-c5b13ce/`.
+
 ## Aktuální etapa obnovy dekodérů
 
 - FT8, FT4 a FT2 používají omezenou historii magnitud. Při chybějícím UTC dávají výsledky v režimech AUTO a SIGNAL s monotónním časem signálu. DEEP může zopakovat omezený počet pokusů s odhadem frekvenčního driftu ze synchronizačních symbolů.

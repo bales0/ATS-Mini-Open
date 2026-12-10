@@ -42,12 +42,12 @@ Přehrávač končí posledním vzorkem souboru. Pro samostatné měření konce
 | RTTY, RTTY DWD | 45,45 Bd / 170 Hz a 50 Bd / 450 Hz. ITA2, přepnutí písmena/číslice, `--mark`, `--space`, `--baud`, `--reverse` a hledání frekvenčního posunu přes `--afc`. [Provozní parametry DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2) |
 | PSK31, PSK63, PSK125 | Diferenciální BPSK, ASCII Varicode, vyhledání časové fáze a korekce malého frekvenčního posunu kolem nastaveného `--tone`. [Specifikace PSK31](https://www.arrl.org/psk31-spec) |
 | NAVTEX | 100 Bd, CCIR 476 a SITOR‑B s opakovanými kódy. Výchozí mark/space 1585/1415 Hz. `--station` a `--subject` filtrují celé zprávy. [Popis SITOR‑B a rámců NAVTEX](https://github.com/airframesio/xng/blob/master/docs/notes/NAVTEX.md) |
-| SSTV | Detekce VIS s paritou. Robot 36, Martin M1/M2, Scottie S1/S2. Export RGB PPM s příponou `.ppm`. Vyžaduje celý snímek od hlavičky VIS. [Specifikace časování SSTV](https://www.classicsstv.com/downloads/daytonpaper.pdf) |
-| WEFAX | Grayscale PGM s příponou `.pgm`, ruční LPM a šířka rastru podle profilu stanice, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup. Automatické rozpoznání koncového APT se zatím nepoužívá. [Profily a tóny WEFAX](https://sstv.org.uk/docs/weather-fax/) |
+| SSTV | Detekce VIS s paritou. Robot 36/72, Martin M1/M2, Scottie S1/S2, PD120/180/290. Export RGB PPM s příponou `.ppm`. Režim jednoho vstupu vyžaduje snímek od hlavičky VIS. [Specifikace časování SSTV](https://www.classicsstv.com/downloads/daytonpaper.pdf) |
+| WEFAX | PGM s příponou `.pgm`, volitelné LPM, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup. Průběžné přehrání se ukončí při rozpoznání sekvence APT 450 Hz. [Profily a tóny WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289) |
 | WSPR | Externí `wsprd` z WSJT‑X jako samostatný proces. Celý slot 12 kHz s názvem `YYMMDD_HHMM.wav` a frekvencí USB dial v MHz. Ve Windows použijte `wsprd.exe` s potřebnými DLL. [WSJT‑X v3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) |
 | DTMF | Rozpoznání dvojic tónů 4 × 4 včetně A–D. |
 
-Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 150 s pro SSTV a 900 s pro WEFAX. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
+Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 310 s pro SSTV a 900 s pro WEFAX. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
 
 Výstup TSV pro FT režimy obsahuje audio frekvenci, odhad pozice synchronizace v okně, skóre synchronizace a text zprávy. Čas zahrnuje posun analýzy FFT a slouží pro relativní porovnání v témže nástroji. Skóre se uvádí v jednotkách dekodéru. UTC, kalibrované SNR a ekvivalent WSJT‑X `DT` vyžadují samostatnou časovou a úrovňovou kalibraci. Hashovaný volací znak bez známého protějšku se zobrazí jako `<...>`.
 

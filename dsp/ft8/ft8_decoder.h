@@ -53,7 +53,8 @@ public:
     ~Ft8Decoder();
 
     void reset();
-    void append(const std::int16_t* samples, std::size_t count);
+    void append(const std::int16_t* samples, std::size_t count, bool observeSync = false);
+    std::optional<float> takeSync();
     // Analyze complete symbols. The offset is relative to the window, without UTC.
     std::vector<Ft8Message> decode(bool estimateSnr = false) const;
     // Streaming callers append at most this many samples before searching again.

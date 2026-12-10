@@ -116,7 +116,7 @@ def main():
             elif args.mode in ("sstv", "wefax"):
                 if args.output is None:
                     raise ValueError("image modes require --output")
-                limit = 150 if args.mode == "sstv" else 900
+                limit = 310 if args.mode == "sstv" else 900
                 if not 8000 <= rate <= 48000 or frames > limit * rate:
                     raise ValueError(f"image mode accepts up to {limit} seconds at 8000 to 48000 Hz")
                 native.append(str(rate))

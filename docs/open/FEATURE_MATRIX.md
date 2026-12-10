@@ -45,8 +45,9 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | WSPR | `verified` přes externí wsprd na PC, `planned` na zařízení, P1 | WSJT‑X v3.0.2, devět výsledků na referenčním záznamu. | PC, rádio podmíněně |
 | NAVTEX | `verified` referenční WAV ve stávajícím PC dekodéru, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, průběžná historie a TSV, nastavitelná polarita, filtry stanice a typu. | Obě s ADC1_MOD |
 | RTTY DWD | `verified` na syntetickém WAV, `implemented-unverified` na zařízení, P1 | Profil 50 Bd a 450 Hz s testem polarity a posunu nosné. | Obě s ADC1_MOD |
-| SSTV | `implemented-unverified`, P1 | Pět původních formátů, ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP. Zopakovat starší syntetickou regresi a ověřit na rádiu. | Obě s ADC1_MOD |
-| WEFAX | `verified` na syntetickém WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Ruční konec nebo limit 1 200 řádků. | Obě s ADC1_MOD |
+| SSTV | `verified` na PC pro devět formátů, `implemented-unverified` na zařízení, P1 | Ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP a užší export PD při nedostatku PSRAM. | Obě s ADC1_MOD |
+| WEFAX | `verified` na WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Konec ručně, podle APT 450 Hz nebo po 1 200 řádcích. | Obě s ADC1_MOD |
+| Včasný indikátor příjmu | `verified` v host testu FT synchronizace, `implemented-unverified` na zařízení | Rozpoznaná synchronizace, fázování, hlavička VIS a obrazové řádky. U textových režimů také pomocné tónové indikátory. | Obě s ADC1_MOD |
 | FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
 | FT8/4/2 AUTO DEEP | `verified` hostitelský DSP na referenčních WAV, `implemented-unverified` plánování na přijímači | Následné dekódování po korekci driftu jen při volné kapacitě. Změřit přínos v živém RF, dopad na latenci a chování při souběhu s Wi-Fi. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
@@ -68,9 +69,18 @@ U všech implementovaných režimů níže je zdroj `implemented-unverified` pro
 | PSK31, PSK63, PSK125 | `verified` host přehrání. PSK125 vyžaduje u krátké předlohy koncové ticho pro průběžný výsledek. |
 | DTMF | `verified` obě referenční sekvence a změna velikosti bloků. |
 | SSTV Robot 36, Martin M1/M2, Scottie S1/S2 | `verified` raster všech pěti formátů. U vybraných předloh chybí řádky. |
-| SSTV Robot 72 a PD | `planned`. Korpus obsahuje také nepodporované VIS. |
+| SSTV Robot 72 a PD120/180/290 | `verified` na místních testovacích kartách. PD120/180 ověřeny také ze záznamů ISS. |
 | WEFAX | `verified` přehrání testovací karty. U úplné mapy chybí potvrzený začátek fázování. |
 | WSPR a další plánované režimy | `planned` v přijímači. |
+
+## Zbývající dekodéry
+
+| Režim | Rozsah pro příští ověření |
+| --- | --- |
+| WSPR | `planned` nativně. Základ je úzkopásmová komplexní historie, vyhledání časové a frekvenční synchronizace a konvoluční FEC s validací obsahu. Při 375 komplexních vzorcích za sekundu zabere 120 s s 16bitovým I/Q 180 000 B. Ověřit filtr pro užitečné pásmo, drift, počty shod vůči samostatnému `wsprd` a latenci na N8R2. [Parametry WSPR](https://www.arrl.org/wspr) |
+| Hell, MFSK/Olivia, DominoEX, MT63 | `planned`. Každý režim potřebuje vlastní synchronizaci, referenční modulátor a měření chyb při rušení. |
+| JS8, JT65/JT9, FST4/FST4W, JTTY a rychlejší PSK | `planned`. Nejprve ověřit konkrétní variantu rámce, dostupný referenční WAV a vlastní kódování; společný frontend může sdílet PCM. |
+| Packet/APRS | `planned` pro 1200 Bd AFSK. Potřebuje průběžné časování Bell 202, rámce AX.25 a ověřené FCS. |
 
 ## Funkční reference
 

@@ -26,9 +26,9 @@ Hodnoty pro probe zahrnují USB záznam. Ten alokuje svůj buffer v PSRAM až po
 
 ## Provozní rozpočet
 
-SSTV má v PSRAM dva PCM bloky po 125 ms (celkem 6 000 B), kruhovou historii průchodů nulou (4 096 záznamů, nejvýše 65 536 B) a snímek RGB565 do 163 840 B. Poslední uzavřený snímek může zůstat v paměti vedle rozpracovaného. HTTP může dočasně držet starší snímek během stahování. Souběh s Wi‑Fi vyžaduje měření na N8R2 i N16R8.
+SSTV má v PSRAM dva PCM bloky po 125 ms (celkem 6 000 B) a kruhovou historii průchodů nulou pro nejdelší dvojřádek PD (6 656 záznamů, nejvýše 106 496 B). RGB565 zabere do 163 840 B u původních formátů a Robot 72, do 634 880 B u PD120/180 a do 985 600 B u PD290. Při nedostatku souvislé PSRAM použije zmenšený výstup PD široký 320 pixelů, pokud se do PSRAM vejde. Poslední uzavřený snímek může zůstat vedle rozpracovaného a HTTP může při stahování držet starší snímek. Souběh vyžaduje měření na N8R2 i N16R8.
 
-WEFAX používá stejné PCM bloky, kruhovou historii do 131 072 B a obraz do 691 200 B v PSRAM. Obraz má 576 × nejvýše 1 200 jednobajtových odstínů šedi. Při exportu se BMP kóduje po částech. Největší volný blok při souběhu s Wi‑Fi a stažením dřívějšího snímku zůstává k ověření na N8R2.
+WEFAX používá stejné PCM bloky, kruhovou historii do 131 072 B (do 196 608 B při 60 LPM) a obraz do 691 200 B v PSRAM. Obraz má 576 × nejvýše 1 200 jednobajtových odstínů šedi. Při exportu se BMP kóduje po částech. Největší volný blok při souběhu s Wi‑Fi a stažením dřívějšího snímku zůstává k ověření na N8R2.
 
 - 320 × 170 × 2 B je 108 800 B na jeden 16bitový sprite. Upstream jej žádá v PSRAM. Skutečné režie alokátoru a počet souběžných bufferů bude nutné měřit.
 - Probe konfiguruje 8192 B pool ADC a 512 B rámec. ADC1 TYPE2 záznam má na S3 4 B. Při 48 ksample/s představuje 8192 B přibližně 42,7 ms surových výsledků. Další režie driveru a DMA descriptorů se zjišťuje na hardwaru.

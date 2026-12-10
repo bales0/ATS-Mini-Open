@@ -197,7 +197,8 @@ static void webReceivedImage(AsyncWebServerRequest *request, digital::Mode mode)
   response->addHeader("Cache-Control", "no-store");
   if(image->partial) response->addHeader("X-Image-Partial", "1");
   response->addHeader("Content-Disposition", mode == digital::Mode::Wefax ?
-                      "attachment; filename=ats-wefax.bmp" : image->partial ?
+                      (image->partial ? "attachment; filename=ats-wefax-partial.bmp" : "attachment; filename=ats-wefax.bmp") :
+                      image->partial ?
                       "attachment; filename=ats-sstv-partial.bmp" : "attachment; filename=ats-sstv.bmp");
   request->send(response);
 }

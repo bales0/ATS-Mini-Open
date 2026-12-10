@@ -16,6 +16,7 @@ struct Raster {
 
 constexpr unsigned SstvWidth = 320;
 const char* sstvName(unsigned vis);
+unsigned sstvWidth(unsigned vis);
 unsigned sstvHeight(unsigned vis);
 
 enum class SstvEvent { Started, StartedPartial, Row, MissingRow, Interrupted };
@@ -37,7 +38,7 @@ private:
 
 constexpr unsigned WefaxWidth = 576;
 constexpr unsigned WefaxMaxRows = 1200;
-enum class WefaxEvent { Started, Row, Finished };
+enum class WefaxEvent { Started, Row, Finished, Phasing, Video };
 // Row events borrow WefaxWidth grayscale pixels until the callback returns.
 using WefaxSink = void (*)(void* context, WefaxEvent event, unsigned row, const std::uint8_t* pixels);
 

@@ -214,6 +214,7 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                 case ats::SstvEvent::StartedPartial:
                     out.vis = mode;
                     out.limit = ats::sstvHeight(mode);
+                    out.raster.width = ats::sstvWidth(mode);
                     out.partial = event == ats::SstvEvent::StartedPartial;
                     return;
                 case ats::SstvEvent::Interrupted:
@@ -240,7 +241,11 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                                 [](void* context, ats::WefaxEvent event, unsigned row, const std::uint8_t* pixels) {
             auto& out = *static_cast<ReplayImage*>(context);
             if (event == ats::WefaxEvent::Row) out.row(row, pixels);
-            if (event == ats::WefaxEvent::Finished) out.ended = true;
+            if (event == ats::WefaxEvent::Finished) {
+                out.raster.height = std::min(out.raster.height, row);
+                out.raster.pixels.resize(out.raster.width * out.raster.height);
+                out.ended = true;
+            }
         }, &image);
         replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
             if (gap) {
@@ -260,7 +265,7 @@ void decodeImage(int argc, char** argv) {
     const bool sstv = std::string_view(argv[1]) == "sstv";
     if ((sstv && argc != 3) || (!sstv && argc != 9)) throw std::invalid_argument("invalid image decoder arguments");
     const int rate = std::stoi(argv[2]);
-    const auto pcm = readAudio(rate, sstv ? 150 : 900);
+    const auto pcm = readAudio(rate, sstv ? 310 : 900);
     const ats::AudioView audio{pcm.data(), pcm.size(), rate};
     const auto raster = sstv ? ats::decodeSstv(audio) : ats::decodeWefax(audio, std::stod(argv[3]),
                         std::stoul(argv[4]), std::stod(argv[5]), std::string_view(argv[6]) == "1",

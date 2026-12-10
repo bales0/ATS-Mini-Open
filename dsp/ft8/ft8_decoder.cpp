@@ -23,6 +23,52 @@ constexpr std::size_t symbolSamples = Ft8Decoder::sampleRate * 160 / 1000;
 static_assert(Ft8Decoder::minSamples == FT8_NN * symbolSamples);
 static_assert(FtDriftRetry{}.likelihood.size() == FTX_LDPC_N);
 
+std::optional<float> latestSync(const monitor_t& monitor) {
+    const auto& wf = monitor.wf;
+    const bool ft8 = wf.protocol == FTX_PROTOCOL_FT8;
+    const int tones = ft8 ? 8 : 4;
+    const int length = ft8 ? FT8_LENGTH_SYNC : FT4_LENGTH_SYNC;
+    const int first = wf.num_blocks - length;
+    if (first < 1) return {};
+    int best = 0;
+    float hz = 0;
+    const auto groupScore = [&](const WF_ELEM_T* start, const std::uint8_t* pattern, int allowedMisses) {
+        int score = 0;
+        for (int i = 0; i < length; ++i) {
+            const auto* row = start + i * wf.block_stride;
+            const int expected = WF_ELEM_MAG_INT(row[pattern[i]]);
+            int competing = 0;
+            for (int t = 0; t < tones; ++t) {
+                if (t != pattern[i]) competing = std::max(competing, WF_ELEM_MAG_INT(row[t]));
+            }
+            if (expected < 92 || expected - competing < 4) {
+                if (!allowedMisses--) return 0;
+                continue;
+            }
+            score += expected - competing;
+        }
+        return score;
+    };
+    for (int phase = 0; phase < wf.time_osr * wf.freq_osr; ++phase) {
+        const auto* start = wf.mag + first * wf.block_stride + phase * wf.num_bins;
+        for (int bin = 0; bin <= wf.num_bins - tones; ++bin) {
+            for (int group = ft8 ? 0 : 1; group < (ft8 ? 1 : FT4_NUM_SYNC); ++group) {
+                if (!ft8 && first < 1 + group * FT4_SYNC_OFFSET) break;
+                const auto* pattern = ft8 ? kFT8_Costas_pattern : kFT4_Costas_pattern[group];
+                const int score = groupScore(start + bin, pattern, 0);
+                if (score < length * (ft8 ? 12 : 18) || score <= best) continue;
+                // One four-tone group can also occur in noise. Require the previous
+                // group at the same frequency and at the protocol's symbol spacing.
+                if (!ft8 && groupScore(start + bin - FT4_SYNC_OFFSET * wf.block_stride,
+                                       kFT4_Costas_pattern[group - 1], 1) < length * 10) continue;
+                best = score;
+                hz = (monitor.min_bin + bin + float(phase % wf.freq_osr) / wf.freq_osr) / monitor.symbol_period;
+            }
+        }
+    }
+    return best ? std::optional<float>(hz) : std::nullopt;
+}
+
 float snrIn2500Hz(const monitor_t& monitor, const ftx_candidate_t& candidate) {
     const auto& wf = monitor.wf;
     const bool ft8 = wf.protocol == FTX_PROTOCOL_FT8;
@@ -65,6 +111,7 @@ struct Ft8Decoder::State {
     monitor_t monitor{};
     std::array<float, symbolSamples> symbol{};
     std::size_t samples = 0;
+    std::optional<float> syncHz;
     const std::size_t windowSamples;
     const std::size_t requiredSamples;
 
@@ -90,9 +137,10 @@ Ft8Decoder::~Ft8Decoder() = default;
 void Ft8Decoder::reset() {
     monitor_reset(&state_->monitor);
     state_->samples = 0;
+    state_->syncHz.reset();
 }
 
-void Ft8Decoder::append(const std::int16_t* samples, std::size_t count) {
+void Ft8Decoder::append(const std::int16_t* samples, std::size_t count, bool observeSync) {
     if ((count != 0 && samples == nullptr) || count > state_->windowSamples - state_->samples) {
         throw std::invalid_argument("PCM exceeds the FT slot or the input pointer is invalid");
     }
@@ -103,12 +151,21 @@ void Ft8Decoder::append(const std::int16_t* samples, std::size_t count) {
         state.symbol[offset++] = samples[i] / 32768.0f;
         if (offset == block) {
             monitor_process(&state.monitor, state.symbol.data());
+            if (observeSync) {
+                // Scan at most one new symbol at a time, keeping the FFT history shared with LIVE.
+                if (auto hz = latestSync(state.monitor)) state.syncHz = hz;
+            }
             offset = 0;
         }
     }
     state.samples += count;
 }
 
+std::optional<float> Ft8Decoder::takeSync() {
+    const auto result = state_->syncHz;
+    state_->syncHz.reset();
+    return result;
+}
 std::vector<Ft8Message> Ft8Decoder::decode(bool estimateSnr) const {
     if (state_->samples < state_->requiredSamples) {
         throw std::invalid_argument("PCM window is shorter than one complete FT transmission");

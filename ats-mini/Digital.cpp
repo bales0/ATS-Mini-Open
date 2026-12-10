@@ -31,7 +31,7 @@ constexpr int SstvFormatField = 22;
 constexpr int SstvAfcField = 23;
 constexpr int LastField = SstvAfcField;
 constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
-constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 44, 40, 60, 56};
+constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 12, 44, 40, 60, 56, 95, 96, 94};
 constexpr int ChartX = 8;
 constexpr int ChartY = 37;
 constexpr int ChartWidth = digital::SpectrumBins * 2;
@@ -76,6 +76,25 @@ void drawText(const char *text, int x, int y, const lgfx::IFont *font = FONT_SMA
   spr.setTextDatum(TL_DATUM);
   spr.setTextColor(TFT_WHITE, TH.bg);
   spr.drawString(text, x, y, font);
+}
+
+void drawSignal(digital::Signal signal, int x, int y) {
+  using digital::Signal;
+  const char *label = tr("Seeking signal", "Hledam signal");
+  switch(signal) {
+    case Signal::Tone: label = tr("CW tone", "Ton CW"); break;
+    case Signal::Carrier: label = tr("PSK carrier", "Nosna PSK"); break;
+    case Signal::Fsk: label = tr("FSK tones", "Tony FSK"); break;
+    case Signal::Data: label = tr("Data decoded", "Data prijata"); break;
+    case Signal::Sync: label = tr("FT sync", "FT synchronizace"); break;
+    case Signal::Vis: label = tr("VIS received", "VIS prijat"); break;
+    case Signal::Phasing: label = tr("Fax phasing", "Fazovani faxu"); break;
+    case Signal::Video: label = tr("Image signal", "Obrazovy signal"); break;
+    case Signal::None: break;
+  }
+  spr.setTextDatum(TL_DATUM);
+  spr.setTextColor(signal >= Signal::Data ? TFT_GREEN : signal != Signal::None ? TFT_YELLOW : TFT_WHITE, TH.bg);
+  spr.drawString(label, x, y, FONT_DEFAULT);
 }
 
 const char *fieldName(int index) {
@@ -285,9 +304,10 @@ void drawImage(const digital::Snapshot &data) {
       else snprintf(line, sizeof(line), "%s", tr("Partial image", "Castecny snimek"));
       drawText(line, InfoX, ImageY + 33, FONT_DEFAULT);
     }
-    if(image.complete || (!fax && image.interrupted && image.rows))
+    if(image.complete || (image.interrupted && image.rows))
       drawText(fax ? "BMP: /wefax.bmp" : "BMP: /sstv.bmp", InfoX, ImageY + 47, FONT_DEFAULT);
     else if(image.interrupted) drawText(tr("Image interrupted", "Snimek prerusen"), InfoX, ImageY + 43, FONT_DEFAULT);
+    if(active) drawSignal(data.signal, InfoX, ImageY + 11);
   } else {
     const char *waiting = fax ? (settings.faxAutoPhase ? tr("Waiting for phasing", "Cekam na fazovani")
                                                      : tr("Starting WEFAX", "Spoustim WEFAX"))
@@ -295,7 +315,8 @@ void drawImage(const digital::Snapshot &data) {
                                 tr("Looking for sync", "Hledam synchronizaci");
     const char *status = data.state == State::Error && data.mode == settings.mode ? stateName(data.state) :
                          active ? waiting : tr("Click to start", "Kliknutim spustit");
-    drawText(status, ChartX, ImageY + 11);
+    if(active && data.signal != digital::Signal::None) drawSignal(data.signal, ChartX, ImageY + 11);
+    else drawText(status, ChartX, ImageY + 11);
   }
   if(active) {
     snprintf(line, sizeof(line), "%.0f dBFS  ADC %lu  DSP %lu", data.rmsDbfs,
@@ -447,6 +468,7 @@ void digitalDraw() {
   snprintf(line, sizeof(line), "ADC %lu  RF %lu  DSP %lu  %s %u", (unsigned long)data.adcDiscontinuities,
            (unsigned long)data.rfDiscontinuities, (unsigned long)data.decoderDrops, tr("rail", "limit"), data.rail);
   drawText(line, ChartX, 96, FONT_DEFAULT);
+  if(settings.mode != Mode::Spectrum) drawSignal(data.signal, 214, 96);
   snprintf(line, sizeof(line), "%.0f dBFS", data.rmsDbfs);
   drawText(line, 275, 48, FONT_DEFAULT);
   if(data.maxDecodeUs) {

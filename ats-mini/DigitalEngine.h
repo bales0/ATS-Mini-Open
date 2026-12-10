@@ -12,6 +12,7 @@ inline constexpr bool isFt(Mode mode) {
 }
 inline constexpr bool isImage(Mode mode) { return mode == Mode::Sstv || mode == Mode::Wefax; }
 enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
+enum class Signal : uint8_t { None, Tone, Carrier, Fsk, Data, Sync, Vis, Phasing, Video };
 enum class TimeSync : uint8_t { Auto, Signal, Utc };
 enum class Depth : uint8_t { Fast, Normal, Deep, AutoDeep };
 struct Config {
@@ -78,6 +79,7 @@ struct Snapshot {
   uint32_t decoderStackFree;
   int64_t spectrumSampleUs;
   int64_t spectrumUtcUs;
+  int64_t signalUntilUs;
   uint64_t spectrumSampleIndex;
   uint32_t spectrumGeneration;
   float rmsDbfs;
@@ -88,6 +90,7 @@ struct Snapshot {
   bool spectrumValid;
   bool deepAvailable;
   State state;
+  Signal signal;
   Mode mode;
 };
 

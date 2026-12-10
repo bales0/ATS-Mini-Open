@@ -81,6 +81,17 @@ portMUX_TYPE irqLock = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE snapshotLock = portMUX_INITIALIZER_UNLOCKED;
 Snapshot output{};
 uint8_t historyWrite;
+
+void reportSignal(uint32_t generation, Signal signal, int64_t sampleUs, int64_t holdUs) {
+  const int64_t until = sampleUs + holdUs;
+  portENTER_CRITICAL(&snapshotLock);
+  if(session.requested && generation == session.generation &&
+     (signal == Signal::None || output.signalUntilUs <= sampleUs || signal >= output.signal)) {
+    output.signal = signal;
+    output.signalUntilUs = signal == Signal::None ? 0 : until;
+  }
+  portEXIT_CRITICAL(&snapshotLock);
+}
 struct ImageReception {
   std::shared_ptr<ReceivedImage> image;
   std::shared_ptr<const ReceivedImage> saved;
@@ -205,7 +216,7 @@ void interruptImageLocked(Mode mode) {
   auto &info = reception.info;
   if(!info.limit || info.complete || info.interrupted) return;
   info.interrupted = true;
-  if(mode == Mode::Sstv && info.rows) {
+  if(info.rows) {
     info.partial = true;
     reception.image->height = info.rows;
     reception.image->partial = true;
@@ -234,8 +245,15 @@ void beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, un
   constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
   if(mode == Mode::Wefax)
     next->gray.reset(static_cast<uint8_t *>(heap_caps_malloc(width * limit, caps)));
-  else
-    next->color.reset(static_cast<uint16_t *>(heap_caps_malloc(width * limit * sizeof(uint16_t), caps)));
+  else {
+    const size_t bytes = width * limit * sizeof(uint16_t);
+    if(width == ats::SstvWidth || heap_caps_get_largest_free_block(caps) >= bytes + 65536)
+      next->color.reset(static_cast<uint16_t *>(heap_caps_malloc(bytes, caps)));
+    if(!next->color && width > ats::SstvWidth) {
+      next->width = ats::SstvWidth;
+      next->color.reset(static_cast<uint16_t *>(heap_caps_malloc(next->width * limit * sizeof(uint16_t), caps)));
+    }
+  }
   if(!next->gray && !next->color) throw std::bad_alloc();
 
   const std::lock_guard<std::mutex> guard(imageMutex);
@@ -258,7 +276,9 @@ void completeImage(ImageReception &reception) {
 void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row, const uint8_t *rgb) {
   const uint32_t generation = *static_cast<const uint32_t *>(context);
   if(event == ats::SstvEvent::Started || event == ats::SstvEvent::StartedPartial) {
-    beginImage(Mode::Sstv, generation, vis, ats::SstvWidth, ats::sstvHeight(vis),
+    reportSignal(generation, event == ats::SstvEvent::Started ? Signal::Vis : Signal::Video,
+                 esp_timer_get_time(), 1000000);
+    beginImage(Mode::Sstv, generation, vis, ats::sstvWidth(vis), ats::sstvHeight(vis),
                event == ats::SstvEvent::StartedPartial);
     return;
   }
@@ -266,18 +286,22 @@ void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row
   auto &info = sstv.info;
   if(!currentImageWindow(generation) || !sstv.image || info.vis != vis || info.interrupted || info.complete) return;
   if(event == ats::SstvEvent::Interrupted) {
+    reportSignal(generation, Signal::None, 0, 0);
     interruptImageLocked(Mode::Sstv);
     return;
   }
   if(row != info.rows || row >= info.limit) return;
-  auto *pixels = sstv.image->color.get() + row * ats::SstvWidth;
+  const unsigned width = sstv.image->width;
+  auto *pixels = sstv.image->color.get() + row * width;
   if(event == ats::SstvEvent::MissingRow) {
-    std::fill_n(pixels, ats::SstvWidth, uint16_t(0));
+    std::fill_n(pixels, width, uint16_t(0));
     ++info.missing;
     info.partial = true;
   } else {
-    for(unsigned x = 0; x < ats::SstvWidth; ++x) {
-      const auto *color = rgb + 3 * x;
+    reportSignal(generation, Signal::Video, esp_timer_get_time(), 1200000);
+    const unsigned sourceWidth = ats::sstvWidth(vis);
+    for(unsigned x = 0; x < width; ++x) {
+      const auto *color = rgb + 3 * (x * sourceWidth / width);
       pixels[x] = uint16_t((color[0] & 0xf8) << 8 | (color[1] & 0xfc) << 3 | color[2] >> 3);
     }
   }
@@ -286,14 +310,20 @@ void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row
 
 void publishWefax(void *context, ats::WefaxEvent event, unsigned row, const uint8_t *gray) {
   const uint32_t generation = *static_cast<const uint32_t *>(context);
+  if(event == ats::WefaxEvent::Phasing || event == ats::WefaxEvent::Video) {
+    reportSignal(generation, event == ats::WefaxEvent::Phasing ? Signal::Phasing : Signal::Video,
+                 esp_timer_get_time(), 1800000);
+    return;
+  }
   if(event == ats::WefaxEvent::Started) {
-    beginImage(Mode::Wefax, generation, 0, ats::WefaxWidth, ats::WefaxMaxRows);
+    beginImage(Mode::Wefax, generation, 0, ats::WefaxWidth, ats::WefaxMaxRows, !session.config.faxAutoPhase);
     return;
   }
   const std::lock_guard<std::mutex> guard(imageMutex);
   auto &info = wefax.info;
   if(!currentImageWindow(generation) || !wefax.image || info.interrupted || info.complete) return;
   if(event == ats::WefaxEvent::Finished) {
+    info.rows = std::min(info.rows, row);
     completeImage(wefax);
     session.requested = false;
   } else if(row == info.rows && row < info.limit) {
@@ -332,6 +362,8 @@ void reportInputGap(InputGap reason) {
     else ++output.rfDiscontinuities;
     output.state = State::Gap;
     output.spectrumValid = false;
+    output.signal = Signal::None;
+    output.signalUntilUs = 0;
     memset(output.waterfall, 0, sizeof(output.waterfall));
   }
   portEXIT_CRITICAL(&snapshotLock);
@@ -403,13 +435,57 @@ struct Spectrum {
   int64_t centerUtc = NoUtc;
   uint64_t centerIndex = 0;
   uint16_t centerClockRevision = 0;
+  int64_t lastMarkUs = 0, lastSpaceUs = 0;
+  unsigned toneFrames = 0;
 
   Spectrum() {
     for(size_t i = 0; i < hann.size(); ++i)
       hann[i] = 0.5f - 0.5f * cosf(2.0f * float(M_PI) * i / FftSize);
   }
   ~Spectrum() { free(fft); }
-  void reset() { phase = rail = 0; powerSum = 0; }
+  void reset() { resetFrame(); lastMarkUs = lastSpaceUs = 0; toneFrames = 0; }
+  void resetFrame() { phase = rail = 0; powerSum = 0; }
+
+  Signal inspectSignal() {
+    const auto &cfg = session.config;
+    const auto mode = cfg.mode;
+    const bool psk = mode == Mode::Psk31 || mode == Mode::Psk63 || mode == Mode::Psk125;
+    const bool fsk = mode == Mode::Rtty || mode == Mode::RttyDwd || mode == Mode::Navtex;
+    if(!psk && !fsk && mode != Mode::Cw) return Signal::None;
+    const float mark = mode == Mode::Navtex ? cfg.navtexMark : cfg.mark;
+    const float space = mode == Mode::Navtex ? mark - 170 : mark + (mode == Mode::RttyDwd ? 450 : cfg.shift);
+    const float fskWidth = std::min<float>(std::abs(space - mark) / 3, 32 + cfg.afc);
+    int peak = 0;
+    float total = 0, markPower = 0, spacePower = 0;
+    const auto powerAt = [&](int i) { return bins[i].r * bins[i].r + bins[i].i * bins[i].i; };
+    for(int i = 9; i < SpectrumBins; ++i) {
+      const float power = powerAt(i);
+      const float hz = i * SpectrumBinHz;
+      total += power;
+      if(fsk) {
+        if(std::abs(hz - mark) <= fskWidth) markPower += power;
+        if(std::abs(hz - space) <= fskWidth) spacePower += power;
+      } else if(mode == Mode::Cw && hz >= 300 && hz <= 1200 && (!peak || power > powerAt(peak))) {
+        peak = i;
+      }
+    }
+    if(fsk) {
+      if(total > .002f && markPower > .20f * total) lastMarkUs = centerUs;
+      if(total > .002f && spacePower > .20f * total) lastSpaceUs = centerUs;
+      return lastMarkUs && lastSpaceUs && centerUs - std::min(lastMarkUs, lastSpaceUs) < 400000 ?
+             Signal::Fsk : Signal::None;
+    }
+    const float target = psk ? cfg.pskTone : cfg.cwTone ? cfg.cwTone : peak * SpectrumBinHz;
+    const float halfWidth = mode == Mode::Psk125 ? 97 : mode == Mode::Psk63 ? 65 : 45;
+    float narrow = 0;
+    for(int i = std::max(9, int((target - halfWidth) / SpectrumBinHz)); i < SpectrumBins; ++i) {
+      if(i * SpectrumBinHz > target + halfWidth) break;
+      if(i * SpectrumBinHz >= target - halfWidth) narrow += powerAt(i);
+    }
+    if(total > .002f && narrow > .55f * total) toneFrames = std::min(3U, toneFrames + 1);
+    else toneFrames = 0;
+    return toneFrames >= 3 ? (psk ? Signal::Carrier : Signal::Tone) : Signal::None;
+  }
 
   void push(int16_t value, uint64_t sampleIndex, int64_t sampleUs, int64_t utcUs, uint32_t generation) {
     const float normalized = value * (1.0f / 32768);
@@ -424,6 +500,8 @@ struct Spectrum {
     ++phase;
     if(phase < refreshSamples) return;
     kiss_fftr(fft, input.data(), bins.data());
+    const auto signal = inspectSignal();
+    if(signal != Signal::None) reportSignal(generation, signal, centerUs, 700000);
     uint8_t row[SpectrumBins];
     for(int i = 0; i < SpectrumBins; ++i) {
       const auto &bin = bins[i];
@@ -446,7 +524,7 @@ struct Spectrum {
       output.spectrumValid = true;
     }
     portEXIT_CRITICAL(&snapshotLock);
-    reset();
+    resetFrame();
   }
 };
 
@@ -882,6 +960,8 @@ void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, bo
     }
   }
   if(cfg.timeSync != TimeSync::Utc || window.utcUs) {
+    reportSignal(window.generation, Signal::Data,
+                 window.sampleUs + int64_t(window.size) * Microseconds / Rate, 1400000);
     const auto protocol = ft8 ? ats::FtProtocol::Ft8 : ft2 ? ats::FtProtocol::Ft2 : ats::FtProtocol::Ft4;
     publish(window, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs,
             retry ? ats::ftRetryFrequencyTolerance(protocol) : 18);
@@ -957,6 +1037,7 @@ void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous, FtFoll
   if(!continuous) {
     ft.reset();
     followUp.discard();
+    reportSignal(window.generation, Signal::None, 0, 0);
   }
   const bool search = ftUsesUtc(window) || cfg.timeSync != TimeSync::Utc;
   const auto depth = cfg.depth == Depth::Fast ? ats::FtDepth::Fast :
@@ -966,8 +1047,13 @@ void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous, FtFoll
     const auto count = std::min(ft.samplesUntilSearch(), window.size - pos);
     const auto buffered = ft.bufferedSamples();
     const int64_t origin = window.sampleUs + (int64_t(pos) - int64_t(buffered)) * Microseconds / Rate;
-    ft.append(pcm + pos, count);
+    ft.append(pcm + pos, count, true);
     pos += count;
+    if(ft.takeSync()) {
+      const int64_t sampleUs = window.sampleUs + int64_t(pos) * Microseconds / Rate;
+      reportSignal(window.generation, Signal::Sync, sampleUs,
+                   cfg.mode == Mode::Ft8 ? 6300000 : cfg.mode == Mode::Ft4 ? 1900000 : 1100000);
+    }
     if(ft.samplesUntilSearch()) continue;
     followUp.discard();
     const bool idle = uxQueueMessagesWaiting(session.windows) == 0;
@@ -1024,6 +1110,8 @@ void decodeWindow(const Window &window, bool &rttyFigures, NavtexFramer &navtex)
     default:
       return;
   }
+  if(!message.text.empty()) reportSignal(window.generation, Signal::Data,
+      window.sampleUs + int64_t(window.size) * Microseconds / Rate, 1400000);
   publish(window, message.toneHz, 0.0f, NAN, message.speed, message.text);
 }
 
@@ -1074,9 +1162,12 @@ void decoderTask(void *) {
         const bool continuous = havePrevious && previousGeneration == window.generation &&
                                 expectedIndex == window.sampleIndex;
         if(!continuous && isImage(cfg.mode)) {
-          if(havePrevious) interruptImageAtGap(cfg.mode, previousGeneration);
-          if(sstvDecoder) sstvDecoder->reset();
-          else faxDecoder->reset();
+          reportSignal(window.generation, Signal::None, 0, 0);
+          if(havePrevious) {
+            interruptImageAtGap(cfg.mode, previousGeneration);
+            if(sstvDecoder) sstvDecoder->reset();
+            else faxDecoder->reset();
+          }
           imageGeneration = window.generation;
         }
         previousGeneration = window.generation;
@@ -1087,7 +1178,10 @@ void decoderTask(void *) {
         } else if(dtmf) {
           if(!continuous) dtmf->reset();
           const ats::AudioView audio{session.buffers[window.index], window.size, Rate};
-          publish(window, NAN, NAN, NAN, NAN, dtmf->push(audio));
+          const auto digits = dtmf->push(audio);
+          if(!digits.empty()) reportSignal(window.generation, Signal::Data,
+              window.sampleUs + int64_t(window.size) * Microseconds / Rate, 1000000);
+          publish(window, NAN, NAN, NAN, NAN, digits);
         } else if(isImage(cfg.mode)) {
           if(sstvDecoder) sstvDecoder->push(session.buffers[window.index], window.size);
           else faxDecoder->push(session.buffers[window.index], window.size);
@@ -1311,6 +1405,7 @@ void snapshot(Snapshot &copy) {
   copy.head = historyWrite;
   copy.deepAvailable = history.enabled;
   portEXIT_CRITICAL(&snapshotLock);
+  if(copy.signalUntilUs <= esp_timer_get_time()) copy.signal = Signal::None;
 }
 
 } // namespace digital

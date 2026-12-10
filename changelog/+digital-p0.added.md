@@ -5,3 +5,5 @@ FT8, FT4 a FT2 fungují i bez nastavených hodin a nabízejí volbu hloubky dek�
 Digitální panel rozlišuje mezery ve vstupu a vynechané bloky dekodéru. Spektrum a WAV mohou při vytíženém dekodéru pokračovat. Web nabízí diagnostiku příjmu a odhad vzorkovací frekvence ADC.
 
 FT8, FT4 a FT2 mají volbu AUTO DEEP. Při volné kapacitě zkouší znovu přečíst vybrané signály s driftem a dává přednost živému příjmu.
+
+Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX rozpozná koncovou sekvenci APT a umožní stáhnout přerušený fax.
