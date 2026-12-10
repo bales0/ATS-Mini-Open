@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -24,20 +25,22 @@ namespace {
 
 constexpr int InputRate = 48000;
 constexpr int Rate = ats::Ft8Decoder::sampleRate;
+static_assert(Rate == RecordingRate);
 constexpr int FrameBytes = 512;
 constexpr int DmaPoolBytes = 8192;
 constexpr int FrameSamples = FrameBytes / SOC_ADC_DIGI_RESULT_BYTES;
 constexpr int64_t Microseconds = 1000000;
 constexpr int64_t NoUtc = 0;
 constexpr int FftSize = 512;
-constexpr int ResultBufferCount = 2;
+constexpr int WindowBuffers = 2;
+constexpr int StreamBuffers = 8;
+constexpr size_t StreamSamples = 3840;
 constexpr int TextWindowSamples = 4 * Rate;
 constexpr size_t ImageWindowSamples = Rate / 8;
 static_assert(ats::SstvWidth == 2 * ImagePreviewWidth);
 constexpr int TextLookBehind = 2 * Rate;
 constexpr int TextLookAhead = Rate;
 constexpr int TextOverlap = TextLookBehind + TextLookAhead;
-constexpr int FtTailGuardSamples = Rate * 150 / 1000;
 constexpr uint32_t RfSettleMs = 150;
 constexpr adc_channel_t AudioChannel = ADC_CHANNEL_3; // GPIO4
 
@@ -45,6 +48,8 @@ struct Window {
   uint8_t index;
   uint32_t generation;
   int64_t utcUs;
+  int64_t sampleUs;
+  uint32_t sequence;
   size_t size;
   size_t textBegin;
 };
@@ -59,8 +64,9 @@ struct Session {
   std::atomic<bool> adcFault{false};
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> settleSince{0};
-  std::array<int16_t *, ResultBufferCount> buffers{};
-  std::array<std::atomic<bool>, ResultBufferCount> owned{};
+  std::array<int16_t *, StreamBuffers> buffers{};
+  std::array<std::atomic<bool>, StreamBuffers> owned{};
+  int bufferCount = 0;
   QueueHandle_t windows = nullptr;
   QueueHandle_t stamps = nullptr;
   bool adcOverflow = false;
@@ -73,37 +79,83 @@ Snapshot output{};
 uint8_t historyWrite;
 struct ImageReception {
   std::shared_ptr<ReceivedImage> image;
+  std::shared_ptr<const ReceivedImage> saved;
   ImageInfo info{};
 };
 std::mutex imageMutex;
 ImageReception sstv, wefax;
+std::mutex recordingMutex;
+std::shared_ptr<Recording> activeRecording;
+std::shared_ptr<const Recording> readyRecording;
+std::atomic<bool> recordingRequested{false};
+uint32_t recordingId = 0;
+
+void sealRecordingLocked(bool interrupted) {
+  if(activeRecording->samples) {
+    activeRecording->interrupted = interrupted;
+    readyRecording = std::move(activeRecording);
+  } else {
+    activeRecording.reset();
+  }
+  recordingRequested = false;
+}
+
+void interruptRecording() {
+  if(!recordingRequested) return;
+  const std::lock_guard<std::mutex> guard(recordingMutex);
+  if(activeRecording) sealRecordingLocked(true);
+}
+
+void recordFrame(const int16_t *samples, size_t count, int64_t firstUs, int64_t firstUtc, int64_t lastUs,
+                 uint32_t generation) {
+  if(!count) return;
+  const std::lock_guard<std::mutex> guard(recordingMutex);
+  if(!activeRecording || generation != session.generation || !session.requested) return;
+  auto &record = *activeRecording;
+  if(!record.samples) {
+    record.firstSampleUs = firstUs;
+    record.firstUtcUs = firstUtc;
+  }
+  const size_t copied = std::min(count, record.capacity - record.samples);
+  memcpy(record.pcm.get() + record.samples, samples, copied * sizeof(*samples));
+  for(size_t i = 0; i < copied; ++i) {
+    const int value = samples[i];
+    record.power += uint64_t(value * value);
+    record.peak = std::max(record.peak, unsigned(std::abs(value)));
+  }
+  record.samples += copied;
+  record.lastSampleUs = lastUs - int64_t(count - copied) * Microseconds / Rate;
+  if(record.samples == record.capacity) sealRecordingLocked(false);
+}
 
 ImageReception &imageReception(Mode mode) {
   return mode == Mode::Wefax ? wefax : sstv;
 }
 
+void interruptImageLocked(Mode mode) {
+  auto &reception = imageReception(mode);
+  auto &info = reception.info;
+  if(!info.limit || info.complete || info.interrupted) return;
+  info.interrupted = true;
+  if(mode == Mode::Sstv && info.rows) {
+    info.partial = true;
+    reception.image->height = info.rows;
+    reception.image->partial = true;
+    reception.saved = reception.image;
+  }
+}
+
 void interruptImage(Mode mode) {
   const std::lock_guard<std::mutex> guard(imageMutex);
-  auto &info = imageReception(mode).info;
-  if(info.limit && !info.complete) info.interrupted = true;
+  interruptImageLocked(mode);
 }
 
 bool currentImageWindow(uint32_t generation) {
   return session.requested && generation == session.generation;
 }
 
-void beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, unsigned limit) {
-  {
-    const std::lock_guard<std::mutex> guard(imageMutex);
-    if(!currentImageWindow(generation)) return;
-    auto &reception = imageReception(mode);
-    if(reception.info.interrupted) {
-      // An interrupted frame cannot be exported. Reclaim its PSRAM before relocking.
-      reception.image.reset();
-      reception.info = {reception.info.serial + 1, 0, 0, 0, false, false};
-    }
-  }
-
+void beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, unsigned limit, bool partial = false) {
+  if(!currentImageWindow(generation)) return;
   auto next = std::make_shared<ReceivedImage>();
   next->width = width;
   constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
@@ -117,34 +169,43 @@ void beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, un
   if(!currentImageWindow(generation)) return;
   auto &reception = imageReception(mode);
   reception.image = std::move(next);
-  reception.info = {reception.info.serial + 1, vis, 0, limit, false, false};
+  reception.info = {reception.info.serial + 1, vis, 0, limit, false, false, partial, 0};
 }
 
 void completeImage(ImageReception &reception) {
   auto &info = reception.info;
   if(!reception.image || !info.rows || info.interrupted || info.complete) return;
   reception.image->height = info.rows;
+  reception.image->partial = info.partial;
+  reception.saved = reception.image;
   info.complete = true;
 }
 
 void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row, const uint8_t *rgb) {
   const uint32_t generation = *static_cast<const uint32_t *>(context);
-  if(event == ats::SstvEvent::Started) {
-    beginImage(Mode::Sstv, generation, vis, ats::SstvWidth, ats::sstvHeight(vis));
+  if(event == ats::SstvEvent::Started || event == ats::SstvEvent::StartedPartial) {
+    beginImage(Mode::Sstv, generation, vis, ats::SstvWidth, ats::sstvHeight(vis),
+               event == ats::SstvEvent::StartedPartial);
     return;
   }
   const std::lock_guard<std::mutex> guard(imageMutex);
   auto &info = sstv.info;
   if(!currentImageWindow(generation) || !sstv.image || info.vis != vis || info.interrupted || info.complete) return;
   if(event == ats::SstvEvent::Interrupted) {
-    info.interrupted = true;
+    interruptImageLocked(Mode::Sstv);
     return;
   }
   if(row != info.rows || row >= info.limit) return;
   auto *pixels = sstv.image->color.get() + row * ats::SstvWidth;
-  for(unsigned x = 0; x < ats::SstvWidth; ++x) {
-    const auto *color = rgb + 3 * x;
-    pixels[x] = uint16_t((color[0] & 0xf8) << 8 | (color[1] & 0xfc) << 3 | color[2] >> 3);
+  if(event == ats::SstvEvent::MissingRow) {
+    std::fill_n(pixels, ats::SstvWidth, uint16_t(0));
+    ++info.missing;
+    info.partial = true;
+  } else {
+    for(unsigned x = 0; x < ats::SstvWidth; ++x) {
+      const auto *color = rgb + 3 * x;
+      pixels[x] = uint16_t((color[0] & 0xf8) << 8 | (color[1] & 0xfc) << 3 | color[2] >> 3);
+    }
   }
   if(++info.rows == info.limit) completeImage(sstv);
 }
@@ -172,8 +233,10 @@ int64_t slotDuration(Mode mode) {
   return mode == Mode::Ft4 ? 7500000 : 3750000;
 }
 
+bool isTextWindow(Mode mode) { return !isFt(mode) && !isImage(mode) && mode != Mode::Dtmf; }
+
 size_t windowSize(Mode mode) {
-  if(isFt(mode)) return slotDuration(mode) * Rate / Microseconds - FtTailGuardSamples;
+  if(isFt(mode) || mode == Mode::Dtmf) return StreamSamples;
   if(isImage(mode)) return ImageWindowSamples;
   return mode == Mode::Spectrum ? 0 : TextWindowSamples + TextOverlap;
 }
@@ -187,6 +250,7 @@ void setState(State state) {
 
 void reportGap(State state) {
   ++session.generation;
+  interruptRecording();
   if(isImage(session.config.mode)) interruptImage(session.config.mode);
   portENTER_CRITICAL(&snapshotLock);
   ++output.gaps;
@@ -307,8 +371,9 @@ struct Capture {
   size_t count = 0;
   int buffer = -1;
   uint32_t generation = session.generation;
-  int64_t nextSlot = NoUtc;
   int64_t windowUtc = NoUtc;
+  int64_t windowUs = 0;
+  uint32_t sequence = 0;
   float baseline = 2048;
   bool baselineSet = false;
   bool overlap = false;
@@ -317,7 +382,8 @@ struct Capture {
     if(buffer >= 0) session.owned[buffer] = false;
     buffer = -1;
     count = 0;
-    nextSlot = windowUtc = NoUtc;
+    windowUtc = NoUtc;
+    windowUs = 0;
     baselineSet = false;
     overlap = false;
     downsample.reset();
@@ -325,7 +391,7 @@ struct Capture {
   }
 
   int claimBuffer() {
-    for(int i = 0; i < ResultBufferCount; ++i) {
+    for(int i = 0; i < session.bufferCount; ++i) {
       if(!session.owned[i]) {
         session.owned[i] = true;
         return i;
@@ -334,25 +400,20 @@ struct Capture {
     return -1;
   }
 
-  void push(int16_t sample, int64_t utcUs) {
+  void push(int16_t sample, int64_t sampleUs, int64_t utcUs) {
     if(!limit) return;
-    if(!count && isFt(mode)) {
-      if(!utcUs) return;
-      const int64_t period = slotDuration(mode);
-      if(!nextSlot) nextSlot = (utcUs / period + 1) * period;
-      if(utcUs < nextSlot) return;
-      windowUtc = nextSlot;
-      nextSlot += period;
-    } else if(!count) {
+    if(!count) {
       windowUtc = utcUs;
+      windowUs = sampleUs;
+      buffer = claimBuffer();
     }
-    if(!count) buffer = claimBuffer();
     if(buffer >= 0) session.buffers[buffer][count] = sample;
-    const bool text = !isFt(mode) && !isImage(mode);
+    const bool text = isTextWindow(mode);
     const size_t size = text && !overlap ? limit - TextLookBehind : limit;
     if(++count != size) return;
 
-    const Window window{uint8_t(buffer), generation, windowUtc, size, overlap ? size_t(TextLookBehind) : 0};
+    const Window window{uint8_t(buffer), generation, windowUtc, windowUs, sequence++, size,
+                        overlap ? size_t(TextLookBehind) : 0};
     int nextBuffer = text && buffer >= 0 ? claimBuffer() : -1;
     if(nextBuffer >= 0) memcpy(session.buffers[nextBuffer], session.buffers[buffer] + size - TextOverlap,
                                TextOverlap * sizeof(sample));
@@ -372,7 +433,11 @@ struct Capture {
     buffer = nextBuffer;
     overlap = buffer >= 0;
     count = overlap ? TextOverlap : 0;
-    if(overlap && windowUtc) windowUtc += TextWindowSamples * Microseconds / Rate;
+    if(overlap) {
+      constexpr int64_t textStep = int64_t(TextWindowSamples) * Microseconds / Rate;
+      windowUs += textStep;
+      if(windowUtc) windowUtc += textStep;
+    }
   }
 };
 
@@ -436,14 +501,11 @@ void captureTask(void *) {
     const bool paused = session.rfBusy || uint32_t(millis() - session.settleSince) < RfSettleMs;
     if(session.haveClock) {
       if(!offset || stamp - lastClockCheck > 100000) {
-        const int64_t measured = utcOffset();
-        if(!isImage(capture.mode) && offset && std::abs(measured - offset) > 50000) reportGap(State::Gap);
-        offset = measured;
+        offset = utcOffset();
         lastClockCheck = stamp;
       }
     } else if(offset) {
       offset = 0;
-      if(!isImage(capture.mode)) reportGap(State::WaitingUtc);
     }
     if(paused != wasPaused || capture.generation != session.generation) {
       capture.reset();
@@ -452,10 +514,7 @@ void captureTask(void *) {
     wasPaused = paused;
     if(paused) continue;
     State receiving = State::Receiving;
-    if(isFt(capture.mode)) {
-      if(!offset) receiving = State::WaitingUtc;
-      else if(capture.count == 0) receiving = State::WaitingSlot;
-    }
+    if(isFt(capture.mode) && session.config.timeSync == TimeSync::Utc && !offset) receiving = State::WaitingUtc;
     setState(receiving);
     int16_t pcm[FrameSamples];
     uint16_t rail = 0;
@@ -475,15 +534,28 @@ void captureTask(void *) {
     }
     if(!valid) { reportGap(State::Gap); continue; }
     spectrum->rail += rail;
+    const bool record = recordingRequested;
+    int16_t recorded[FrameSamples * Rate / InputRate + 1];
+    size_t recordedCount = 0;
+    int64_t firstRecordUs = 0, firstRecordUtc = 0, lastRecordUs = 0;
     for(int i = 0; i < FrameSamples; ++i) {
       const auto sample = capture.downsample.push(pcm[i]);
       if(!sample) continue;
       const int64_t lag = (FrameSamples - 1 - i + ats::PcmDecimator::delay) * Microseconds / InputRate;
       const int64_t sampleUs = stamp - lag;
       const int64_t utcUs = offset ? sampleUs + offset : NoUtc;
-      capture.push(*sample, utcUs);
+      if(record) {
+        if(!recordedCount) {
+          firstRecordUs = sampleUs;
+          firstRecordUtc = utcUs;
+        }
+        recorded[recordedCount++] = *sample;
+        lastRecordUs = sampleUs;
+      }
+      capture.push(*sample, sampleUs, utcUs);
       spectrum->push(*sample, sampleUs, utcUs, capture.generation);
     }
+    if(record) recordFrame(recorded, recordedCount, firstRecordUs, firstRecordUtc, lastRecordUs, capture.generation);
   }
   capture.reset();
   if(started && adc_continuous_stop(adc) != ESP_OK) error = ESP_ERR_INVALID_STATE;
@@ -493,6 +565,7 @@ void captureTask(void *) {
   }
   const bool failed = session.requested && error != ESP_OK;
   session.requested = false;
+  interruptRecording();
   if(failed) {
     if(isImage(capture.mode)) interruptImage(capture.mode);
     setState(State::Error);
@@ -502,11 +575,12 @@ void captureTask(void *) {
   vTaskDelete(nullptr);
 }
 
-void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text) {
+void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
+             int64_t signalUs = 0) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
-    Result result{window.utcUs, hz, dt, snrDb, metric, {}};
+    Result result{window.utcUs, hz, dt, snrDb, metric, {}, signalUs};
     size_t written = 0;
     const size_t width = isFt(session.config.mode) ? sizeof(result.text) - 1 : 47;
     while(pos < text.size() && written < width) {
@@ -515,9 +589,22 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
     }
     portENTER_CRITICAL(&snapshotLock);
     if(session.requested && window.generation == session.generation) {
-      output.history[historyWrite] = result;
-      historyWrite = (historyWrite + 1) % HistoryRows;
-      if(output.count < HistoryRows) ++output.count;
+      bool duplicate = false;
+      if(signalUs) {
+        for(unsigned i = 0; i < output.count; ++i) {
+          const auto &previous = output.history[(historyWrite + HistoryRows - 1 - i) % HistoryRows];
+          if(std::abs(previous.signalUs - signalUs) < 400000 && std::abs(previous.hz - hz) < 18 &&
+             strcmp(previous.text, result.text) == 0) {
+            duplicate = true;
+            break;
+          }
+        }
+      }
+      if(!duplicate) {
+        output.history[historyWrite] = result;
+        historyWrite = (historyWrite + 1) % HistoryRows;
+        if(output.count < HistoryRows) ++output.count;
+      }
     }
     portEXIT_CRITICAL(&snapshotLock);
   } while(pos < text.size());
@@ -554,29 +641,51 @@ struct NavtexFramer {
   }
 };
 
-void decodeWindow(const Window &window, std::unique_ptr<ats::Ft8Decoder> &ft, bool &rttyFigures,
-                  NavtexFramer &navtex) {
+void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous) {
+  const Config &cfg = session.config;
+  if(!continuous) ft.reset();
+  const bool ft8 = cfg.mode == Mode::Ft8;
+  const bool ft2 = cfg.mode == Mode::Ft2;
+  const int64_t period = slotDuration(cfg.mode);
+  const int64_t analysisDelay = ft8 ? 160000 : ft2 ? 24000 : 48000;
+  const int64_t nominalStart = ft2 ? 0 : 500000;
+  const int64_t maxDt = ft8 ? 1400000 : ft2 ? 400000 : 800000;
+  const int64_t utcCorrection = window.utcUs ? window.utcUs - window.sampleUs : 0;
+  const bool useUtc = window.utcUs && cfg.timeSync != TimeSync::Signal;
+  const bool search = useUtc || cfg.timeSync != TimeSync::Utc;
+  const auto depth = cfg.depth == Depth::Fast ? ats::FtDepth::Fast :
+                     cfg.depth == Depth::Deep ? ats::FtDepth::Deep : ats::FtDepth::Normal;
+  const auto *pcm = session.buffers[window.index];
+  for(size_t pos = 0; pos < window.size;) {
+    const auto count = std::min(ft.samplesUntilSearch(), window.size - pos);
+    const int64_t origin = window.sampleUs +
+        (int64_t(pos) - int64_t(ft.bufferedSamples())) * Microseconds / Rate;
+    ft.append(pcm + pos, count);
+    pos += count;
+    if(ft.samplesUntilSearch()) continue;
+    for(const auto &message : ft.search(depth, search)) {
+      const auto signalUs = origin + int64_t(std::llround(message.offsetSeconds * Microseconds)) - analysisDelay;
+      Window result = window;
+      result.utcUs = 0;
+      float dt = NAN;
+      if(useUtc) {
+        const int64_t utcStart = signalUs + utcCorrection - nominalStart;
+        const int64_t slot = (utcStart + period / 2) / period * period;
+        const int64_t error = utcStart - slot;
+        if(std::abs(error) <= maxDt) {
+          result.utcUs = slot;
+          dt = float(error) / Microseconds;
+        }
+      }
+      if(cfg.timeSync != TimeSync::Utc || result.utcUs)
+        publish(result, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs);
+    }
+  }
+}
+
+void decodeWindow(const Window &window, bool &rttyFigures, NavtexFramer &navtex) {
   const Config &cfg = session.config;
   const ats::AudioView view{session.buffers[window.index], window.size, Rate};
-  if(isFt(cfg.mode)) {
-    const bool ft8 = cfg.mode == Mode::Ft8;
-    const bool ft2 = cfg.mode == Mode::Ft2;
-    const auto protocol = ft8 ? ats::FtProtocol::Ft8 : (ft2 ? ats::FtProtocol::Ft2 : ats::FtProtocol::Ft4);
-    if(!ft) ft = std::make_unique<ats::Ft8Decoder>(protocol);
-    ft->reset();
-    for(size_t offset = 0; offset < view.count; offset += 5760) {
-      if(!session.requested || window.generation != session.generation) return;
-      ft->append(view.samples + offset, std::min<size_t>(5760, view.count - offset));
-      vTaskDelay(1);
-    }
-    for(const auto &message : ft->decode(true)) {
-      // Convert the monitor offset to the slot origin. FT2 reports slot-relative time.
-      const float symbolTime = ft8 ? 0.160f : (ft2 ? 0.024f : 0.048f);
-      const float dt = message.offsetSeconds - symbolTime - (ft2 ? 0.0f : 0.5f);
-      publish(window, message.audioHz, dt, message.snrDb, message.syncScore, message.text);
-    }
-    return;
-  }
   ats::TextDecode message;
   const ats::TextRange textRange{window.textBegin, window.textBegin + TextWindowSamples};
   if(!window.textBegin) rttyFigures = false;
@@ -606,7 +715,10 @@ void decodeWindow(const Window &window, std::unique_ptr<ats::Ft8Decoder> &ft, bo
       break;
     }
     case Mode::Psk31:
-      message = ats::decodePsk(view, cfg.pskTone, 31.25, textRange);
+    case Mode::Psk63:
+    case Mode::Psk125:
+      message = ats::decodePsk(view, cfg.pskTone, cfg.mode == Mode::Psk31 ? 31.25 :
+                               cfg.mode == Mode::Psk63 ? 62.5 : 125.0, textRange);
       break;
     default:
       return;
@@ -616,15 +728,25 @@ void decodeWindow(const Window &window, std::unique_ptr<ats::Ft8Decoder> &ft, bo
 
 void decoderTask(void *) {
   std::unique_ptr<ats::Ft8Decoder> ft;
+  std::unique_ptr<ats::DtmfDecoder> dtmf;
   bool rttyFigures = false;
   NavtexFramer navtex;
   std::unique_ptr<ats::SstvStream> sstvDecoder;
   std::unique_ptr<ats::WefaxStream> faxDecoder;
   uint32_t imageGeneration = session.generation;
   const auto &cfg = session.config;
+  uint32_t previousSequence = 0, previousGeneration = 0;
+  bool havePrevious = false;
   try {
-    if(cfg.mode == Mode::Sstv) {
-      sstvDecoder = std::make_unique<ats::SstvStream>(Rate, publishSstv, &imageGeneration);
+    if(isFt(cfg.mode)) {
+      const auto protocol = cfg.mode == Mode::Ft8 ? ats::FtProtocol::Ft8 :
+                            cfg.mode == Mode::Ft4 ? ats::FtProtocol::Ft4 : ats::FtProtocol::Ft2;
+      ft = std::make_unique<ats::Ft8Decoder>(protocol);
+    } else if(cfg.mode == Mode::Dtmf) {
+      dtmf = std::make_unique<ats::DtmfDecoder>(Rate);
+    } else if(cfg.mode == Mode::Sstv) {
+      sstvDecoder = std::make_unique<ats::SstvStream>(Rate, publishSstv, &imageGeneration,
+                                                     cfg.sstvMidFrameVis, cfg.sstvAfc);
     } else if(cfg.mode == Mode::Wefax) {
       faxDecoder = std::make_unique<ats::WefaxStream>(Rate, cfg.faxLpm, cfg.faxSlant * 0.1, cfg.faxReverse,
                                                      cfg.faxAutoPhase, publishWefax, &imageGeneration);
@@ -639,7 +761,18 @@ void decoderTask(void *) {
     if(session.requested && window.generation == session.generation) {
       const int64_t started = esp_timer_get_time();
       try {
-        if(isImage(cfg.mode)) {
+        const bool continuous = havePrevious && previousGeneration == window.generation &&
+                                previousSequence + 1 == window.sequence;
+        previousGeneration = window.generation;
+        previousSequence = window.sequence;
+        havePrevious = true;
+        if(ft) {
+          decodeFt(window, *ft, continuous);
+        } else if(dtmf) {
+          if(!continuous) dtmf->reset();
+          const ats::AudioView audio{session.buffers[window.index], window.size, Rate};
+          publish(window, NAN, NAN, NAN, NAN, dtmf->push(audio));
+        } else if(isImage(cfg.mode)) {
           if(imageGeneration != window.generation) {
             if(sstvDecoder) sstvDecoder->reset();
             else faxDecoder->reset();
@@ -648,7 +781,7 @@ void decoderTask(void *) {
           if(sstvDecoder) sstvDecoder->push(session.buffers[window.index], window.size);
           else faxDecoder->push(session.buffers[window.index], window.size);
         } else {
-          decodeWindow(window, ft, rttyFigures, navtex);
+          decodeWindow(window, rttyFigures, navtex);
         }
       } catch(const std::exception &) {
         session.requested = false;
@@ -667,6 +800,7 @@ void decoderTask(void *) {
   }
   faxDecoder.reset();
   sstvDecoder.reset();
+  dtmf.reset();
   ft.reset();
   session.decoding = false;
   vTaskDelete(nullptr);
@@ -703,15 +837,44 @@ bool imagePreviewRow(Mode mode, uint32_t serial, unsigned row, uint16_t *pixels)
   return true;
 }
 
-std::shared_ptr<const ReceivedImage> completedImage(Mode mode) {
+std::shared_ptr<const ReceivedImage> exportImage(Mode mode) {
   const std::lock_guard<std::mutex> guard(imageMutex);
-  const auto &reception = imageReception(mode);
-  return reception.info.complete ? reception.image : nullptr;
+  return imageReception(mode).saved;
 }
 
 void finishWefax() {
   const std::lock_guard<std::mutex> guard(imageMutex);
   if(session.requested && session.config.mode == Mode::Wefax) completeImage(wefax);
+}
+
+RecordStart startRecording(unsigned seconds, uint32_t frequencyHz, uint8_t receiverMode) {
+  if(!seconds || seconds > MaxRecordingSeconds) return RecordStart::InvalidDuration;
+  if(!session.requested) return RecordStart::Inactive;
+  const std::lock_guard<std::mutex> guard(recordingMutex);
+  if(!session.requested) return RecordStart::Inactive;
+  if(activeRecording || (readyRecording && readyRecording.use_count() > 1)) return RecordStart::Busy;
+  std::shared_ptr<Recording> next;
+  try {
+    next = std::make_shared<Recording>();
+  } catch(const std::bad_alloc &) {
+    return RecordStart::NoMemory;
+  }
+  next->capacity = seconds * Rate;
+  next->pcm.reset(static_cast<int16_t *>(heap_caps_malloc(next->capacity * sizeof(int16_t),
+                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  if(!next->pcm) return RecordStart::NoMemory;
+  next->id = ++recordingId;
+  next->frequencyHz = frequencyHz;
+  next->receiverMode = receiverMode;
+  readyRecording.reset();
+  activeRecording = std::move(next);
+  recordingRequested = true;
+  return RecordStart::Started;
+}
+
+std::shared_ptr<const Recording> lastRecording() {
+  const std::lock_guard<std::mutex> guard(recordingMutex);
+  return readyRecording;
 }
 
 bool start(const Config &config) {
@@ -724,13 +887,20 @@ bool start(const Config &config) {
   takeOverflow();
   session.stamps = xQueueCreate(32, sizeof(int64_t));
   const size_t samples = windowSize(config.mode);
+  session.bufferCount = isFt(config.mode) || config.mode == Mode::Dtmf ? StreamBuffers : WindowBuffers;
+  bool buffersReady = true;
   if(samples) {
-    session.windows = xQueueCreate(ResultBufferCount, sizeof(Window));
-    for(auto &buffer : session.buffers) {
-      buffer = static_cast<int16_t *>(heap_caps_malloc(samples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    session.windows = xQueueCreate(session.bufferCount, sizeof(Window));
+    for(int i = 0; i < session.bufferCount; ++i) {
+      session.buffers[i] = static_cast<int16_t *>(heap_caps_malloc(samples * sizeof(int16_t),
+                                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+      if(!session.buffers[i]) {
+        buffersReady = false;
+        break;
+      }
     }
   }
-  if(!session.stamps || (samples && (!session.windows || !session.buffers[0] || !session.buffers[1]))) {
+  if(!session.stamps || (samples && (!session.windows || !buffersReady))) {
     clearResources();
     setState(State::Error);
     return false;
@@ -740,7 +910,8 @@ bool start(const Config &config) {
     const std::lock_guard<std::mutex> guard(imageMutex);
     auto &reception = imageReception(config.mode);
     reception.image.reset();
-    reception.info = {reception.info.serial + 1, 0, 0, 0, false, false};
+    if(config.mode == Mode::Wefax) reception.saved.reset();
+    reception.info = {reception.info.serial + 1, 0, 0, 0, false, false, false, 0};
   }
   portENTER_CRITICAL(&snapshotLock);
   memset(&output, 0, sizeof(output));
@@ -769,6 +940,7 @@ bool start(const Config &config) {
 
 void stop() {
   session.requested = false;
+  interruptRecording();
   if(isImage(session.config.mode)) interruptImage(session.config.mode);
   portENTER_CRITICAL(&snapshotLock);
   output.state = State::Idle;

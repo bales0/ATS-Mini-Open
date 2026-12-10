@@ -26,14 +26,14 @@ Hodnoty pro probe zahrnují USB záznam. Ten alokuje svůj buffer v PSRAM až po
 
 ## Provozní rozpočet
 
-SSTV má v PSRAM dva PCM bloky po 125 ms (celkem 6 000 B), kruhovou historii průchodů nulou (4 096 záznamů, nejvýše 65 536 B) a jeden snímek RGB565 do 163 840 B. V průběhu stažení hotového BMP může HTTP dočasně držet dřívější snímek. Zátěž při kreslení a souběhu s Wi‑Fi vyžaduje měření na N8R2 i N16R8.
+SSTV má v PSRAM dva PCM bloky po 125 ms (celkem 6 000 B), kruhovou historii průchodů nulou (4 096 záznamů, nejvýše 65 536 B) a snímek RGB565 do 163 840 B. Poslední uzavřený snímek může zůstat v paměti vedle rozpracovaného. HTTP může dočasně držet starší snímek během stahování. Souběh s Wi‑Fi vyžaduje měření na N8R2 i N16R8.
 
 WEFAX používá stejné PCM bloky, kruhovou historii do 131 072 B a obraz do 691 200 B v PSRAM. Obraz má 576 × nejvýše 1 200 jednobajtových odstínů šedi. Při exportu se BMP kóduje po částech. Největší volný blok při souběhu s Wi‑Fi a stažením dřívějšího snímku zůstává k ověření na N8R2.
 
 - 320 × 170 × 2 B je 108 800 B na jeden 16bitový sprite. Upstream jej žádá v PSRAM. Skutečné režie alokátoru a počet souběžných bufferů bude nutné měřit.
 - Probe konfiguruje 8192 B pool ADC a 512 B rámec. ADC1 TYPE2 záznam má na S3 4 B. Při 48 ksample/s představuje 8192 B přibližně 42,7 ms surových výsledků. Další režie driveru a DMA descriptorů se zjišťuje na hardwaru.
 - Jednorázový USB záznam v probe vyžaduje souvislých 1 440 000 B v PSRAM. Firmware chybu alokace oznámí před startem. Buffer uvolní po přenosu, chybě nebo zrušení. Největší dostupný blok při aktivním AP je třeba změřit zejména na N8R2.
-- Profil přijímače ADC1_MOD používá dva PCM buffery v PSRAM. Nejdelší režim FT8 vyžaduje 712 800 B za oba buffery včetně 150ms koncové rezervy v každém slotu. K tomu patří waterfall FT8 o 167 028 B a další pracovní paměť. Pro textové režimy zabírá dvojice sedmisekundových bufferů 336 000 B. Při výběru samotného spektra se velké PCM buffery nealokují.
+- FT a DTMF používají osm PCM bloků po 3 840 vzorcích, celkem 61 440 B PSRAM. FT8 navíc potřebuje waterfall o 167 028 B a pracovní paměť FFT. Pro CW, RTTY, NAVTEX a PSK zabírá dvojice sedmisekundových bufferů 336 000 B. Volitelný webový rekordér přidá až 360 000 B PSRAM.
 - Úloha ADC má požadovaný zásobník 6 144 B a dekodér 16 384 B v interní paměti. Zbývající rezervu a nejdelší dobu zpracování zobrazuje digitální panel. Skutečné minimum při Wi‑Fi, TFT a příjmu vyžaduje měření.
 - Naplánovaný ring 16bit mono na 48 kHz má 96 000 B/s. Jeden 15s slot FT8 uložený jako 12 kHz PCM16 má 360 000 B. Celý 2min WSPR PCM16 při 12 kHz by zabral 2 880 000 B. Na N8R2 vyžaduje průběžnou decimaci a omezenou pracovní sadu.
 - Současný host dekodér FT8 ukládá kvantizovaný waterfall průběžně. Konfigurace 93 × 2 × 2 × 449 používá 167 028 B pro magnitudy. Navíc potřebuje vstupní rámec, FFT plán, okno, pracovní buffery a místo pro kandidáty. Pro ESP32‑S3 zbývá změřit požadavky na PSRAM, heap a zásobník v souběhu s Wi‑Fi.

@@ -17,9 +17,8 @@ namespace ats {
 
 namespace {
 
-constexpr int maxCandidates = 140;
+constexpr int maxCandidates = 200;
 constexpr int minSyncScore = 10;
-constexpr int maxIterations = 25;
 constexpr std::size_t symbolSamples = Ft8Decoder::sampleRate * 160 / 1000;
 static_assert(Ft8Decoder::minSamples == FT8_NN * symbolSamples);
 
@@ -113,15 +112,52 @@ std::vector<Ft8Message> Ft8Decoder::decode(bool estimateSnr) const {
     if (state_->samples < state_->requiredSamples) {
         throw std::invalid_argument("PCM window is shorter than one complete FT transmission");
     }
+    return analyze(estimateSnr, FtDepth::Normal, false);
+}
 
+std::size_t Ft8Decoder::samplesUntilSearch() const {
+    const auto& monitor = state_->monitor;
+    const auto capacity = static_cast<std::size_t>(monitor.wf.max_blocks) * monitor.block_size;
+    return capacity - std::min(capacity, state_->samples);
+}
+
+std::size_t Ft8Decoder::bufferedSamples() const {
+    return state_->samples;
+}
+
+std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled) {
+    if (samplesUntilSearch()) return {};
+
+    auto messages = enabled ? analyze(true, depth, true) : std::vector<Ft8Message>{};
+    auto& monitor = state_->monitor;
+    auto& wf = monitor.wf;
+    // Keep a complete signal plus the analysis margin for the next group of starts.
+    // The FFT's input history stays continuous when the magnitude rows move.
+    const int retained = static_cast<int>(state_->requiredSamples / monitor.block_size) + 1;
+    const int advance = wf.num_blocks - retained;
+    std::memmove(wf.mag, wf.mag + advance * wf.block_stride,
+                 retained * wf.block_stride * sizeof(wf.mag[0]));
+    wf.num_blocks = retained;
+    state_->samples = static_cast<std::size_t>(retained) * monitor.block_size;
+    return messages;
+}
+
+std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly) const {
     const auto& monitor = state_->monitor;
     const auto& waterfall = monitor.wf;
+    const int candidateLimit = depth == FtDepth::Fast ? 64 : depth == FtDepth::Deep ? maxCandidates : 140;
+    const int iterations = depth == FtDepth::Fast ? 15 : depth == FtDepth::Deep ? 40 : 25;
+    const int score = depth == FtDepth::Deep ? 8 : minSyncScore;
     std::array<ftx_candidate_t, maxCandidates> candidates;
-    const int count = ftx_find_candidates(&waterfall, maxCandidates, candidates.data(), minSyncScore);
+    const int lastComplete = waterfall.num_blocks - static_cast<int>(state_->requiredSamples / monitor.block_size) - 2;
+    const int count = completeFramesOnly ?
+        ftx_find_candidates_range(&waterfall, candidateLimit, candidates.data(), score, 0, lastComplete) :
+        ftx_find_candidates(&waterfall, candidateLimit, candidates.data(), score);
 
     std::array<ftx_message_t, maxCandidates> decoded;
     auto decodedEnd = decoded.begin();
     std::vector<Ft8Message> messages;
+    int driftRetries = depth == FtDepth::Deep ? 8 : 0;
     for (int i = 0; i < count; ++i) {
 #ifdef ARDUINO_ARCH_ESP32
         if (i % 8 == 0) vTaskDelay(1);
@@ -129,8 +165,10 @@ std::vector<Ft8Message> Ft8Decoder::decode(bool estimateSnr) const {
         const auto& candidate = candidates[i];
         ftx_message_t payload{};
         ftx_decode_status_t status{};
-        if (!ftx_decode_candidate(&waterfall, &candidate, maxIterations, &payload, &status)) {
-            continue;
+        if (!ftx_decode_candidate(&waterfall, &candidate, iterations, &payload, &status)) {
+            if (!driftRetries || candidate.score < minSyncScore) continue;
+            --driftRetries;
+            if (!ftx_decode_with_drift(&waterfall, &candidate, iterations, &payload, &status)) continue;
         }
         const auto samePayload = [&payload](const ftx_message_t& other) {
             return std::memcmp(payload.payload, other.payload, sizeof(payload.payload)) == 0;

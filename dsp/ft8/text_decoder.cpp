@@ -469,49 +469,70 @@ TextDecode decodeNavtexBlock(AudioView audio, double markHz, double spaceHz, Tex
     return analyzeNavtex(audio, markHz, spaceHz, range, &inFigures);
 }
 
-std::string decodeDtmf(AudioView audio) {
-    checkAudio(audio);
+DtmfDecoder::DtmfDecoder(int rate) : rate_(rate) {
+    checkAudio({nullptr, 0, rate});
     constexpr std::array<double, 8> tones{{697, 770, 852, 941, 1209, 1336, 1477, 1633}};
-    constexpr std::string_view keys = "123A456B789C*0#D";
-    const auto hop = static_cast<std::size_t>(audio.rate / 100);
-    const auto width = 2 * hop;
-    std::array<double, tones.size()> coeff{};
-    for (std::size_t i = 0; i < tones.size(); ++i) coeff[i] = coefficient(tones[i], audio.rate);
+    window_.resize(2 * (rate / 100));
+    for (std::size_t i = 0; i < tones.size(); ++i) coefficients_[i] = coefficient(tones[i], rate);
+}
 
+char DtmfDecoder::detect() const {
+    constexpr std::string_view keys = "123A456B789C*0#D";
+    std::array<double, 8> energies{};
+    for (std::size_t k = 0; k < energies.size(); ++k)
+        energies[k] = tonePower(window_.data(), window_.size(), coefficients_[k]);
+    const auto row = std::max_element(energies.begin(), energies.begin() + 4);
+    const auto col = std::max_element(energies.begin() + 4, energies.end());
+    const double low = *row, high = *col;
+    const char candidate = keys[(row - energies.begin()) * 4 + (col - energies.begin() - 4)];
+    *row = *col = 0;
+    double inputPower = 0;
+    for (const double sample : window_) inputPower += sample * sample;
+    const bool valid = std::min(low, high) > 0 && low < 6.3 * high && high < 6.3 * low &&
+        low > 4 * *std::max_element(energies.begin(), energies.begin() + 4) &&
+        high > 4 * *std::max_element(energies.begin() + 4, energies.end()) &&
+        2 * (low + high) > 0.72 * inputPower * window_.size();
+    return valid ? candidate : 0;
+}
+
+void DtmfDecoder::reset() {
+    filled_ = stable_ = quiet_ = 0;
+    previous_ = emitted_ = 0;
+}
+
+std::string DtmfDecoder::push(AudioView audio) {
+    checkAudio(audio);
+    if (audio.rate != rate_) throw std::invalid_argument("DTMF sample rate changed");
     std::string result;
-    char prev = 0, emitted = 0;
-    int stable = 0, quiet = 0;
-    for (std::size_t i = 0; i + width <= audio.count; i += hop) {
-        std::array<double, tones.size()> energies{};
-        for (std::size_t k = 0; k < tones.size(); ++k) energies[k] = tonePower(audio.samples + i, width, coeff[k]);
-        const auto row = std::max_element(energies.begin(), energies.begin() + 4);
-        const auto col = std::max_element(energies.begin() + 4, energies.end());
-        const double low = *row, high = *col;
-        const char candidate = keys[(row - energies.begin()) * 4 + (col - energies.begin() - 4)];
-        *row = *col = 0;
-        double inputPower = 0;
-        for (std::size_t j = i; j < i + width; ++j) {
-            inputPower += static_cast<double>(audio.samples[j]) * audio.samples[j];
-        }
-        const bool valid = std::min(low, high) > 0 && low < 6.3 * high && high < 6.3 * low &&
-            low > 4 * *std::max_element(energies.begin(), energies.begin() + 4) &&
-            high > 4 * *std::max_element(energies.begin() + 4, energies.end()) &&
-            2 * (low + high) > 0.72 * inputPower * width;
-        if (!valid) {
-            prev = 0;
-            stable = 0;
-            if (++quiet >= 2) emitted = 0;
+    const auto half = window_.size() / 2;
+    for (std::size_t i = 0; i < audio.count;) {
+        const auto count = std::min(audio.count - i, window_.size() - filled_);
+        std::copy_n(audio.samples + i, count, window_.begin() + filled_);
+        i += count;
+        filled_ += count;
+        if (filled_ != window_.size()) continue;
+        const char candidate = detect();
+        std::copy(window_.begin() + half, window_.end(), window_.begin());
+        filled_ = half;
+        if (!candidate) {
+            previous_ = 0;
+            stable_ = 0;
+            if (quiet_ < 2 && ++quiet_ == 2) emitted_ = 0;
             continue;
         }
-        quiet = 0;
-        stable = candidate == prev ? stable + 1 : 1;
-        prev = candidate;
-        if (stable >= 3 && candidate != emitted) {
+        quiet_ = 0;
+        stable_ = candidate == previous_ ? std::min(stable_ + 1, 3U) : 1;
+        previous_ = candidate;
+        if (stable_ >= 3 && candidate != emitted_) {
             result += candidate;
-            emitted = candidate;
+            emitted_ = candidate;
         }
     }
     return result;
+}
+
+std::string decodeDtmf(AudioView audio) {
+    return DtmfDecoder(audio.rate).push(audio);
 }
 
 } // namespace ats

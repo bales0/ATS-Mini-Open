@@ -12,9 +12,17 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 | Provozní RF a ADC zkoušky | `blocked`. Vyžadují fyzický V4/V4B, ověření měřicích bodů, zátěže, biasu a obou poslechových větví. |
 | Univerzální firmware V4/V4B | `implemented-unverified` na zařízení. `universal-n8r2` a `universal-n16r8` mají volbu STOCK / ADC1_MOD v **Settings → HW wiring**. Volba nabývá účinku po restartu. Digitální panel v ADC1_MOD zahrnuje FT2, RTTY DWD, NAVTEX, SSTV a WEFAX. VS Code nabízí univerzální sestavení jako výchozí. [Volba zapojení](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru) |
 | PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
-| Digitální příjem P0 v ADC1_MOD | `implemented-unverified` na zařízení. FT8, FT4, CW, RTTY, PSK31, audio FFT, waterfall, odhady SNR a DT, historie, digitální panel CZ/EN a webový export. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
+| Digitální příjem v ADC1_MOD | `implemented-unverified`. FT8/4/2 průběžně, volba AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP, PSK63/125, DTMF, záznam WAV+JSON při příjmu a rozšířené SSTV včetně částečného BMP. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
 
-## Kontroly
+## Aktuální etapa obnovy dekodérů
+
+- FT8, FT4 a FT2 používají omezenou historii magnitud. Při chybějícím UTC dávají výsledky v režimech AUTO a SIGNAL s monotónním časem signálu. DEEP může zopakovat omezený počet pokusů s odhadem frekvenčního driftu ze synchronizačních symbolů.
+- V SSTV lze zvolit automatický nebo ruční příjem bez VIS. Po ztrátě synchronizace se zkouší navázat podle poslední známé periody. Poslední dokončený nebo přerušený snímek je dostupný při příjmu dalšího.
+- Z hlavního firmwaru lze uložit až 15 s decimovaného PCM a příslušný JSON. Záznam běží souběžně s dekódováním. Odhady vzorkovací frekvence, výpadky a souběh s Wi-Fi je nutné změřit na obou variantách.
+- Z kontrol této etapy prošel `uv run prek run --all-files` v oddělené pracovní kopii a dva existující host testy audio FFT. Nové cesty dekodérů, sestavení aktuálních zdrojů a provoz na přijímači jsou `implemented-unverified`. Starší výsledky níže platí pro předchozí etapy.
+- Otevřené části zadání zahrnují nativní WSPR, nový hlavní layout, pokročilé RF skenování, druhý průchod SSTV nad historií a měření citlivosti, latence a paměti. [Matice funkcí](docs/open/FEATURE_MATRIX.md) · [Plán zkoušek](docs/open/TEST_PLAN.md)
+
+## Historické kontroly
 
 - Při obnově se vstupní funkce přesunuly do `ats-mini/Main.cpp`. Arduino CLI nadále otevírá sketch `ats-mini/ats-mini.ino` a PlatformIO překládá vstupní funkce přímo jako C++. Výstupy standardního buildu jsou v `.pio/build/`. Paměťové profily, pinová mapa, závislosti a oddíly zůstaly beze změny.
 - `pio run --jobs 8` s PlatformIO Core 6.2.0 a pioarduino 55.03.313 sestavil oba profily. Kontrola ověřila ESP32‑S3, flash v hlavičce aplikace a bootloaderu, interní SHA‑256, generaci OTA 130, variantu PSRAM, dvě 3MiB OTA oblasti, shodu tabulek oddílů a obsah sloučených obrazů. RAM v tabulce je údaj z linkování bez měření dynamických alokací.

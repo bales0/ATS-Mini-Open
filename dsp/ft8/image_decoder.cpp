@@ -121,8 +121,8 @@ std::uint8_t byte(double level) {
     return static_cast<std::uint8_t>(std::lround(std::clamp(level, 0.0, 255.0)));
 }
 
-std::uint8_t shade(const FmTrace& trace, double at) {
-    return byte((trace.hz(at) - 1500) * (255.0 / 800));
+std::uint8_t shade(const FmTrace& trace, double at, double offset = 0) {
+    return byte((trace.hz(at) - offset - 1500) * (255.0 / 800));
 }
 
 std::optional<double> findSyncEnd(const FmTrace& trace, double predicted) {
@@ -171,16 +171,17 @@ struct SstvRows {
     std::array<std::uint8_t, SstvWidth * 3> current{}, previous{};
     std::array<std::uint8_t, SstvWidth> chroma{};
 
-    void decode(const FmTrace& trace, const SstvFormat& format, unsigned y, double edge) {
-        const double red = edge + format.separator + (format.scottie ? 0 : 2 * (format.separator + format.scan));
-        const double green = format.scottie ? edge - format.sync - 2 * format.scan - format.separator
-                                           : edge + format.separator;
+    void decode(const FmTrace& trace, const SstvFormat& format, unsigned y, double edge,
+                double scale = 1, double offset = 0) {
+        const auto pixel = [&](double t) { return shade(trace, edge + t * scale, offset); };
+        const double red = format.separator + (format.scottie ? 0 : 2 * (format.separator + format.scan));
+        const double green = format.scottie ? -format.sync - 2 * format.scan - format.separator : format.separator;
         for (unsigned x = 0; x < SstvWidth; ++x) {
             const double fraction = (x + 0.5) / SstvWidth;
             const auto pos = x * 3;
             if (format.robot) {
-                const auto luma = shade(trace, edge + 0.003 + fraction * 0.088);
-                const auto color = shade(trace, edge + 0.097 + fraction * 0.044);
+                const auto luma = pixel(0.003 + fraction * 0.088);
+                const auto color = pixel(0.097 + fraction * 0.044);
                 if (y % 2 == 0) {
                     chroma[x] = color;
                     previous[pos] = luma;
@@ -196,9 +197,9 @@ struct SstvRows {
                     convert(current.data() + pos, luma);
                 }
             } else {
-                current[pos] = shade(trace, red + fraction * format.scan);
-                current[pos + 1] = shade(trace, green + fraction * format.scan);
-                current[pos + 2] = shade(trace, green + format.scan + format.separator + fraction * format.scan);
+                current[pos] = pixel(red + fraction * format.scan);
+                current[pos + 1] = pixel(green + fraction * format.scan);
+                current[pos + 2] = pixel(green + format.scan + format.separator + fraction * format.scan);
             }
         }
     }
@@ -275,59 +276,154 @@ struct SstvStream::Impl {
     SstvSink sink;
     void* context;
     const SstvFormat* format = nullptr;
+    const SstvFormat* const midFrameFormat;
+    const bool autoMidFrame, useAfc;
     SstvRows rows;
     double search = 0.025, expected = 0;
+    double period = 0, lastEdge = 0, pitchOffset = 0;
+    struct Probe {
+        double edge = 0;
+        unsigned matches = 0;
+    };
+    std::array<Probe, sizeof(formats) / sizeof(formats[0])> probes{};
+    double probe = 0.025;
     const unsigned serviceInterval;
-    unsigned row = 0, missed = 0, samplesUntilService;
+    unsigned row = 0, published = 0, missed = 0, samplesUntilService;
+    bool robotEven = false;
 
-    Impl(int rate, SstvSink callback, void* user)
-        : trace(rate, ToneCapacity), sink(callback), context(user), serviceInterval(rate / 8), samplesUntilService(serviceInterval) {}
+    Impl(int rate, SstvSink callback, void* user, int midFrameVis, bool afc)
+        : trace(rate, ToneCapacity), sink(callback), context(user),
+          midFrameFormat(midFrameVis < 0 ? nullptr : findFormat(midFrameVis)),
+          autoMidFrame(midFrameVis == SstvAutoMidFrame), useAfc(afc),
+          serviceInterval(rate / 8), samplesUntilService(serviceInterval) {}
+
+    bool syncEdge(double at, const SstvFormat& mode, double pitch) const {
+        const double after = trace.hz(at + 0.0005);
+        return near(trace.hz(at - mode.sync * 0.55), pitch, 100) &&
+               near(trace.hz(at - 0.0012), pitch, 90) && after && !near(after, pitch, 105);
+    }
+
+    void startImage(const SstvFormat& mode, double edge, bool partial) {
+        format = &mode;
+        expected = edge;
+        period = format->line;
+        lastEdge = pitchOffset = 0;
+        row = published = missed = 0;
+        robotEven = false;
+        sink(context, partial ? SstvEvent::StartedPartial : SstvEvent::Started, format->vis, 0, nullptr);
+    }
+
+    void probeMidFrame(double duration) {
+        if (!midFrameFormat && !autoMidFrame) return;
+        probe = std::max(probe, duration - 0.55);
+        for (; probe + 0.095 < duration; probe += 0.0005) {
+            const double after = trace.hz(probe + 0.0005);
+            if (!after || near(after, 1200, 105) || !near(trace.hz(probe - 0.0012), 1200, 90)) continue;
+            const SstvFormat* detected = nullptr;
+            unsigned matches = 0;
+            for (std::size_t i = 0; i < probes.size(); ++i) {
+                const auto& mode = formats[i];
+                if (!autoMidFrame && &mode != midFrameFormat) continue;
+                if (!near(trace.hz(probe - mode.sync * 0.55), 1200, 100)) continue;
+                auto& track = probes[i];
+                if (track.edge && probe - track.edge < mode.line * 0.5) continue;
+                track.matches = track.edge && std::abs(probe - track.edge - mode.line) < 0.008 ? track.matches + 1 : 1;
+                track.edge = probe;
+                if (track.matches < (autoMidFrame ? 4U : 3U) ||
+                    (mode.robot && !near(trace.hz(probe + 0.093), 1500, 100))) continue;
+                detected = &mode;
+                ++matches;
+            }
+            if (matches == 1) {
+                startImage(*detected, probe, true);
+                return;
+            }
+        }
+    }
+
+    void detectVis(double duration) {
+        search = std::max(search, duration - 0.55);
+        while (search + 0.302 < duration) {
+            const double candidate = search;
+            search += 0.001;
+            const int vis = visAt(trace, candidate);
+            if (vis < 0) continue;
+            search = candidate + 0.300;
+            const auto* detected = findFormat(vis);
+            if (!detected) continue;
+            if (format && published != format->height)
+                sink(context, SstvEvent::Interrupted, format->vis, published, nullptr);
+            startImage(*detected, detected->firstSync(search), false);
+            return;
+        }
+    }
+
+    void publishRow(unsigned y, const std::uint8_t* pixels) {
+        while (published < y)
+            sink(context, SstvEvent::MissingRow, format->vis, published++, nullptr);
+        sink(context, SstvEvent::Row, format->vis, published++, pixels);
+    }
 
     void service() {
         const double duration = trace.duration();
+        if (!format || missed >= 2) detectVis(duration);
         while (true) {
             if (!format) {
-                while (search + 0.302 < duration && !format) {
-                    const double candidate = search;
-                    search += 0.001;
-                    const int vis = visAt(trace, candidate);
-                    if (vis < 0) continue;
-                    format = findFormat(vis);
-                    // Skip the trailing framing tone for supported and unsupported codes.
-                    search = candidate + 0.300;
-                    if (!format) continue;
-                    expected = format->firstSync(candidate + 0.300);
-                    row = missed = 0;
-                    sink(context, SstvEvent::Started, format->vis, 0, nullptr);
-                }
+                probeMidFrame(duration);
                 if (!format) return;
             }
-            if (duration < expected + format->pixelsAfterSync() + 0.005) return;
-            const auto sync = findSyncEnd(trace, expected);
-            if (sync) missed = 0;
-            else if (++missed == 4) {
-                sink(context, SstvEvent::Interrupted, format->vis, row, nullptr);
-                format = nullptr;
-                search = std::max(search, duration - 0.5);
-                continue;
+            const int radius = missed ? 48 : 16;
+            if (duration < expected + format->pixelsAfterSync() * (period / format->line) + radius * 0.00025) return;
+            double edge = 0;
+            for (int step = 0; step <= radius && !edge; ++step) {
+                for (int direction : {-1, 1}) {
+                    const double candidate = expected + direction * step * 0.00025;
+                    if (syncEdge(candidate, *format, 1200 + pitchOffset)) {
+                        edge = candidate;
+                        break;
+                    }
+                }
             }
-
-            const double edge = sync.value_or(expected);
-            rows.decode(trace, *format, row, edge);
-            if (format->robot && row % 2) sink(context, SstvEvent::Row, format->vis, row - 1, rows.previous.data());
-            if (!format->robot || row % 2) sink(context, SstvEvent::Row, format->vis, row, rows.current.data());
-            expected = edge + format->line;
-            if (++row == format->height) {
-                search = edge + format->pixelsAfterSync();
+            if (edge) {
+                if (lastEdge) {
+                    const double measured = (edge - lastEdge) / (missed + 1);
+                    period += 0.12 * (std::clamp(measured, format->line * 0.99, format->line * 1.01) - period);
+                }
+                if (useAfc) {
+                    const double pitch = trace.hz(edge - format->sync * 0.55);
+                    pitchOffset += 0.2 * (std::clamp(pitch - 1200, -180.0, 180.0) - pitchOffset);
+                }
+                lastEdge = edge;
+                missed = 0;
+                if (!format->robot || row % 2 == 0 || robotEven)
+                    rows.decode(trace, *format, row, edge, period / format->line, pitchOffset);
+                if (!format->robot) publishRow(row, rows.current.data());
+                else if (row % 2 && robotEven) {
+                    publishRow(row - 1, rows.previous.data());
+                    publishRow(row, rows.current.data());
+                }
+                robotEven = row % 2 == 0;
+                expected = edge + period;
+            } else {
+                ++missed;
+                robotEven = false;
+                expected += period;
+            }
+            if (++row == format->height || missed * period >= 15) {
+                if (published != format->height)
+                    sink(context, SstvEvent::Interrupted, format->vis, published, nullptr);
+                search = std::max(search, expected - period + format->pixelsAfterSync());
+                probe = std::max(probe, search);
+                probes = {};
                 format = nullptr;
             }
         }
     }
 };
 
-SstvStream::SstvStream(int rate, SstvSink sink, void* context) {
+SstvStream::SstvStream(int rate, SstvSink sink, void* context, int midFrameVis, bool afc) {
     if (!sink) throw std::invalid_argument("expected an SSTV output callback");
-    impl_ = std::make_unique<Impl>(rate, sink, context);
+    impl_ = std::make_unique<Impl>(rate, sink, context, midFrameVis, afc);
 }
 
 SstvStream::~SstvStream() = default;
@@ -354,6 +450,8 @@ void SstvStream::reset() {
     decoder.trace.reset();
     decoder.format = nullptr;
     decoder.search = 0.025;
+    decoder.probe = 0.025;
+    decoder.probes = {};
     decoder.samplesUntilService = decoder.serviceInterval;
 }
 

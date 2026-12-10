@@ -18,13 +18,15 @@ constexpr unsigned SstvWidth = 320;
 const char* sstvName(unsigned vis);
 unsigned sstvHeight(unsigned vis);
 
-enum class SstvEvent { Started, Row, Interrupted };
+enum class SstvEvent { Started, StartedPartial, Row, MissingRow, Interrupted };
+constexpr int SstvNoMidFrame = -1;
+constexpr int SstvAutoMidFrame = -2;
 // Row events borrow one interleaved RGB row for the duration of the callback.
 using SstvSink = void (*)(void* context, SstvEvent event, unsigned vis, unsigned row, const std::uint8_t* rgb);
 
 class SstvStream {
 public:
-    SstvStream(int rate, SstvSink sink, void* context);
+    SstvStream(int rate, SstvSink sink, void* context, int midFrameVis = SstvNoMidFrame, bool afc = true);
     ~SstvStream();
     void push(const std::int16_t* samples, std::size_t count);
     void reset();

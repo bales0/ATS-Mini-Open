@@ -6,6 +6,8 @@
 #include <AtsOpenDsp.h>
 #include <algorithm>
 #include <array>
+#include <cmath>
+#include <esp_rom_crc.h>
 #endif
 #include "Storage.h"
 #include "Themes.h"
@@ -43,11 +45,104 @@
 static bool webIsAuthenticated(AsyncWebServerRequest *request);
 
 #ifdef ATS_ADC1_MOD
+static const String webRecordingPage(bool started = false);
+
+static void webRecordingDownload(AsyncWebServerRequest *request, bool wav) {
+  if(!webIsAuthenticated(request)) return request->requestAuthentication();
+  if(!usesAdc1Audio()) return request->send(404);
+  const auto recording = digital::lastRecording();
+  if(!recording) return request->send(404, "text/plain", "No recording is ready.");
+
+  AsyncWebServerResponse *response;
+  if(wav) {
+    std::array<uint8_t, 44> header{};
+    const auto put32 = [&header](size_t at, uint32_t value) {
+      for(unsigned i = 0; i < 4; ++i) header[at + i] = value >> (8 * i);
+    };
+    const size_t pcmBytes = recording->samples * sizeof(int16_t);
+    const size_t fileSize = header.size() + pcmBytes;
+    memcpy(header.data(), "RIFF", 4);
+    put32(4, fileSize - 8);
+    memcpy(header.data() + 8, "WAVEfmt ", 8);
+    put32(16, 16);
+    header[20] = header[22] = 1; // PCM, mono.
+    put32(24, digital::RecordingRate);
+    put32(28, digital::RecordingRate * 2);
+    header[32] = 2;
+    header[34] = 16;
+    memcpy(header.data() + 36, "data", 4);
+    put32(40, pcmBytes);
+    response = request->beginResponse("audio/wav", fileSize,
+        [recording, header, fileSize](uint8_t *buffer, size_t maxLen, size_t index) -> size_t {
+          if(index >= fileSize) return 0;
+          const size_t count = std::min(maxLen, fileSize - index);
+          size_t written = 0;
+          if(index < header.size()) {
+            written = std::min(count, header.size() - index);
+            memcpy(buffer, header.data() + index, written);
+            index += written;
+          }
+          if(written < count)
+            memcpy(buffer + written, reinterpret_cast<const uint8_t *>(recording->pcm.get()) + index - header.size(),
+                   count - written);
+          return count;
+        });
+  } else {
+    const double meanPower = double(recording->power) / recording->samples;
+    const uint32_t crc = esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(recording->pcm.get()),
+                                         recording->samples * sizeof(int16_t));
+    const int64_t duration = recording->lastSampleUs - recording->firstSampleUs;
+    char rms[18] = "null", measured[20] = "null";
+    if(meanPower > 0) snprintf(rms, sizeof(rms), "%.2f", 10 * std::log10(meanPower / (32768.0 * 32768.0)));
+    if(duration > 0) snprintf(measured, sizeof(measured), "%.3f", (recording->samples - 1) * 1e6 / duration);
+    char json[540];
+    snprintf(json, sizeof(json),
+             "{\"recording_id\":%lu,\"firmware_version\":%u,\"source\":\"ADC1_MOD/decimated\","
+             "\"frequency_hz\":%lu,\"receiver_mode\":%u,\"sample_rate_hz\":%u,\"estimated_rate_hz\":%s,"
+             "\"sample_count\":%u,\"requested_samples\":%u,\"interrupted\":%s,\"utc_valid\":%s,"
+             "\"first_sample_mono_us\":%lld,\"first_sample_utc_us\":%lld,\"last_sample_mono_us\":%lld,"
+             "\"pcm_rms_dbfs\":%s,\"pcm_peak\":%u,\"pcm_crc32\":\"%08lx\"}\n",
+             (unsigned long)recording->id, unsigned(VER_APP), (unsigned long)recording->frequencyHz,
+             unsigned(recording->receiverMode), digital::RecordingRate, measured, unsigned(recording->samples),
+             unsigned(recording->capacity), recording->interrupted ? "true" : "false",
+             recording->firstUtcUs ? "true" : "false", (long long)recording->firstSampleUs,
+             (long long)recording->firstUtcUs, (long long)recording->lastSampleUs, rms, recording->peak,
+             (unsigned long)crc);
+    response = request->beginResponse(200, "application/json", json);
+  }
+  if(!response) return request->send(503);
+  response->addHeader("Cache-Control", "no-store");
+  response->addHeader("X-Recording-Id", String(recording->id));
+  response->addHeader("Content-Disposition", wav ? "attachment; filename=ats-audio.wav" :
+                      "attachment; filename=ats-audio.json");
+  request->send(response);
+}
+
+static void webStartRecording(AsyncWebServerRequest *request) {
+  if(!webIsAuthenticated(request)) return request->requestAuthentication();
+  if(!usesAdc1Audio()) return request->send(404);
+  unsigned seconds = digital::MaxRecordingSeconds;
+  if(request->hasParam("seconds", true)) {
+    const String value = request->getParam("seconds", true)->value();
+    if(!value.length() || value.length() > 2) return request->send(400, "text/plain", "Invalid duration.");
+    for(unsigned i = 0; i < value.length(); ++i)
+      if(value[i] < '0' || value[i] > '9') return request->send(400, "text/plain", "Invalid duration.");
+    seconds = value.toInt();
+  }
+  switch(digital::startRecording(seconds, currentFrequency, currentMode)) {
+    case digital::RecordStart::Started: return request->send(202, "text/html", webRecordingPage(true));
+    case digital::RecordStart::Busy: return request->send(409, "text/plain", "Recording or download already active.");
+    case digital::RecordStart::Inactive: return request->send(409, "text/plain", "Start Digital audio on the radio.");
+    case digital::RecordStart::NoMemory: return request->send(503, "text/plain", "Insufficient memory.");
+    case digital::RecordStart::InvalidDuration: return request->send(400, "text/plain", "Invalid duration.");
+  }
+}
+
 static void webReceivedImage(AsyncWebServerRequest *request, digital::Mode mode) {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
   if(!usesAdc1Audio()) return request->send(404);
-  const auto image = digital::completedImage(mode);
-  if(!image) return request->send(404, "text/plain", "No complete image.");
+  const auto image = digital::exportImage(mode);
+  if(!image) return request->send(404, "text/plain", "No image available.");
 
   // Top-down 24-bit BMP. Both raster widths give BGR rows without padding.
   static_assert(ats::SstvWidth * 3 % 4 == 0 && ats::WefaxWidth * 3 % 4 == 0);
@@ -98,8 +193,10 @@ static void webReceivedImage(AsyncWebServerRequest *request, digital::Mode mode)
       });
   if(!response) return request->send(503);
   response->addHeader("Cache-Control", "no-store");
+  if(image->partial) response->addHeader("X-Image-Partial", "1");
   response->addHeader("Content-Disposition", mode == digital::Mode::Wefax ?
-                      "attachment; filename=ats-wefax.bmp" : "attachment; filename=ats-sstv.bmp");
+                      "attachment; filename=ats-wefax.bmp" : image->partial ?
+                      "attachment; filename=ats-sstv-partial.bmp" : "attachment; filename=ats-sstv.bmp");
   request->send(response);
 }
 #endif
@@ -376,6 +473,14 @@ void webInit()
   });
 
 #ifdef ATS_ADC1_MOD
+  server.on("/recording", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!usesAdc1Audio()) return request->send(404);
+    request->send(200, "text/html", webRecordingPage());
+  });
+  server.on("/recording", HTTP_POST, webStartRecording);
+  server.on("/recording.wav", HTTP_GET, [](AsyncWebServerRequest *request) { webRecordingDownload(request, true); });
+  server.on("/recording.json", HTTP_GET, [](AsyncWebServerRequest *request) { webRecordingDownload(request, false); });
   server.on("/sstv.bmp", HTTP_GET, [](AsyncWebServerRequest *request) {
     webReceivedImage(request, digital::Mode::Sstv);
   });
@@ -779,6 +884,24 @@ static String webPage(const char *body, const char *title, std::initializer_list
   return page;
 }
 
+#ifdef ATS_ADC1_MOD
+static const String webRecordingPage(bool started) {
+  const auto recording = digital::lastRecording();
+  const char *status = started ? "Recording requested. Check for the recording after the selected duration." :
+      !recording ? "No recording is ready." : recording->interrupted ? "Partial recording ready." : "Recording ready.";
+  return webPage(pageRecording, "Audio recording", {
+    {"max_seconds", String(digital::MaxRecordingSeconds)}, {"status", status}
+  }, {
+    {"navigation", [](String &out) { webNavigation(out, "/recording"); }},
+    {"downloads", [&recording](String &out) {
+      if(recording) out += R"HTML(<P CLASS="CENTER"><A HREF="/recording.wav">Download WAV</A> |
+        <A HREF="/recording.json">Download JSON</A></P>)HTML";
+      else out += R"HTML(<P CLASS="CENTER"><A HREF="/recording">Check for a recording</A></P>)HTML";
+    }}
+  });
+}
+#endif
+
 static float webBatteryVoltage()
 {
   float factor;
@@ -838,7 +961,12 @@ static const String webRadioPage()
     {"frequency", freq}, {"mode", bandModeDesc[currentMode]},
     {"rssi", String(rssi)}, {"snr", String(snr)}, {"battery", String(webBatteryVoltage())}
   }, {
-    {"navigation", [](String &out) { webNavigation(out, "/"); }}
+    {"navigation", [](String &out) { webNavigation(out, "/"); }},
+    {"recording", [](String &out) {
+#ifdef ATS_ADC1_MOD
+      if(usesAdc1Audio()) out += R"HTML(<P CLASS="CENTER"><A HREF="/recording">Audio recording</A></P>)HTML";
+#endif
+    }}
   });
 }
 

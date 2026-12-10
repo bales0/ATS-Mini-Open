@@ -828,18 +828,35 @@ void loop()
   // Keep gesture ownership separate: releasing one control must not clear
   // a held gesture on the other, or affect physical long-press handling.
   static bool physicalPushAndRotate = false;
+  static bool physicalLongHandled = false;
   if(encCount && button.isPressed) physicalPushAndRotate = true;
-  if(!button.isPressed) physicalPushAndRotate = false;
+  const bool rotatedDuringPress = physicalPushAndRotate;
+  if(!button.isPressed) physicalPushAndRotate = physicalLongHandled = false;
 
   if(encCount)
     needRedraw |= handleRotation(encCount, encCountAccel, button.isPressed);
-  else if(!physicalPushAndRotate && button.isLongPressed)
+  else if(!rotatedDuringPress && button.isLongPressed && !physicalLongHandled)
   {
-    sleepOn(!sleepOn());
+    physicalLongHandled = true;
+#ifdef ATS_ADC1_MOD
+    if(!sleepOn() && digitalLongPress()) needRedraw = true;
+    else
+#endif
+      sleepOn(!sleepOn());
     elapsedSleep = elapsedCommand = millis();
   }
-  else if(!physicalPushAndRotate && (button.wasClicked || button.wasShortPressed))
-    needRedraw |= handleClick(button.wasShortPressed);
+  else if(!rotatedDuringPress && (button.wasClicked || button.wasShortPressed))
+  {
+#ifdef ATS_ADC1_MOD
+    if(button.wasShortPressed && !sleepOn() && digitalPhysicalShortPress())
+    {
+      needRedraw = true;
+      elapsedSleep = elapsedCommand = millis();
+    }
+    else
+#endif
+      needRedraw |= handleClick(button.wasShortPressed);
+  }
 
   // Each source executes independently, so simultaneous inputs are not lost.
   needRedraw |= usbLoop(usbModeIdx);

@@ -25,8 +25,13 @@ int option = 0;
 int row = 0;
 unsigned rfDepth = 0;
 
-constexpr int LastField = 19;
+constexpr int TimeSyncField = 20;
+constexpr int DepthField = 21;
+constexpr int SstvFormatField = 22;
+constexpr int SstvAfcField = 23;
+constexpr int LastField = SstvAfcField;
 constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
+constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 44, 40, 60, 56};
 constexpr int ChartX = 8;
 constexpr int ChartY = 37;
 constexpr int ChartWidth = digital::SpectrumBins * 2;
@@ -44,6 +49,9 @@ const char *modeName(Mode mode) {
     case Mode::RttyDwd: return "RTTY DWD";
     case Mode::Navtex: return "NAVTEX";
     case Mode::Psk31: return "PSK31";
+    case Mode::Psk63: return "PSK63";
+    case Mode::Psk125: return "PSK125";
+    case Mode::Dtmf: return "DTMF";
     case Mode::Sstv: return "SSTV";
     case Mode::Wefax: return "WEFAX";
     case Mode::Back: return tr("Back", "Zpet");
@@ -57,7 +65,6 @@ const char *stateName(State state) {
     case State::Starting: return tr("Starting ADC", "Start ADC");
     case State::Receiving: return tr("Receiving", "Prijem");
     case State::WaitingUtc: return tr("Set UTC / Wi-Fi time", "Nastavte cas UTC");
-    case State::WaitingSlot: return tr("Waiting for FT slot", "Cekam na FT slot");
     case State::Gap: return tr("Audio gap", "Vypadek audia");
     case State::Busy: return tr("Decoder backlog", "Dekoder nestiha");
     case State::Error: return tr("ADC/DSP error", "Chyba ADC/DSP");
@@ -93,12 +100,18 @@ const char *fieldName(int index) {
     case 17: return tr("WEFAX start", "WEFAX zacatek");
     case 18: return tr("WEFAX polarity", "WEFAX polarita");
     case 19: return tr("WEFAX slant", "WEFAX sklon");
+    case TimeSyncField: return tr("FT time sync", "FT synchronizace");
+    case DepthField: return tr("FT decode depth", "FT hloubka analyzy");
+    case SstvFormatField: return tr("SSTV without VIS", "SSTV bez VIS");
+    case SstvAfcField: return "SSTV AFC";
   }
   return "";
 }
 
 void fieldValue(int index, char *out, size_t size) {
   constexpr const char *bauds[] = {"45.45", "50", "75", "100"};
+  constexpr const char *syncModes[] = {"AUTO", "SIGNAL", "UTC"};
+  constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP"};
   switch(index) {
     case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
     case 1: if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone); else snprintf(out, size, "Auto"); break;
@@ -127,6 +140,14 @@ void fieldValue(int index, char *out, size_t size) {
     case 17: snprintf(out, size, "%s", settings.faxAutoPhase ? tr("Phasing", "Fazovani") : tr("Manual", "Rucne")); break;
     case 18: snprintf(out, size, "%s", settings.faxReverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
     case 19: snprintf(out, size, "%+.1f px", settings.faxSlant * 0.1); break;
+    case TimeSyncField: snprintf(out, size, "%s", syncModes[unsigned(settings.timeSync)]); break;
+    case DepthField: snprintf(out, size, "%s", depths[unsigned(settings.depth)]); break;
+    case SstvFormatField:
+      snprintf(out, size, "%s", settings.sstvMidFrameVis == ats::SstvNoMidFrame ? tr("Off", "Vyp") :
+               settings.sstvMidFrameVis == ats::SstvAutoMidFrame ? "AUTO" :
+               ats::sstvName(settings.sstvMidFrameVis));
+      break;
+    case SstvAfcField: snprintf(out, size, "%s", settings.sstvAfc ? "AUTO" : tr("Off", "Vyp")); break;
   }
 }
 
@@ -172,6 +193,15 @@ void adjust(int amount) {
     case 17: settings.faxAutoPhase = !settings.faxAutoPhase; break;
     case 18: settings.faxReverse = !settings.faxReverse; break;
     case 19: settings.faxSlant = std::clamp(settings.faxSlant + amount, -40, 40); break;
+    case TimeSyncField: settings.timeSync = digital::TimeSync(std::clamp(int(settings.timeSync) + amount, 0, 2)); break;
+    case DepthField: settings.depth = digital::Depth(std::clamp(int(settings.depth) + amount, 0, 2)); break;
+    case SstvFormatField: {
+      constexpr int count = sizeof(sstvFormats) / sizeof(sstvFormats[0]);
+      const auto index = std::find(sstvFormats, sstvFormats + count, settings.sstvMidFrameVis) - sstvFormats;
+      settings.sstvMidFrameVis = sstvFormats[std::clamp(int(index) + amount, 0, count - 1)];
+      break;
+    }
+    case SstvAfcField: settings.sstvAfc = !settings.sstvAfc; break;
   }
 }
 
@@ -191,13 +221,19 @@ void drawResults(const digital::Snapshot &data) {
   const auto &active = historyAt(data, selected);
   char meta[65];
   if(ft) {
-    const time_t stamp = active.utcUs / 1000000;
-    tm utc{};
-    gmtime_r(&stamp, &utc);
     char snr[16] = "SNR --";
     if(isfinite(active.snrDb)) snprintf(snr, sizeof(snr), "SNR~%+.0f", active.snrDb);
-    snprintf(meta, sizeof(meta), "%02d:%02d:%02dZ %.0f Hz DT~%+.2fs %s", utc.tm_hour, utc.tm_min,
-             utc.tm_sec, active.hz, active.dt, snr);
+    if(active.utcUs) {
+      const time_t stamp = active.utcUs / 1000000;
+      tm utc{};
+      gmtime_r(&stamp, &utc);
+      snprintf(meta, sizeof(meta), "%02d:%02d:%02dZ %.0f Hz DT~%+.2fs %s", utc.tm_hour, utc.tm_min,
+               utc.tm_sec, active.hz, active.dt, snr);
+    } else {
+      snprintf(meta, sizeof(meta), "%s %.0f Hz %s", tr("Signal", "Signal"), active.hz, snr);
+    }
+  } else if(data.mode == Mode::Dtmf) {
+    snprintf(meta, sizeof(meta), "%s", tr("Detected keys", "Rozpoznane klavesy"));
   } else {
     snprintf(meta, sizeof(meta), "%.0f Hz  %.2f %s", active.hz, active.metric, data.mode == Mode::Cw ? "WPM" : "Bd");
   }
@@ -237,12 +273,20 @@ void drawImage(const digital::Snapshot &data) {
     drawText(line, InfoX, ImageY);
     snprintf(line, sizeof(line), "%u / %u", image.rows, image.limit);
     drawText(line, InfoX, ImageY + 22);
-    if(image.complete) drawText(fax ? "BMP: /wefax.bmp" : "BMP: /sstv.bmp", InfoX, ImageY + 43, FONT_DEFAULT);
+    if(image.partial) {
+      if(image.missing)
+        snprintf(line, sizeof(line), "%s %u", tr("Missing rows:", "Chybi radku:"), image.missing);
+      else snprintf(line, sizeof(line), "%s", tr("Partial image", "Castecny snimek"));
+      drawText(line, InfoX, ImageY + 33, FONT_DEFAULT);
+    }
+    if(image.complete || (!fax && image.interrupted && image.rows))
+      drawText(fax ? "BMP: /wefax.bmp" : "BMP: /sstv.bmp", InfoX, ImageY + 47, FONT_DEFAULT);
     else if(image.interrupted) drawText(tr("Image interrupted", "Snimek prerusen"), InfoX, ImageY + 43, FONT_DEFAULT);
   } else {
     const char *waiting = fax ? (settings.faxAutoPhase ? tr("Waiting for phasing", "Cekam na fazovani")
                                                      : tr("Starting WEFAX", "Spoustim WEFAX"))
-                              : tr("Waiting for VIS", "Cekam na VIS");
+                              : settings.sstvMidFrameVis == ats::SstvNoMidFrame ? tr("Waiting for VIS", "Cekam na VIS") :
+                                tr("Looking for sync", "Hledam synchronizaci");
     const char *status = data.state == State::Error && data.mode == settings.mode ? stateName(data.state) :
                          active ? waiting : tr("Click to start", "Kliknutim spustit");
     drawText(status, ChartX, ImageY + 11);
@@ -254,7 +298,7 @@ void drawImage(const digital::Snapshot &data) {
     drawText(fax ? tr("Click: save and stop   Short: mute", "Klik: ulozit a stop   Kratky: ztlumit")
                  : tr("Click: stop   Short: mute", "Klik: stop   Kratky: ztlumit"), ChartX, 160, FONT_DEFAULT);
   } else {
-    drawText(tr("Turn: mode   Click: start", "Otocit: rezim   Klik: start"), ChartX, 160, FONT_DEFAULT);
+    drawText(tr("Click: start   Hold: settings", "Klik: start   Drzet: nastaveni"), ChartX, 160, FONT_DEFAULT);
   }
 }
 
@@ -269,6 +313,13 @@ void drawSetup() {
     drawText(line, ChartX, 30 + (i - first) * 16);
   }
   drawText(tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
+}
+
+void openSetup() {
+  setupMenu = true;
+  editing = false;
+  option = digital::isFt(settings.mode) ? TimeSyncField :
+           settings.mode == Mode::Sstv ? SstvFormatField : 0;
 }
 
 } // namespace
@@ -319,12 +370,25 @@ bool digitalClick(bool shortPress) {
   } else if(setupMenu) {
     if(shortPress) setupMenu = editing = false;
     else editing = !editing;
-  } else if(shortPress) setupMenu = true;
+  } else if(shortPress) openSetup();
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
   else if(!rfDepth) {
     row = 0;
     if(digital::start(settings)) receiverCaptureAudio(true);
   }
+  return true;
+}
+
+bool digitalPhysicalShortPress() {
+  if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
+  if(setupMenu || digitalRunning()) return digitalClick(true);
+  muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN));
+  return true;
+}
+
+bool digitalLongPress() {
+  if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
+  if(!digitalRunning()) openSetup();
   return true;
 }
 
@@ -341,7 +405,7 @@ void digitalDraw() {
 
   if(!digitalRunning()) {
     drawText(tr("Turn to select decoder or Back", "Otacenim vyberte dekoder nebo Zpet"), ChartX, 39);
-    drawText(tr("Click: start   Short: settings", "Klik: start   Kratky: nastaveni"), ChartX, 61);
+    drawText(tr("Click: start   Hold: settings", "Klik: start   Drzet: nastaveni"), ChartX, 61);
     if(rfDepth) drawText(tr("Radio setup incomplete", "Nedokoncene nastaveni prijimace"), ChartX, 86);
     else if(data.state == State::Error) drawText(stateName(data.state), ChartX, 86);
     drawResults(data);
@@ -350,7 +414,9 @@ void digitalDraw() {
 
   const bool quiet = volume == 0 || muteOn(MUTE_MAIN) || muteOn(MUTE_SQUELCH);
   const bool ft = digital::isFt(settings.mode);
-  const char *clockLabel = ft && clockAvailable() ? (ntpIsAvailable() ? "NTP" : "UTC~") : "";
+  const bool timed = settings.timeSync != digital::TimeSync::Signal && clockAvailable();
+  const char *clockLabel = !ft ? "" : timed ? (ntpIsAvailable() ? "NTP" : "UTC~") :
+                           settings.timeSync == digital::TimeSync::Utc ? "" : "SIGNAL";
   snprintf(line, sizeof(line), "%s  %s  %s", stateName(data.state), clockLabel, quiet ? tr("listen off", "poslech vyp") : "");
   drawText(line, ChartX, 22, FONT_DEFAULT);
   for(int i = 0; i < digital::SpectrumBins; ++i) {
@@ -394,14 +460,14 @@ String digitalExport() {
   const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
   if(!data) return {};
   digital::snapshot(*data);
-  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\n";
+  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\tsignal_mono_us\n";
   if(!content.reserve(3200)) return {};
   for(int i = data->count - 1; i >= 0; --i) {
     const auto &item = historyAt(*data, i);
     char line[180];
     const char *mode = modeName(data->mode);
-    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\n", mode, (long long)item.utcUs,
-             item.hz, item.dt, item.snrDb, item.metric, item.text);
+    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\t%lld\n", mode, (long long)item.utcUs,
+             item.hz, item.dt, item.snrDb, item.metric, item.text, (long long)item.signalUs);
     content += line;
   }
   return content;

@@ -2,8 +2,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <array>
 #include <limits>
 #include <string>
+#include <vector>
 
 namespace ats {
 
@@ -32,6 +34,22 @@ TextDecode decodeRtty(AudioView audio, double markHz, double spaceHz, double bau
 TextDecode decodeNavtex(AudioView audio, double markHz, double spaceHz);
 TextDecode decodeNavtexBlock(AudioView audio, double markHz, double spaceHz, TextRange range, bool& inFigures);
 TextDecode decodePsk(AudioView audio, double toneHz, double baud, TextRange range = {});
+class DtmfDecoder {
+public:
+    explicit DtmfDecoder(int rate);
+    std::string push(AudioView audio);
+    void reset();
+
+private:
+    char detect() const;
+    int rate_;
+    std::vector<std::int16_t> window_;
+    std::array<double, 8> coefficients_{};
+    std::size_t filled_ = 0;
+    char previous_ = 0, emitted_ = 0;
+    unsigned stable_ = 0, quiet_ = 0;
+};
+
 std::string decodeDtmf(AudioView audio);
 
 } // namespace ats

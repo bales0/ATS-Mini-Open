@@ -6,14 +6,18 @@
 
 namespace digital {
 
-enum class Mode : uint8_t { Spectrum, Ft8, Ft4, Ft2, Cw, Rtty, RttyDwd, Navtex, Psk31, Sstv, Wefax, Back };
+enum class Mode : uint8_t { Spectrum, Ft8, Ft4, Ft2, Cw, Rtty, RttyDwd, Navtex, Psk31, Psk63, Psk125, Dtmf, Sstv, Wefax, Back };
 inline constexpr bool isFt(Mode mode) {
   return mode == Mode::Ft8 || mode == Mode::Ft4 || mode == Mode::Ft2;
 }
 inline constexpr bool isImage(Mode mode) { return mode == Mode::Sstv || mode == Mode::Wefax; }
-enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, WaitingSlot, Gap, Busy, Error };
+enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
+enum class TimeSync : uint8_t { Auto, Signal, Utc };
+enum class Depth : uint8_t { Fast, Normal, Deep };
 struct Config {
   Mode mode = Mode::Spectrum;
+  TimeSync timeSync = TimeSync::Auto;
+  Depth depth = Depth::Normal;
   uint16_t cwTone = 0;
   uint8_t cwWpm = 0;
   uint16_t pskTone = 1000;
@@ -29,6 +33,8 @@ struct Config {
   int8_t faxSlant = 0; // Tenths of a pixel per line.
   bool faxReverse = false;
   bool faxAutoPhase = true;
+  int16_t sstvMidFrameVis = -1;
+  bool sstvAfc = true;
   uint8_t waterfallRate = 12;
   uint8_t waterfallRange = 90;
   bool reverse = false;
@@ -46,6 +52,7 @@ struct Result {
   float snrDb;
   float metric;
   char text[96];
+  int64_t signalUs;
 };
 
 struct Snapshot {
@@ -74,18 +81,38 @@ struct ImageInfo {
   uint32_t serial;
   unsigned vis, rows, limit;
   bool interrupted, complete;
+  bool partial;
+  unsigned missing;
 };
 
 struct ReceivedImage {
   std::unique_ptr<uint16_t, decltype(&std::free)> color{nullptr, &std::free};
   std::unique_ptr<uint8_t, decltype(&std::free)> gray{nullptr, &std::free};
   unsigned width = 0, height = 0;
+  bool partial = false;
 };
 
 ImageInfo imageInfo(Mode mode);
 bool imagePreviewRow(Mode mode, uint32_t serial, unsigned row, uint16_t *pixels);
-std::shared_ptr<const ReceivedImage> completedImage(Mode mode);
+std::shared_ptr<const ReceivedImage> exportImage(Mode mode);
 void finishWefax();
+
+constexpr unsigned RecordingRate = 12000;
+constexpr unsigned MaxRecordingSeconds = 15;
+struct Recording {
+  std::unique_ptr<int16_t, decltype(&std::free)> pcm{nullptr, &std::free};
+  uint32_t id = 0, frequencyHz = 0;
+  uint8_t receiverMode = 0;
+  size_t capacity = 0, samples = 0;
+  int64_t firstSampleUs = 0, firstUtcUs = 0, lastSampleUs = 0;
+  uint64_t power = 0;
+  unsigned peak = 0;
+  bool interrupted = false;
+};
+
+enum class RecordStart { Started, Busy, Inactive, NoMemory, InvalidDuration };
+RecordStart startRecording(unsigned seconds, uint32_t frequencyHz, uint8_t receiverMode);
+std::shared_ptr<const Recording> lastRecording();
 
 bool start(const Config &config);
 void stop();

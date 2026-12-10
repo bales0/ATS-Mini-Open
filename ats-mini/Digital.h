@@ -20,6 +20,8 @@ struct DigitalRfChange {
 };
 void digitalRotate(int16_t amount);
 bool digitalClick(bool shortPress);
+bool digitalPhysicalShortPress();
+bool digitalLongPress();
 void digitalDraw();
 String digitalExport();
 String digitalSpectrumCsv();

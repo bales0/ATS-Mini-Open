@@ -30,8 +30,8 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | --- | --- | --- | --- |
 | ADC1 PCM, umlčení poslechu, ADC2 baterie | `implemented-unverified` na zařízení, P0 | Společný PCM a audio politika. Ověřit ADC, jack, Wi‑Fi a kalibraci baterie. Automatická reakce na podvybití vyžaduje měření. | Obě s ADC1_MOD |
 | ADC2 STOCK audio | `planned`, P0 | ESP-IDF oneshot. Měřit časy a dropout, nejprve bez Wi‑Fi. | Obě, volitelný GPIO11 |
-| FT8 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P0 | Hranice UTC, více výsledků a odhady SNR a DT. Kalibrace na rádiu zbývá. | Obě s ADC1_MOD |
-| FT4 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P0 | Syntetický signál a 12 skutečných slotů s porovnáním proti WSJT‑X. Na rádiu 7,5s UTC okna. | Obě s ADC1_MOD |
+| FT8 a FT4 | `implemented-unverified`, P0 | Průběžný příjem, AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP. Zopakovat starší host regresi a změřit citlivost, CPU a mezery při příjmu bez času. | Obě s ADC1_MOD |
+| WAV a JSON z hlavního firmwaru | `implemented-unverified`, P0 | Volitelný záznam 1 až 15 s z běžícího dekodéru. Ověřit CRC, skutečný vzorkovací kmitočet, přerušení a souběh s Wi-Fi. | Obě s ADC1_MOD |
 | CW | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | Automatický a ruční tón a WPM. Ověřeno na 17 a 32 WPM. | Obě s ADC1_MOD |
 | RTTY | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | FSK/ITA2, mark, shift, rychlost, inverze a AFC. | Obě s ADC1_MOD |
 | PSK31 | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | DBPSK/Varicode s časováním a korekcí konstantního offsetu. | Obě s ADC1_MOD |
@@ -45,12 +45,12 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | WSPR | `verified` přes externí wsprd na PC, `planned` na zařízení, P1 | WSJT‑X v3.0.2, devět výsledků na referenčním záznamu. | PC, rádio podmíněně |
 | NAVTEX | `verified` referenční WAV ve stávajícím PC dekodéru, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, průběžná historie a TSV, nastavitelná polarita, filtry stanice a typu. | Obě s ADC1_MOD |
 | RTTY DWD | `verified` na syntetickém WAV, `implemented-unverified` na zařízení, P1 | Profil 50 Bd a 450 Hz s testem polarity a posunu nosné. | Obě s ADC1_MOD |
-| SSTV | `verified` ve stávajícím PC dekodéru na syntetickém WAV, `implemented-unverified` na zařízení, P1 | VIS, synchronizace řádků, náhled na displeji a export BMP pro Robot 36, Martin M1/M2 a Scottie S1/S2. | Obě s ADC1_MOD |
+| SSTV | `implemented-unverified`, P1 | Pět původních formátů, ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP. Zopakovat starší syntetickou regresi a ověřit na rádiu. | Obě s ADC1_MOD |
 | WEFAX | `verified` na syntetickém WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Ruční konec nebo limit 1 200 řádků. | Obě s ADC1_MOD |
-| FT2 | `verified` pro WAV na PC, `implemented-unverified` na zařízení, P1 | 3,75s UTC okna. Shoda s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
+| FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
 | SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
-| PSK63/125, DTMF | `verified` na syntetickém WAV, `planned` na zařízení, P2 | PSK s posunutou nosnou, DTMF s opakováním kláves. | Obě podmíněně |
+| PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
 | Pokročilé audio DSP, Hell, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
 | Internetové rádio, Local FM, další audio výstupy | `planned`, P2 | Volitelné. Test kodeků, runtime paměti, emisí a obnovy. | Podmíněně |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |

@@ -9,6 +9,7 @@
 namespace ats {
 
 enum class FtProtocol { Ft8, Ft4, Ft2 };
+enum class FtDepth { Fast, Normal, Deep };
 
 struct Ft8Message {
     float audioHz;
@@ -32,8 +33,13 @@ public:
     void append(const std::int16_t* samples, std::size_t count);
     // Analyze complete symbols. The offset is relative to the window, without UTC.
     std::vector<Ft8Message> decode(bool estimateSnr = false) const;
+    // Streaming callers append at most this many samples before searching again.
+    std::size_t samplesUntilSearch() const;
+    std::size_t bufferedSamples() const;
+    std::vector<Ft8Message> search(FtDepth depth, bool enabled);
 
 private:
+    std::vector<Ft8Message> analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly) const;
     struct State;
     std::unique_ptr<State> state_;
 };
