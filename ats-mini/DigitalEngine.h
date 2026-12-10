@@ -13,7 +13,7 @@ inline constexpr bool isFt(Mode mode) {
 inline constexpr bool isImage(Mode mode) { return mode == Mode::Sstv || mode == Mode::Wefax; }
 enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
 enum class TimeSync : uint8_t { Auto, Signal, Utc };
-enum class Depth : uint8_t { Fast, Normal, Deep };
+enum class Depth : uint8_t { Fast, Normal, Deep, AutoDeep };
 struct Config {
   Mode mode = Mode::Spectrum;
   TimeSync timeSync = TimeSync::Auto;
@@ -58,19 +58,35 @@ struct Result {
 struct Snapshot {
   uint8_t waterfall[SpectrumRows][SpectrumBins];
   Result history[HistoryRows];
-  uint32_t gaps;
-  uint32_t skipped;
+  uint32_t adcDiscontinuities;
+  uint32_t rfDiscontinuities;
+  uint32_t decoderDrops;
+  uint32_t decoderOverlapLosses;
+  uint32_t decoderQueueHighWater;
+  uint32_t maxCaptureUs;
+  uint32_t captureDeadlineMisses;
+  uint32_t adcRateIntervals;
+  uint32_t cpuMhz;
+  uint32_t deepAttempts;
+  uint32_t deepDecoded;
+  uint32_t deepSkipped;
+  uint32_t deepMaxUs;
+  float adcRateHz;
+  float adcRateSpreadHz;
   uint32_t maxDecodeUs;
   uint32_t adcStackFree;
   uint32_t decoderStackFree;
   int64_t spectrumSampleUs;
   int64_t spectrumUtcUs;
+  uint64_t spectrumSampleIndex;
+  uint32_t spectrumGeneration;
   float rmsDbfs;
   uint16_t rail;
   uint8_t head;
   uint8_t count;
   uint8_t waterfallRange;
   bool spectrumValid;
+  bool deepAvailable;
   State state;
   Mode mode;
 };
@@ -102,9 +118,11 @@ constexpr unsigned MaxRecordingSeconds = 15;
 struct Recording {
   std::unique_ptr<int16_t, decltype(&std::free)> pcm{nullptr, &std::free};
   uint32_t id = 0, frequencyHz = 0;
+  uint32_t generation = 0;
   uint8_t receiverMode = 0;
   size_t capacity = 0, samples = 0;
   int64_t firstSampleUs = 0, firstUtcUs = 0, lastSampleUs = 0;
+  uint64_t firstSampleIndex = 0;
   uint64_t power = 0;
   unsigned peak = 0;
   bool interrupted = false;

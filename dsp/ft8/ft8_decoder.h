@@ -1,8 +1,10 @@
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -10,6 +12,10 @@ namespace ats {
 
 enum class FtProtocol { Ft8, Ft4, Ft2 };
 enum class FtDepth { Fast, Normal, Deep };
+constexpr float ftRetryFrequencyTolerance(FtProtocol protocol) {
+    // One tone spacing for the shorter symbols, otherwise keep the live tolerance.
+    return protocol == FtProtocol::Ft2 ? 42.0f : protocol == FtProtocol::Ft4 ? 21.0f : 18.0f;
+}
 
 struct Ft8Message {
     float audioHz;
@@ -17,6 +23,23 @@ struct Ft8Message {
     int syncScore;
     std::string text;
     float snrDb; // Estimated in a 2500 Hz reference bandwidth, NaN if unavailable.
+};
+
+struct FtDriftRetry {
+    std::array<float, 174> likelihood;
+    std::size_t endSample;
+    float audioHz;
+    float offsetSeconds;
+    float snrDb;
+    int syncScore;
+    bool ft8;
+
+    std::optional<Ft8Message> decode(bool (*cancel)(void*) = nullptr, void* context = nullptr);
+};
+
+struct FtDriftRetries {
+    std::array<FtDriftRetry, 2> jobs;
+    std::size_t count = 0;
 };
 
 // One contiguous receive window at 12 kHz. Reset at the next slot or after a gap.
@@ -36,10 +59,11 @@ public:
     // Streaming callers append at most this many samples before searching again.
     std::size_t samplesUntilSearch() const;
     std::size_t bufferedSamples() const;
-    std::vector<Ft8Message> search(FtDepth depth, bool enabled);
+    std::vector<Ft8Message> search(FtDepth depth, bool enabled, FtDriftRetries* retries = nullptr);
 
 private:
-    std::vector<Ft8Message> analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly) const;
+    std::vector<Ft8Message> analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly,
+                                    FtDriftRetries* retries = nullptr) const;
     struct State;
     std::unique_ptr<State> state_;
 };

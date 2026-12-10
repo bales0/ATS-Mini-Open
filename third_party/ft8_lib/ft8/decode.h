@@ -92,6 +92,12 @@ int ftx_find_candidates_range(const ftx_waterfall_t* power, int num_candidates, 
 bool ftx_decode_candidate(const ftx_waterfall_t* power, const ftx_candidate_t* cand, int max_iterations, ftx_message_t* message, ftx_decode_status_t* status);
 bool ftx_decode_with_drift(const ftx_waterfall_t* power, const ftx_candidate_t* cand, int max_iterations,
                            ftx_message_t* message, ftx_decode_status_t* status);
+/// Select drift from the sync groups and retain only the normalized likelihoods for later FEC.
+bool ftx_prepare_drift(const ftx_waterfall_t* power, const ftx_candidate_t* cand, float* log174,
+                       float* center_shift);
+bool ftx_decode_likelihood(ftx_protocol_t protocol, float* log174, int max_iterations,
+                           ftx_message_t* message, ftx_decode_status_t* status,
+                           bool (*cancel)(void*), void* context);
 
 #ifdef __cplusplus
 }

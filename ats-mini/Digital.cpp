@@ -111,7 +111,7 @@ const char *fieldName(int index) {
 void fieldValue(int index, char *out, size_t size) {
   constexpr const char *bauds[] = {"45.45", "50", "75", "100"};
   constexpr const char *syncModes[] = {"AUTO", "SIGNAL", "UTC"};
-  constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP"};
+  constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP", "AUTO DEEP"};
   switch(index) {
     case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
     case 1: if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone); else snprintf(out, size, "Auto"); break;
@@ -194,7 +194,13 @@ void adjust(int amount) {
     case 18: settings.faxReverse = !settings.faxReverse; break;
     case 19: settings.faxSlant = std::clamp(settings.faxSlant + amount, -40, 40); break;
     case TimeSyncField: settings.timeSync = digital::TimeSync(std::clamp(int(settings.timeSync) + amount, 0, 2)); break;
-    case DepthField: settings.depth = digital::Depth(std::clamp(int(settings.depth) + amount, 0, 2)); break;
+    case DepthField: {
+      constexpr digital::Depth order[] = {digital::Depth::Fast, digital::Depth::Normal,
+                                         digital::Depth::AutoDeep, digital::Depth::Deep};
+      const auto index = std::find(std::begin(order), std::end(order), settings.depth) - std::begin(order);
+      settings.depth = order[std::clamp(int(index) + amount, 0, 3)];
+      break;
+    }
     case SstvFormatField: {
       constexpr int count = sizeof(sstvFormats) / sizeof(sstvFormats[0]);
       const auto index = std::find(sstvFormats, sstvFormats + count, settings.sstvMidFrameVis) - sstvFormats;
@@ -292,8 +298,8 @@ void drawImage(const digital::Snapshot &data) {
     drawText(status, ChartX, ImageY + 11);
   }
   if(active) {
-    snprintf(line, sizeof(line), "%.0f dBFS   %s %lu", data.rmsDbfs, tr("gaps", "mezery"),
-             (unsigned long)data.gaps);
+    snprintf(line, sizeof(line), "%.0f dBFS  ADC %lu  DSP %lu", data.rmsDbfs,
+             (unsigned long)data.adcDiscontinuities, (unsigned long)data.decoderDrops);
     drawText(line, InfoX, ImageY + 65, FONT_DEFAULT);
     drawText(fax ? tr("Click: save and stop   Short: mute", "Klik: ulozit a stop   Kratky: ztlumit")
                  : tr("Click: stop   Short: mute", "Klik: stop   Kratky: ztlumit"), ChartX, 160, FONT_DEFAULT);
@@ -417,7 +423,10 @@ void digitalDraw() {
   const bool timed = settings.timeSync != digital::TimeSync::Signal && clockAvailable();
   const char *clockLabel = !ft ? "" : timed ? (ntpIsAvailable() ? "NTP" : "UTC~") :
                            settings.timeSync == digital::TimeSync::Utc ? "" : "SIGNAL";
-  snprintf(line, sizeof(line), "%s  %s  %s", stateName(data.state), clockLabel, quiet ? tr("listen off", "poslech vyp") : "");
+  const char *depthLabel = ft && settings.depth == digital::Depth::AutoDeep ?
+                           (data.deepAvailable ? "AUTO DEEP" : "NORMAL") : "";
+  snprintf(line, sizeof(line), "%s  %s  %s  %s", stateName(data.state), clockLabel, depthLabel,
+           quiet ? tr("listen off", "poslech vyp") : "");
   drawText(line, ChartX, 22, FONT_DEFAULT);
   for(int i = 0; i < digital::SpectrumBins; ++i) {
     const uint8_t level = data.waterfall[0][i];
@@ -435,8 +444,8 @@ void digitalDraw() {
     snprintf(line, sizeof(line), "%d", hz);
     drawText(line, x, ChartY + 46, FONT_DEFAULT);
   }
-  snprintf(line, sizeof(line), "%s %lu  %s %lu  %s %u", tr("gaps", "mezery"), (unsigned long)data.gaps,
-           tr("skipped", "preskoceno"), (unsigned long)data.skipped, tr("rail", "limit"), data.rail);
+  snprintf(line, sizeof(line), "ADC %lu  RF %lu  DSP %lu  %s %u", (unsigned long)data.adcDiscontinuities,
+           (unsigned long)data.rfDiscontinuities, (unsigned long)data.decoderDrops, tr("rail", "limit"), data.rail);
   drawText(line, ChartX, 96, FONT_DEFAULT);
   snprintf(line, sizeof(line), "%.0f dBFS", data.rmsDbfs);
   drawText(line, 275, 48, FONT_DEFAULT);
@@ -478,14 +487,15 @@ String digitalSpectrumCsv() {
   if(!data) return {};
   digital::snapshot(*data);
   if(!data->spectrumValid) return {};
-  String content = "sample_mono_us,utc_epoch_us,utc_valid,frequency_hz,level_dbfs,floor_dbfs\n";
-  if(!content.reserve(8500)) return {};
+  String content = "sample_mono_us,utc_epoch_us,utc_valid,frequency_hz,level_dbfs,floor_dbfs,pcm_sample_index,stream_epoch\n";
+  if(!content.reserve(11500)) return {};
   for(int bin = 0; bin < digital::SpectrumBins; ++bin) {
     const float dbfs = (data->waterfall[0][bin] / 255.0f - 1.0f) * data->waterfallRange;
-    char line[97];
-    snprintf(line, sizeof(line), "%lld,%lld,%u,%.3f,%.2f,-%u\n", (long long)data->spectrumSampleUs,
+    char line[112];
+    snprintf(line, sizeof(line), "%lld,%lld,%u,%.3f,%.2f,-%u,%llu,%lu\n", (long long)data->spectrumSampleUs,
              (long long)data->spectrumUtcUs, unsigned(data->spectrumUtcUs != 0), bin * digital::SpectrumBinHz,
-             dbfs, data->waterfallRange);
+             dbfs, data->waterfallRange, (unsigned long long)data->spectrumSampleIndex,
+             (unsigned long)data->spectrumGeneration);
     content += line;
   }
   return content;

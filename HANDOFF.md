@@ -1,4 +1,4 @@
-# Stav projektu k 9. 12. 2026
+# Stav projektu k 10. 12. 2026
 
 Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a63376b`. Dokumentovaný původ firmwaru je upstream v2.50, commit `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54` z 5. 12. 2026. Lokální remote `upstream` odkazuje na `esp32-si4732/ats-mini`. [Upstream vydání v2.50](https://github.com/esp32-si4732/ats-mini/releases/tag/v2.50)
 
@@ -13,6 +13,50 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 | Univerzální firmware V4/V4B | `implemented-unverified` na zařízení. `universal-n8r2` a `universal-n16r8` mají volbu STOCK / ADC1_MOD v **Settings → HW wiring**. Volba nabývá účinku po restartu. Digitální panel v ADC1_MOD zahrnuje FT2, RTTY DWD, NAVTEX, SSTV a WEFAX. VS Code nabízí univerzální sestavení jako výchozí. [Volba zapojení](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru) |
 | PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
 | Digitální příjem v ADC1_MOD | `implemented-unverified`. FT8/4/2 průběžně, volba AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP, PSK63/125, DTMF, záznam WAV+JSON při příjmu a rozšířené SSTV včetně částečného BMP. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
+
+## Etapa A zadání AUTO DEEP
+
+Výchozí revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16`. Rozšířený host CLI používá stejné DSP jako firmware a umí zadat délku PCM bloku i hranici epochy. Běh na PC neověřuje FreeRTOS, ADC ani chování při souběhu s Wi-Fi. V korpusu `tests/fixtures/radio` bylo 789 WAV. Všech 724 rozbalených WAV ze sad FT souhlasilo s archivy. Vlastní ADC záznam měl 178 200 vzorků při 12 kHz a CRC32 `4f166fd6`. [Přehrání na PC](docs/open/DSP_REFERENCE.md#průběžné-přehrání)
+
+- Oba profily jsou `verified` na úrovni sestavení. `pio run --jobs 8` v čisté kopii revize výše prošel s PlatformIO Core 6.2.0 a pioarduino 55.03.313. Aplikace N8R2 má 1 928 976 B a 73 796 B statické RAM. Aplikace N16R8 má 1 931 216 B a 74 176 B statické RAM. Ověřeny hlavičky ESP32‑S3 pro 8/16 MiB, interní SHA‑256, generace OTA 130, varianty PSRAM a shodné oddíly se dvěma 3MiB OTA sloty. Prošly také `prek` a dva existující host testy audio FFT. Ověření nevyžadovalo zápis do rádia.
+
+| Sada | Jedno okno | Průběžný NORMAL | Interpretace |
+| --- | ---: | ---: | --- |
+| FT8, 240 period | 1 907 | 1 882 | Počty výsledků. Pro celou sadu chybí nezávislý výpis zpráv. |
+| FT4, 240 period | 776 | 757 | Průběžný běh doplněn 2 s koncového ticha. Původní klipy mají 6,048 s a samy nedosáhnou prvního hledání za 7,488 s. |
+| FT2, 240 odvozených period | 680 / 982 | 649 / 982 | Shoda textu a frekvence ±25 Hz s referenční tabulkou v pásmu 200–3000 Hz. |
+
+- V přeplněných ukázkách odpovídalo referenci ve volbě NORMAL 20/98 zpráv u FT8, 10/27 u FT2 a po přidání koncového ticha 33/118 u FT4. DEEP na těchto ukázkách nepřidal potvrzenou zprávu. Vlastní ADC WAV vydal nula zpráv i s koncovým tichem. Dvě delší 48kHz nahrávky vydaly čtyři a pět zpráv na kanál po přidání koncového ticha. Tyto výsledky nemají novou nezávislou referenci.
+- V 108 kontrolách FT byly výsledky shodné pro různé délky bloků. Jedna 60s šumová zkouška bez vysílání dala nula výsledků pro NORMAL i DEEP u FT8/4/2. DTMF obou ukázek dal sekvence `0123456789` a `01234456789`. PSK125 vrátil celý text referenční věty po prodloužení konce vstupu o 2 s ticha. U CW, RTTY/DWD a NAVTEX byly porovnány zvolené výřezy. Přesná chybovost textu zůstává otevřená.
+- Průběžné SSTV dalo obraz u všech pěti podporovaných formátů. Na čistých předlohách Robot 36 a Scottie byly některé řádky označené jako chybějící. U tří formátů se podařil příjem uprostřed po oříznutí VIS a částečný export po vloženém tichu nebo resetu. WEFAX testovací karta dala 331 řádků. U celé meteorologické mapy se při zvoleném nastavení nepodařilo najít fázování.
+- Host měření je `verified` v rozsahu uvedených dat a metrik. Runtime dekodérů včetně výpadků, času zpracování ESP32, taktu CPU a paměťových rezerv zůstává `implemented-unverified`. Samostatné nové ověření proti WSJT-X/JTDX zůstává otevřené. WSPR ve firmwaru, společný AUTO DEEP a nové SSTV formáty jsou `planned`.
+
+Lokální protokoly a reprodukční příkazy jsou v ignorované složce `build/auto-deep-a-9f2cb2d/`.
+
+## AUTO DEEP, etapa B
+
+Základ je revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16`. Digitální příjem ADC1_MOD na V4/V4B používá společný index PCM a epochu pro dekodér, spektrum a WAV. Mezery ADC, změny příjmu a bloky vynechané dekodérem mají samostatné čítače. UTC mapování se udržuje odděleně od PCM. Filtr, poměr 48 → 12 kHz, piny, rozměry PCM bufferů a profily sestavení zůstaly stejné. [Diagnostika a exporty](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru)
+
+- `verified` sestavení. `pio run --jobs 8` prošel z kořene projektu v PlatformIO Core 6.2.0 s pioarduino 55.03.313. N8R2 má 1 932 992 B v `firmware.bin` a 73 892 B statické RAM. N16R8 má 1 935 232 B a 74 272 B statické RAM. Oba obrazy přidaly 4 016 B flash a 96 B statické RAM oproti etapě A. Ověření zahrnulo checksum a SHA‑256 ESP32‑S3, flash 8/16 MiB, metadata PSRAM a OTA 130, dva 3MiB OTA sloty a obsah sloučeného obrazu. Prošly čtyři stávající testy parserů a kontroly `uv run prek run --all-files` v normalizované pracovní kopii.
+- `verified` kontrolní sestavení STOCK. `arduino-cli compile --jobs 8 --warnings all ats-mini` prošel pro výchozí profil `esp32s3-ospi`. Linker vykázal 1 830 319 B programu a 63 120 B statické RAM. Varování vydala převzatá knihovna PU2CLR SI4735 2.1.8.
+- `verified` na PC. Opakované přehrání referenční sady zachovalo výsledky FT8, FT4 s koncovým tichem, FT2, vybraných textových a obrazových režimů a DTMF. U FT8 v kontrolním vstupu s vloženou hranicí epochy vyšly nezávisle 7 a 7 výsledků. Prošlo všech 108 porovnání délek bloků a dva existující host testy audio FFT.
+- `verified` na PC. Impulsní odezva decimátoru při 48 kHz potvrdila zpoždění 48 vzorků (1 ms). Zvlnění 0–3 kHz bylo přibližně 0,032 dB, nejnižší zisk do 4 kHz −0,71 dB a nejvyšší zisk od 6 do 24 kHz −59,1 dB vůči DC. Tón 9,5 kHz klesl o přibližně 67 dB. U obou polarit dosáhl výstup hranice PCM16 bez přetečení.
+- `verified` na PC v šesti vybraných WAV pro každý režim. S konstantní odchylkou ±100, ±500, ±1600 a ±3000 ppm přetrvalo 42–45 z 46 původních textů FT8, 17–19 z 19 FT4 a 12–13 z 13 FT2. Lineární změna mezi ±1600 ppm zachovala 42, 18 a 13 textů. Jedna sinusová změna ±3000 ppm v délce klipu zachovala 6, 15 a 12 textů. Počty srovnávají text s přehráním stejného WAV bez časové deformace.
+- `implemented-unverified` na přijímači. Do zkoušek patří skutečný takt ADC, latence, reálné přeladění, zaplnění fronty, souběžný WAV a obraz, změna UTC během příjmu, zátěž při 80/160/240 MHz a paměťové rezervy. Na desku se nezapisovalo.
+
+Lokální měření, protokoly a diff před i po úpravách jsou v ignorované složce `build/auto-deep-b-9f2cb2d/`. Podrobnosti host přehrání jsou v [referenci DSP](docs/open/DSP_REFERENCE.md#průběžné-přehrání). Společná historie PCM a plánovač AUTO DEEP patří do další etapy.
+
+## AUTO DEEP, etapa C
+
+Základ je revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16` s lokálními změnami etapy B z `start.diff`. FT8, FT4 a FT2 používají v AUTO DEEP živý průchod NORMAL a omezenou frontu se dvěma připravenými pokusy. Vlastní LDPC běží v existující úloze dekodéru při prázdné živé frontě. Pokus používá přepočtenou frekvenci a kontrolu CRC. Mezi iteracemi LDPC kontroluje limit 24 ms, přeladění, ztrátu vstupu a nový živý blok. Kandidát vyprší 600 ms po konci živého okna. Historie PCM zabírá nejvýše 192 000 B PSRAM a ověřuje dostupnost původního úseku. Připravené pokusy přidávají přibližně 1,5 KiB do stávajícího zásobníku dekodéru. Rekordér může při nedostatku paměti uvolnit historii. Přijímač pak používá NORMAL. [Nastavení a export](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru)
+
+- `verified` sestavení a obrazy. Profily prošly standardním `pio run -e universal-n8r2` a `pio run -e universal-n16r8` s PlatformIO Core 6.2.0 a pioarduino 55.03.313. N8R2 má 1 936 272 B v obrazu a 73 972 B statické RAM, o 3 280 B flash a 80 B RAM více než v etapě B. N16R8 má 1 938 640 B v obrazu a 74 368 B statické RAM, o 3 408 B flash a 96 B RAM více. Ověření potvrdilo integritu, typ PSRAM a rozložení obou 3MiB OTA slotů. První souběžné použití stejné pracovní kopie narazilo na dočasný `.ino.cpp` a adresář `.pio`. Výsledné běhy prošly odděleně bez změny konfigurace.
+- `verified` kontrolní STOCK přes `arduino-cli compile --jobs 8 --warnings all ats-mini`. Velikost programu je 1 830 319 B a statická RAM 63 120 B. Prošly čtyři stávající testy parserů, dva host testy audio FFT a `uv run prek run --all-files` v normalizované pracovní kopii.
+- `verified` hostitelský DSP. Referenční scénáře etapy B pro původní režimy daly shodné výsledky včetně 108 kontrol délek bloků a přerušení. Při shodných 2 s koncového ticha na 240 WAV každého FT režimu daly NORMAL a AUTO DEEP postupně 1 901 a 1 903 výsledků FT8, 757 a 760 FT4 a 650 a 650 FT2. U FT8 a FT4 bez úplné reference jde o počty výstupů. U FT2 odpovídalo referenci 650 z 982 položek v obou režimech. Přeplněné ukázky vyšly shodně.
+- `verified` hostitelský DSP. Ve 24 testech pro každý režim se nosná měnila lineárně celkem o 4 až 14 Hz v obou směrech. AUTO DEEP oproti NORMAL obnovil referenční text ve 13 případech u FT8 a ve dvou u FT4. FT2 v téže zkoušce nic nepřidal. Tři šedesátisekundové průchody šumem daly nula výsledků. Zkouška s připraveným kandidátem z FT2 WAV potvrdila zrušení LDPC a platný výsledek po povoleném dokončení.
+- `implemented-unverified` na rádiu. Provozní ověření zahrnuje reálnou dobu pokusu, zásobník, dostupnost PSRAM při 15s WAV, chování v přetížení a návrat po přepnutí režimu nebo přeladění. Přesná velikost dodatečné pracovní sady na fyzickém ESP32 vyžaduje měření. [Plán zkoušek](docs/open/TEST_PLAN.md#fyzický-hardware)
+
+Lokální protokoly, ověřené obrazy, měření a diff jsou v ignorované složce `build/auto-deep-c-9f2cb2d/`.
 
 ## Aktuální etapa obnovy dekodérů
 

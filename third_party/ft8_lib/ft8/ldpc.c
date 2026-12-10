@@ -127,7 +127,8 @@ static int ldpc_check(uint8_t codeword[])
     return errors;
 }
 
-void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
+void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok,
+               bool (*cancel)(void*), void* context)
 {
     float tov[FTX_LDPC_N][3];
     float toc[FTX_LDPC_M][7];
@@ -142,6 +143,7 @@ void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok)
 
     for (int iter = 0; iter < max_iters; ++iter)
     {
+        if (cancel && cancel(context)) break;
         // Do a hard decision guess (tov=0 in iter 0)
         int plain_sum = 0;
         for (int n = 0; n < FTX_LDPC_N; ++n)

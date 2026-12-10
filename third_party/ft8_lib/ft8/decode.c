@@ -361,10 +361,9 @@ static bool ftx_normalize_logl(float* log174)
     return true;
 }
 
-static bool decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations,
-                             ftx_message_t* message, ftx_decode_status_t* status, const ftx_drift_t* drift)
+static bool extract_likelihood(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174,
+                               const ftx_drift_t* drift)
 {
-    float log174[FTX_LDPC_N]; // message bits encoded as likelihood
     if (wf->protocol == FTX_PROTOCOL_FT4)
     {
         ft4_extract_likelihood(wf, cand, log174, drift);
@@ -374,14 +373,15 @@ static bool decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* c
         ft8_extract_likelihood(wf, cand, log174, drift);
     }
 
-    if (!ftx_normalize_logl(log174))
-    {
-        status->ldpc_errors = FTX_LDPC_N;
-        return false;
-    }
+    return ftx_normalize_logl(log174);
+}
 
+bool ftx_decode_likelihood(ftx_protocol_t protocol, float* log174, int max_iterations,
+                           ftx_message_t* message, ftx_decode_status_t* status,
+                           bool (*cancel)(void*), void* context)
+{
     uint8_t plain174[FTX_LDPC_N]; // message bits (0/1)
-    bp_decode(log174, max_iterations, plain174, &status->ldpc_errors);
+    bp_decode(log174, max_iterations, plain174, &status->ldpc_errors, cancel, context);
     // ldpc_decode(log174, max_iterations, plain174, &status->ldpc_errors);
 
     if (status->ldpc_errors > 0)
@@ -408,7 +408,7 @@ static bool decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* c
     // Reuse CRC value as a hash for the message (TODO: 14 bits only, should perhaps use full 16 or 32 bits?)
     message->hash = status->crc_calculated;
 
-    if (wf->protocol == FTX_PROTOCOL_FT4)
+    if (protocol == FTX_PROTOCOL_FT4)
     {
         // '[..] for FT4 only, in order to avoid transmitting a long string of zeros when sending CQ messages,
         // the assembled 77-bit message is bitwise exclusive-OR’ed with [a] pseudorandom sequence before computing the CRC and FEC parity bits'
@@ -432,11 +432,17 @@ static bool decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* c
 bool ftx_decode_candidate(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations,
                           ftx_message_t* message, ftx_decode_status_t* status)
 {
-    return decode_candidate(wf, cand, max_iterations, message, status, NULL);
+    float log174[FTX_LDPC_N];
+    if (!extract_likelihood(wf, cand, log174, NULL))
+    {
+        status->ldpc_errors = FTX_LDPC_N;
+        return false;
+    }
+    return ftx_decode_likelihood(wf->protocol, log174, max_iterations, message, status, NULL, NULL);
 }
 
-bool ftx_decode_with_drift(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations,
-                          ftx_message_t* message, ftx_decode_status_t* status)
+bool ftx_prepare_drift(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174,
+                       float* center_shift)
 {
     const bool ft4 = wf->protocol == FTX_PROTOCOL_FT4;
     const int tones = ft4 ? 4 : 8;
@@ -483,7 +489,17 @@ bool ftx_decode_with_drift(const ftx_waterfall_t* wf, const ftx_candidate_t* can
         if (fabsf(offsets[group] - (offsets[0] + slope * group * spacing)) > 1.5f)
             return false;
     const ftx_drift_t drift = { offsets[0] - slope * (first + (length - 1) * 0.5f), slope };
-    return decode_candidate(wf, cand, max_iterations, message, status, &drift);
+    if (center_shift)
+        *center_shift = drift.intercept + drift.slope * ((ft4 ? FT4_NN : FT8_NN) - 1) * 0.5f;
+    return extract_likelihood(wf, cand, log174, &drift);
+}
+
+bool ftx_decode_with_drift(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, int max_iterations,
+                           ftx_message_t* message, ftx_decode_status_t* status)
+{
+    float log174[FTX_LDPC_N];
+    return ftx_prepare_drift(wf, cand, log174, NULL) &&
+           ftx_decode_likelihood(wf->protocol, log174, max_iterations, message, status, NULL, NULL);
 }
 
 static float max2(float a, float b)

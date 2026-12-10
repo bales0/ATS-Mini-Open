@@ -57,6 +57,11 @@ def main():
     parser.add_argument("wav", type=Path)
     parser.add_argument("--start-sample", type=int, default=0, help="first sample of a slot or the beginning of a WEFAX line")
     parser.add_argument("--decoder", type=Path, default=project / "build" / "ft8" / executable)
+    parser.add_argument("--replay-block", type=int, help="use streaming DSP in blocks of this many input samples")
+    parser.add_argument("--replay-gap", type=int, help="reset streaming DSP before this input sample, relative to the start")
+    parser.add_argument("--depth", choices=("fast", "normal", "auto-deep", "deep"),
+                        help="depth for FT streaming replay, default: normal")
+    parser.add_argument("--sstv-vis", help="streaming SSTV mid-frame mode: off, auto or a supported numeric VIS code")
     parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
                                            "dtmf", "navtex", "sstv", "wefax", "wspr"), default="ft8")
     parser.add_argument("--tone", type=float, help="CW or PSK31 audio tone (Hz), CW default is auto")
@@ -79,8 +84,17 @@ def main():
     args = parser.parse_args()
 
     try:
+        replay = args.replay_block is not None
+        if replay and not 1 <= args.replay_block <= 65536:
+            raise ValueError("replay block length must be within 1 to 65536 samples")
+        if args.replay_gap is not None and (not replay or args.replay_gap <= 0):
+            raise ValueError("replay gap requires --replay-block and a positive sample index")
+        if args.sstv_vis is not None and (not replay or args.mode != "sstv"):
+            raise ValueError("--sstv-vis requires SSTV streaming replay")
+        if args.depth is not None and (not replay or args.mode not in ("ft8", "ft4", "ft2")):
+            raise ValueError("--depth requires FT streaming replay")
         if args.mode == "wspr":
-            if args.dial_mhz is None or args.start_sample:
+            if args.dial_mhz is None or args.start_sample or replay:
                 raise ValueError("WSPR requires --dial-mhz and an intact UTC-aligned recording")
             return deliver(wspr(args.wav, args.wsprd, args.dial_mhz), args.output)
         with wave.open(str(args.wav), "rb") as source:
@@ -90,11 +104,14 @@ def main():
             if not 0 <= args.start_sample < source.getnframes():
                 raise ValueError("start sample lies outside the WAV data")
             frames = source.getnframes() - args.start_sample
+            if args.replay_gap is not None and args.replay_gap >= frames:
+                raise ValueError("replay gap lies outside the WAV data after the selected start sample")
             native = [str(args.decoder.resolve()), args.mode]
             if args.mode in ("ft8", "ft4", "ft2"):
                 if rate not in (12000, 24000, 48000):
                     raise ValueError("FT modes require a 12000, 24000 or 48000 Hz WAV file")
-                frames = min(frames, {"ft8": 180000, "ft4": 90000, "ft2": 45000}[args.mode] * (rate // 12000))
+                if not replay:
+                    frames = min(frames, {"ft8": 180000, "ft4": 90000, "ft2": 45000}[args.mode] * (rate // 12000))
                 native.append(str(rate))
             elif args.mode in ("sstv", "wefax"):
                 if args.output is None:
@@ -103,6 +120,8 @@ def main():
                 if not 8000 <= rate <= 48000 or frames > limit * rate:
                     raise ValueError(f"image mode accepts up to {limit} seconds at 8000 to 48000 Hz")
                 native.append(str(rate))
+                if args.mode == "sstv" and args.sstv_vis is not None:
+                    native.append(args.sstv_vis)
                 if args.mode == "wefax":
                     if not 0 <= args.lines <= 3600:
                         raise ValueError("WEFAX line limit must be within 0 to 3600")
@@ -135,6 +154,9 @@ def main():
             pcm = source.readframes(frames)
             if len(pcm) != frames * source.getsampwidth():
                 raise ValueError("truncated WAV PCM data")
+        if replay:
+            gap = str(args.replay_gap) if args.replay_gap is not None else "-"
+            native[1:1] = ["replay", str(args.replay_block), gap, args.depth or "normal"]
         filters = args.mode == "navtex" and (args.station or args.subject)
         result = subprocess.run(native, input=pcm, capture_output=bool(args.output or filters), check=False)
         if filters and result.returncode == 0:

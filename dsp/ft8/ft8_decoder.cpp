@@ -21,6 +21,7 @@ constexpr int maxCandidates = 200;
 constexpr int minSyncScore = 10;
 constexpr std::size_t symbolSamples = Ft8Decoder::sampleRate * 160 / 1000;
 static_assert(Ft8Decoder::minSamples == FT8_NN * symbolSamples);
+static_assert(FtDriftRetry{}.likelihood.size() == FTX_LDPC_N);
 
 float snrIn2500Hz(const monitor_t& monitor, const ftx_candidate_t& candidate) {
     const auto& wf = monitor.wf;
@@ -125,10 +126,22 @@ std::size_t Ft8Decoder::bufferedSamples() const {
     return state_->samples;
 }
 
-std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled) {
+std::optional<Ft8Message> FtDriftRetry::decode(bool (*cancel)(void*), void* context) {
+    ftx_message_t payload{};
+    ftx_decode_status_t status{};
+    if (!ftx_decode_likelihood(ft8 ? FTX_PROTOCOL_FT8 : FTX_PROTOCOL_FT4,
+                               likelihood.data(), 32, &payload, &status, cancel, context)) return std::nullopt;
+    char text[FTX_MAX_MESSAGE_LENGTH]{};
+    ftx_message_offsets_t offsets{};
+    if (ftx_message_decode(&payload, nullptr, text, &offsets) != FTX_MESSAGE_RC_OK) return std::nullopt;
+    return Ft8Message{audioHz, offsetSeconds, syncScore, text, snrDb};
+}
+
+std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled, FtDriftRetries* retries) {
+    if (retries) retries->count = 0;
     if (samplesUntilSearch()) return {};
 
-    auto messages = enabled ? analyze(true, depth, true) : std::vector<Ft8Message>{};
+    auto messages = enabled ? analyze(true, depth, true, retries) : std::vector<Ft8Message>{};
     auto& monitor = state_->monitor;
     auto& wf = monitor.wf;
     // Keep a complete signal plus the analysis margin for the next group of starts.
@@ -142,7 +155,8 @@ std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled) {
     return messages;
 }
 
-std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly) const {
+std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly,
+                                           FtDriftRetries* retries) const {
     const auto& monitor = state_->monitor;
     const auto& waterfall = monitor.wf;
     const int candidateLimit = depth == FtDepth::Fast ? 64 : depth == FtDepth::Deep ? maxCandidates : 140;
@@ -158,14 +172,36 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
     auto decodedEnd = decoded.begin();
     std::vector<Ft8Message> messages;
     int driftRetries = depth == FtDepth::Deep ? 8 : 0;
+    int preparationBudget = retries ? 4 : 0;
     for (int i = 0; i < count; ++i) {
 #ifdef ARDUINO_ARCH_ESP32
         if (i % 8 == 0) vTaskDelay(1);
 #endif
         const auto& candidate = candidates[i];
+        const float hz = (monitor.min_bin + candidate.freq_offset +
+                          static_cast<float>(candidate.freq_sub) / waterfall.freq_osr) / monitor.symbol_period;
+        const float seconds = (candidate.time_offset +
+                               static_cast<float>(candidate.time_sub) / waterfall.time_osr) * monitor.symbol_period;
         ftx_message_t payload{};
         ftx_decode_status_t status{};
         if (!ftx_decode_candidate(&waterfall, &candidate, iterations, &payload, &status)) {
+            if (preparationBudget && retries->count < retries->jobs.size() &&
+                candidate.score >= minSyncScore + 2 && status.ldpc_errors <= 24) {
+                --preparationBudget;
+                auto& job = retries->jobs[retries->count];
+                float centerShift = 0;
+                if (ftx_prepare_drift(&waterfall, &candidate, job.likelihood.data(), &centerShift)) {
+                    job.endSample = state_->requiredSamples +
+                        candidate.time_offset * monitor.block_size +
+                        candidate.time_sub * monitor.block_size / waterfall.time_osr;
+                    job.audioHz = hz + centerShift / (waterfall.freq_osr * monitor.symbol_period);
+                    job.offsetSeconds = seconds;
+                    job.syncScore = candidate.score;
+                    job.snrDb = snrIn2500Hz(monitor, candidate);
+                    job.ft8 = waterfall.protocol == FTX_PROTOCOL_FT8;
+                    ++retries->count;
+                }
+            }
             if (!driftRetries || candidate.score < minSyncScore) continue;
             --driftRetries;
             if (!ftx_decode_with_drift(&waterfall, &candidate, iterations, &payload, &status)) continue;
@@ -183,10 +219,6 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
             continue;
         }
         *decodedEnd++ = payload;
-        const float hz = (monitor.min_bin + candidate.freq_offset +
-                          static_cast<float>(candidate.freq_sub) / waterfall.freq_osr) / monitor.symbol_period;
-        const float seconds = (candidate.time_offset +
-                               static_cast<float>(candidate.time_sub) / waterfall.time_osr) * monitor.symbol_period;
         const float snr = estimateSnr ? snrIn2500Hz(monitor, candidate) : std::numeric_limits<float>::quiet_NaN();
         messages.push_back({hz, seconds, candidate.score, text, snr});
     }

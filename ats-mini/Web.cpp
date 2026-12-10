@@ -95,18 +95,20 @@ static void webRecordingDownload(AsyncWebServerRequest *request, bool wav) {
     char rms[18] = "null", measured[20] = "null";
     if(meanPower > 0) snprintf(rms, sizeof(rms), "%.2f", 10 * std::log10(meanPower / (32768.0 * 32768.0)));
     if(duration > 0) snprintf(measured, sizeof(measured), "%.3f", (recording->samples - 1) * 1e6 / duration);
-    char json[540];
+    char json[620];
     snprintf(json, sizeof(json),
              "{\"recording_id\":%lu,\"firmware_version\":%u,\"source\":\"ADC1_MOD/decimated\","
              "\"frequency_hz\":%lu,\"receiver_mode\":%u,\"sample_rate_hz\":%u,\"estimated_rate_hz\":%s,"
              "\"sample_count\":%u,\"requested_samples\":%u,\"interrupted\":%s,\"utc_valid\":%s,"
              "\"first_sample_mono_us\":%lld,\"first_sample_utc_us\":%lld,\"last_sample_mono_us\":%lld,"
+             "\"first_pcm_sample_index\":%llu,\"stream_epoch\":%lu,"
              "\"pcm_rms_dbfs\":%s,\"pcm_peak\":%u,\"pcm_crc32\":\"%08lx\"}\n",
              (unsigned long)recording->id, unsigned(VER_APP), (unsigned long)recording->frequencyHz,
              unsigned(recording->receiverMode), digital::RecordingRate, measured, unsigned(recording->samples),
              unsigned(recording->capacity), recording->interrupted ? "true" : "false",
              recording->firstUtcUs ? "true" : "false", (long long)recording->firstSampleUs,
-             (long long)recording->firstUtcUs, (long long)recording->lastSampleUs, rms, recording->peak,
+             (long long)recording->firstUtcUs, (long long)recording->lastSampleUs,
+             (unsigned long long)recording->firstSampleIndex, (unsigned long)recording->generation, rms, recording->peak,
              (unsigned long)crc);
     response = request->beginResponse(200, "application/json", json);
   }
@@ -507,6 +509,37 @@ void webInit()
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");
     response->addHeader("Content-Disposition", "attachment; filename=ats-spectrum.csv");
+    request->send(response);
+  });
+  server.on("/digital.json", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!usesAdc1Audio()) return request->send(404);
+    const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
+    if(!data) return request->send(503);
+    digital::snapshot(*data);
+    char rate[24] = "null", spread[24] = "null";
+    if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
+    if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
+    char json[800];
+    snprintf(json, sizeof(json),
+             "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
+             "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
+             "\"capture_deadline_misses\":%lu,\"decode_max_us\":%lu,\"adc_stack_free_bytes\":%lu,"
+             "\"decoder_stack_free_bytes\":%lu,\"cpu_mhz\":%lu,\"adc_nominal_hz\":48000,"
+             "\"adc_estimated_hz\":%s,\"adc_measured_intervals\":%lu,\"adc_rate_spread_hz\":%s,"
+             "\"auto_deep_available\":%s,\"deep_attempts\":%lu,\"deep_decoded\":%lu,"
+             "\"deep_skipped\":%lu,\"deep_max_us\":%lu}\n",
+             (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
+             (unsigned long)data->decoderDrops, (unsigned long)data->decoderOverlapLosses,
+             (unsigned long)data->decoderQueueHighWater, (unsigned long)data->maxCaptureUs,
+             (unsigned long)data->captureDeadlineMisses, (unsigned long)data->maxDecodeUs,
+             (unsigned long)data->adcStackFree, (unsigned long)data->decoderStackFree, (unsigned long)data->cpuMhz,
+             rate, (unsigned long)data->adcRateIntervals, spread, data->deepAvailable ? "true" : "false",
+             (unsigned long)data->deepAttempts, (unsigned long)data->deepDecoded,
+             (unsigned long)data->deepSkipped, (unsigned long)data->deepMaxUs);
+    auto *response = request->beginResponse(200, "application/json", json);
+    if(!response) return request->send(503);
+    response->addHeader("Cache-Control", "no-store");
     request->send(response);
   });
 #endif

@@ -9,7 +9,7 @@ py -3 tests/host/audio_spectrum.py recording.wav --size 2048 --offset 0
 
 ## Dekódování na PC
 
-Ve VS Code spusťte **Build host decoders** s CMake, Ninja, `gcc` a `g++` v `PATH`. Vstupem je mono PCM16 WAV. Přepínač `--start-sample` platí ve vzorcích vstupního souboru a umožňuje vybrat další slot nebo začátek obrazu WEFAX. Přepínač `--output` uloží výstup do nového souboru. Arduino CLI dál sestavuje firmware přijímače.
+Pro host dekodér použijte CMake, Ninja, `gcc` a `g++` v `PATH`. Vstupem je mono PCM16 WAV. Přepínač `--start-sample` umožňuje vybrat další slot nebo začátek obrazu WEFAX. Přepínač `--output` uloží výstup do nového souboru. Firmware přijímače se sestavuje samostatně přes PlatformIO nebo Arduino CLI.
 
 ```powershell
 cmake -S dsp/ft8 -B build/ft8 -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
@@ -23,6 +23,17 @@ py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --output image.ppm
 py -3 dsp/ft8/decode_wav.py fax.wav --mode wefax --lpm 120 --width 1809 --phasing --output chart.pgm
 py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --wsprd C:/WSJTX/bin/wsprd.exe --dial-mhz 14.0956
 ```
+
+### Průběžné přehrání
+
+`--replay-block` podává PCM do průběžných dekodérů v blocích zadané délky. `--replay-gap` vloží v daném vzorku hranici epochy a reset dekodéru. Index se počítá od zvoleného začátku. Pro FT lze zvolit `--depth fast`, `normal`, `auto-deep` nebo `deep`. Volba `auto-deep` na PC používá stejné vybrané kandidáty a následnou korekci driftu jako přijímač. Na PC se pokusy spustí hned po běžném hledání. Výstup FT uvádí epochu, relativní čas signálu, frekvenci, skóre a odhad SNR. Pro SSTV lze zvolit `--sstv-vis auto` nebo známý číselný kód. Průběžný WEFAX používá šířku 576 pixelů.
+
+```powershell
+py -3 dsp/ft8/decode_wav.py tests/fixtures/radio/real_adc_261209_114845.wav --mode ft8 --replay-block 3840 --depth normal
+py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --replay-block 1500 --sstv-vis auto --output live.ppm
+```
+
+Přehrávač končí posledním vzorkem souboru. Pro samostatné měření konce rámce udržte stejnou nahrávku a přidejte dokumentované koncové ticho v odvozeném vstupu. Výsledek na PC měří DSP. Provozní fronty, skutečné ADC mezery a dobu zpracování ESP32 ověřte na přijímači.
 
 | Režim | Obsluha a rozsah na PC |
 | --- | --- |

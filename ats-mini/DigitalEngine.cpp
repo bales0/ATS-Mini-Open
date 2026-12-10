@@ -31,6 +31,8 @@ constexpr int DmaPoolBytes = 8192;
 constexpr int FrameSamples = FrameBytes / SOC_ADC_DIGI_RESULT_BYTES;
 constexpr int64_t Microseconds = 1000000;
 constexpr int64_t NoUtc = 0;
+constexpr size_t HistorySamples = 8 * Rate;
+constexpr size_t HistoryProbe = 64;
 constexpr int FftSize = 512;
 constexpr int WindowBuffers = 2;
 constexpr int StreamBuffers = 8;
@@ -46,10 +48,11 @@ constexpr adc_channel_t AudioChannel = ADC_CHANNEL_3; // GPIO4
 
 struct Window {
   uint8_t index;
+  uint16_t clockRevision;
   uint32_t generation;
   int64_t utcUs;
   int64_t sampleUs;
-  uint32_t sequence;
+  uint64_t sampleIndex;
   size_t size;
   size_t textBegin;
 };
@@ -62,6 +65,7 @@ struct Session {
   std::atomic<bool> haveClock{false};
   std::atomic<bool> rfBusy{false};
   std::atomic<bool> adcFault{false};
+  std::atomic<uint16_t> clockRevision{0};
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> settleSince{0};
   std::array<int16_t *, StreamBuffers> buffers{};
@@ -81,6 +85,7 @@ struct ImageReception {
   std::shared_ptr<ReceivedImage> image;
   std::shared_ptr<const ReceivedImage> saved;
   ImageInfo info{};
+  uint32_t generation = 0;
 };
 std::mutex imageMutex;
 ImageReception sstv, wefax;
@@ -89,6 +94,64 @@ std::shared_ptr<Recording> activeRecording;
 std::shared_ptr<const Recording> readyRecording;
 std::atomic<bool> recordingRequested{false};
 uint32_t recordingId = 0;
+
+struct PcmHistory {
+  portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+  std::atomic<bool> enabled{false};
+  int16_t *pcm = nullptr;
+  uint64_t first = 0, end = 0;
+  uint32_t generation = 0;
+
+  bool allocate() {
+    constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+    constexpr size_t reserve = MaxRecordingSeconds * Rate * sizeof(int16_t) + 64 * 1024;
+    if(heap_caps_get_largest_free_block(caps) < HistorySamples * sizeof(int16_t) + reserve) return false;
+    pcm = static_cast<int16_t *>(heap_caps_malloc(HistorySamples * sizeof(int16_t), caps));
+    enabled = pcm != nullptr;
+    return enabled;
+  }
+
+  void release() {
+    if(!enabled.exchange(false)) return;
+    portENTER_CRITICAL(&lock);
+    auto *old = pcm;
+    pcm = nullptr;
+    first = end = 0;
+    portEXIT_CRITICAL(&lock);
+    free(old);
+  }
+
+  void append(uint64_t index, uint32_t epoch, const int16_t *samples, size_t count) {
+    if(!count || !portTRY_ENTER_CRITICAL(&lock, 0)) return;
+    if(pcm) {
+      if(generation != epoch || index != end) first = index;
+      const size_t offset = index % HistorySamples;
+      const size_t contiguous = std::min(count, HistorySamples - offset);
+      memcpy(pcm + offset, samples, contiguous * sizeof(*samples));
+      if(contiguous != count) memcpy(pcm, samples + contiguous, (count - contiguous) * sizeof(*samples));
+      generation = epoch;
+      end = index + count;
+      if(end - first > HistorySamples) first = end - HistorySamples;
+    }
+    portEXIT_CRITICAL(&lock);
+  }
+
+  bool hasAudio(uint64_t index, uint32_t epoch) {
+    int16_t probe[HistoryProbe];
+    portENTER_CRITICAL(&lock);
+    const bool present = pcm && generation == epoch && index >= first && index <= end && end - index >= HistoryProbe;
+    if(present) {
+      const size_t offset = index % HistorySamples;
+      const size_t contiguous = std::min(HistoryProbe, HistorySamples - offset);
+      memcpy(probe, pcm + offset, contiguous * sizeof(*pcm));
+      if(contiguous != HistoryProbe) memcpy(probe + contiguous, pcm, (HistoryProbe - contiguous) * sizeof(*pcm));
+    }
+    portEXIT_CRITICAL(&lock);
+    return present && std::any_of(std::begin(probe), std::end(probe), [](int16_t sample) { return sample != 0; });
+  }
+};
+
+PcmHistory history;
 
 void sealRecordingLocked(bool interrupted) {
   if(activeRecording->samples) {
@@ -106,13 +169,18 @@ void interruptRecording() {
   if(activeRecording) sealRecordingLocked(true);
 }
 
-void recordFrame(const int16_t *samples, size_t count, int64_t firstUs, int64_t firstUtc, int64_t lastUs,
-                 uint32_t generation) {
+void recordFrame(const int16_t *samples, size_t count, uint64_t firstIndex, int64_t firstUs, int64_t firstUtc,
+                 int64_t lastUs, uint32_t generation) {
   if(!count) return;
-  const std::lock_guard<std::mutex> guard(recordingMutex);
-  if(!activeRecording || generation != session.generation || !session.requested) return;
+  const std::unique_lock<std::mutex> guard(recordingMutex, std::try_to_lock);
+  if(!guard || !activeRecording || generation != session.generation || !session.requested) return;
   auto &record = *activeRecording;
+  if(record.generation != generation || (record.samples && firstIndex != record.firstSampleIndex + record.samples)) {
+    sealRecordingLocked(true);
+    return;
+  }
   if(!record.samples) {
+    record.firstSampleIndex = firstIndex;
     record.firstSampleUs = firstUs;
     record.firstUtcUs = firstUtc;
   }
@@ -150,6 +218,11 @@ void interruptImage(Mode mode) {
   interruptImageLocked(mode);
 }
 
+void interruptImageAtGap(Mode mode, uint32_t generation) {
+  const std::lock_guard<std::mutex> guard(imageMutex);
+  if(imageReception(mode).generation == generation) interruptImageLocked(mode);
+}
+
 bool currentImageWindow(uint32_t generation) {
   return session.requested && generation == session.generation;
 }
@@ -168,6 +241,7 @@ void beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, un
   const std::lock_guard<std::mutex> guard(imageMutex);
   if(!currentImageWindow(generation)) return;
   auto &reception = imageReception(mode);
+  reception.generation = generation;
   reception.image = std::move(next);
   reception.info = {reception.info.serial + 1, vis, 0, limit, false, false, partial, 0};
 }
@@ -248,15 +322,18 @@ void setState(State state) {
   portEXIT_CRITICAL(&snapshotLock);
 }
 
-void reportGap(State state) {
-  ++session.generation;
-  interruptRecording();
-  if(isImage(session.config.mode)) interruptImage(session.config.mode);
+enum class InputGap { Adc, Rf };
+
+void reportInputGap(InputGap reason) {
   portENTER_CRITICAL(&snapshotLock);
-  ++output.gaps;
-  output.state = state;
-  output.spectrumValid = false;
-  memset(output.waterfall, 0, sizeof(output.waterfall));
+  if(session.requested) {
+    ++session.generation;
+    if(reason == InputGap::Adc) ++output.adcDiscontinuities;
+    else ++output.rfDiscontinuities;
+    output.state = State::Gap;
+    output.spectrumValid = false;
+    memset(output.waterfall, 0, sizeof(output.waterfall));
+  }
   portEXIT_CRITICAL(&snapshotLock);
 }
 
@@ -324,6 +401,8 @@ struct Spectrum {
   uint16_t rail = 0;
   int64_t centerUs = 0;
   int64_t centerUtc = NoUtc;
+  uint64_t centerIndex = 0;
+  uint16_t centerClockRevision = 0;
 
   Spectrum() {
     for(size_t i = 0; i < hann.size(); ++i)
@@ -332,11 +411,16 @@ struct Spectrum {
   ~Spectrum() { free(fft); }
   void reset() { phase = rail = 0; powerSum = 0; }
 
-  void push(int16_t value, int64_t sampleUs, int64_t utcUs, uint32_t generation) {
+  void push(int16_t value, uint64_t sampleIndex, int64_t sampleUs, int64_t utcUs, uint32_t generation) {
     const float normalized = value * (1.0f / 32768);
     powerSum += normalized * normalized;
     if(phase < FftSize) input[phase] = normalized * hann[phase];
-    if(phase == FftSize / 2) { centerUs = sampleUs; centerUtc = utcUs; }
+    if(phase == FftSize / 2) {
+      centerIndex = sampleIndex;
+      centerUs = sampleUs;
+      centerUtc = utcUs;
+      centerClockRevision = session.clockRevision;
+    }
     ++phase;
     if(phase < refreshSamples) return;
     kiss_fftr(fft, input.data(), bins.data());
@@ -356,7 +440,9 @@ struct Spectrum {
       output.rail = rail;
       output.rmsDbfs = rmsDbfs;
       output.spectrumSampleUs = centerUs;
-      output.spectrumUtcUs = centerUtc;
+      output.spectrumUtcUs = centerClockRevision == session.clockRevision ? centerUtc : NoUtc;
+      output.spectrumSampleIndex = centerIndex;
+      output.spectrumGeneration = generation;
       output.spectrumValid = true;
     }
     portEXIT_CRITICAL(&snapshotLock);
@@ -370,24 +456,33 @@ struct Capture {
   ats::PcmDecimator downsample{InputRate};
   size_t count = 0;
   int buffer = -1;
+  int nextBuffer = -1;
+  size_t overlapCopied = 0;
   uint32_t generation = session.generation;
   int64_t windowUtc = NoUtc;
   int64_t windowUs = 0;
-  uint32_t sequence = 0;
+  uint64_t nextSampleIndex = 0;
+  uint64_t windowIndex = 0;
+  uint16_t windowClockRevision = 0, nextClockRevision = 0;
+  int64_t nextWindowUtc = NoUtc;
+  int64_t nextWindowUs = 0;
   float baseline = 2048;
   bool baselineSet = false;
   bool overlap = false;
 
-  void reset() {
+  void reset(uint32_t epoch) {
     if(buffer >= 0) session.owned[buffer] = false;
+    if(nextBuffer >= 0) session.owned[nextBuffer] = false;
     buffer = -1;
+    nextBuffer = -1;
+    overlapCopied = 0;
     count = 0;
     windowUtc = NoUtc;
     windowUs = 0;
     baselineSet = false;
     overlap = false;
     downsample.reset();
-    generation = session.generation;
+    generation = epoch;
   }
 
   int claimBuffer() {
@@ -400,43 +495,63 @@ struct Capture {
     return -1;
   }
 
-  void push(int16_t sample, int64_t sampleUs, int64_t utcUs) {
+  void push(int16_t sample, uint64_t sampleIndex, int64_t sampleUs, int64_t utcUs) {
     if(!limit) return;
     if(!count) {
       windowUtc = utcUs;
       windowUs = sampleUs;
+      windowIndex = sampleIndex;
+      windowClockRevision = session.clockRevision;
       buffer = claimBuffer();
     }
     if(buffer >= 0) session.buffers[buffer][count] = sample;
     const bool text = isTextWindow(mode);
     const size_t size = text && !overlap ? limit - TextLookBehind : limit;
+    if(text && buffer >= 0 && count >= size - TextOverlap) {
+      const size_t shared = count - (size - TextOverlap);
+      if(!shared) {
+        nextWindowUs = sampleUs;
+        nextWindowUtc = utcUs;
+        nextClockRevision = session.clockRevision;
+      }
+      if(nextBuffer < 0) nextBuffer = claimBuffer();
+      if(nextBuffer >= 0) {
+        // Catch up if the preceding decoder still held the spare buffer.
+        const size_t copied = std::min<size_t>(shared + 1 - overlapCopied, 32);
+        memcpy(session.buffers[nextBuffer] + overlapCopied,
+               session.buffers[buffer] + size - TextOverlap + overlapCopied, copied * sizeof(sample));
+        overlapCopied += copied;
+      }
+    }
     if(++count != size) return;
 
-    const Window window{uint8_t(buffer), generation, windowUtc, windowUs, sequence++, size,
+    const Window window{uint8_t(buffer), windowClockRevision, generation, windowUtc, windowUs, windowIndex, size,
                         overlap ? size_t(TextLookBehind) : 0};
-    int nextBuffer = text && buffer >= 0 ? claimBuffer() : -1;
-    if(nextBuffer >= 0) memcpy(session.buffers[nextBuffer], session.buffers[buffer] + size - TextOverlap,
-                               TextOverlap * sizeof(sample));
     const bool delivered = buffer >= 0 && xQueueSend(session.windows, &window, 0) == pdTRUE;
-    if(!delivered) {
-      if(buffer >= 0) session.owned[buffer] = false;
+    if(!delivered && buffer >= 0) session.owned[buffer] = false;
+    if(!delivered || overlapCopied != TextOverlap) {
       if(nextBuffer >= 0) session.owned[nextBuffer] = false;
       nextBuffer = -1;
     }
-    if(!delivered || (text && nextBuffer < 0)) {
-      portENTER_CRITICAL(&snapshotLock);
-      ++output.skipped;
+    const uint32_t queued = uxQueueMessagesWaiting(session.windows);
+    portENTER_CRITICAL(&snapshotLock);
+    output.decoderQueueHighWater = std::max(output.decoderQueueHighWater, queued);
+    if(!delivered) ++output.decoderDrops;
+    else if(text && nextBuffer < 0) ++output.decoderOverlapLosses;
+    if((!delivered || (text && nextBuffer < 0)) && session.requested && generation == session.generation) {
       output.state = State::Busy;
-      portEXIT_CRITICAL(&snapshotLock);
-      if(isImage(mode)) reportGap(State::Busy);
     }
+    portEXIT_CRITICAL(&snapshotLock);
     buffer = nextBuffer;
+    nextBuffer = -1;
+    overlapCopied = 0;
     overlap = buffer >= 0;
     count = overlap ? TextOverlap : 0;
     if(overlap) {
-      constexpr int64_t textStep = int64_t(TextWindowSamples) * Microseconds / Rate;
-      windowUs += textStep;
-      if(windowUtc) windowUtc += textStep;
+      windowIndex += size - TextOverlap;
+      windowUs = nextWindowUs;
+      windowUtc = nextWindowUtc;
+      windowClockRevision = nextClockRevision;
     }
   }
 };
@@ -447,8 +562,67 @@ int64_t utcOffset() {
   return int64_t(tv.tv_sec) * Microseconds + tv.tv_usec - esp_timer_get_time();
 }
 
+struct SampleClock {
+  static constexpr int64_t MeasurementUs = 10 * Microseconds;
+  uint64_t rawCount = 0;
+  uint64_t anchorCount = 0;
+  uint64_t intervalCount = 0;
+  int64_t anchorUs = 0;
+  int64_t intervalStamp = 0;
+  uint32_t cpuMhz = 0;
+  uint32_t intervals = 0;
+  double rateSum = 0;
+  float minRate = 0, maxRate = 0;
+
+  void reset() { anchorUs = intervalStamp = 0; }
+
+  void checkCpu() {
+    const uint32_t frequency = getCpuFrequencyMhz();
+    if(cpuMhz == frequency) return;
+    cpuMhz = frequency;
+    intervalStamp = 0;
+    intervals = 0;
+    rateSum = 0;
+    portENTER_CRITICAL(&snapshotLock);
+    output.cpuMhz = frequency;
+    output.adcRateIntervals = 0;
+    output.adcRateHz = output.adcRateSpreadHz = 0;
+    portEXIT_CRITICAL(&snapshotLock);
+  }
+
+  int64_t frameEnd(int64_t stamp) {
+    rawCount += FrameSamples;
+    if(!anchorUs) {
+      anchorCount = rawCount;
+      anchorUs = stamp;
+    }
+    const int64_t nominal = anchorUs + int64_t(rawCount - anchorCount) * Microseconds / InputRate;
+    // Keep DMA jitter out of individual PCM timestamps. Slew the monotonic anchor only.
+    const int64_t correction = std::clamp((stamp - nominal) / 8, int64_t(-12), int64_t(12));
+    anchorUs += correction;
+    if(!intervalStamp || stamp - intervalStamp >= MeasurementUs) {
+      if(intervalStamp) {
+        const float rate = double(rawCount - intervalCount) * Microseconds / (stamp - intervalStamp);
+        minRate = intervals ? std::min(minRate, rate) : rate;
+        maxRate = intervals ? std::max(maxRate, rate) : rate;
+        rateSum += rate;
+        ++intervals;
+        portENTER_CRITICAL(&snapshotLock);
+        output.adcRateIntervals = intervals;
+        output.adcRateHz = rateSum / intervals;
+        output.adcRateSpreadHz = maxRate - minRate;
+        portEXIT_CRITICAL(&snapshotLock);
+      }
+      intervalCount = rawCount;
+      intervalStamp = stamp;
+    }
+    return nominal + correction;
+  }
+};
+
 void captureTask(void *) {
   Capture capture;
+  SampleClock clock;
   auto spectrum = std::unique_ptr<Spectrum>(new(std::nothrow) Spectrum);
   adc_continuous_handle_t adc = nullptr;
   esp_err_t error = spectrum && spectrum->fft ? initAdc(adc) : ESP_ERR_NO_MEM;
@@ -459,6 +633,7 @@ void captureTask(void *) {
   unsigned emptyReads = 0;
   unsigned framesUntilStackCheck = 375;
   bool wasPaused = false;
+  clock.checkCpu();
   if(error == ESP_OK && session.requested) {
     error = adc_continuous_start(adc);
     started = error == ESP_OK;
@@ -467,13 +642,16 @@ void captureTask(void *) {
     alignas(adc_digi_output_data_t) uint8_t frame[FrameBytes];
     uint32_t bytes = 0;
     error = adc_continuous_read(adc, frame, sizeof(frame), &bytes, 30);
-    if(error == ESP_ERR_TIMEOUT && !takeOverflow() && ++emptyReads < 4) continue;
+    const int64_t processingStart = esp_timer_get_time();
+    const bool overflow = takeOverflow();
+    if(error == ESP_ERR_TIMEOUT && !overflow && ++emptyReads < 4) continue;
     int64_t stamp = 0;
-    if(error != ESP_OK || bytes != FrameBytes ||
+    if(overflow || error != ESP_OK || bytes != FrameBytes ||
        xQueueReceive(session.stamps, &stamp, 0) != pdTRUE || takeOverflow()) {
-      reportGap(State::Gap);
-      capture.reset();
+      reportInputGap(InputGap::Adc);
+      capture.reset(session.generation);
       spectrum->reset();
+      clock.reset();
       error = adc_continuous_stop(adc);
       if(error != ESP_OK) break;
       started = false;
@@ -489,6 +667,7 @@ void captureTask(void *) {
     }
     emptyReads = 0;
     if(--framesUntilStackCheck == 0) {
+      clock.checkCpu();
       const auto remaining = uxTaskGetStackHighWaterMark(nullptr);
       portENTER_CRITICAL(&snapshotLock);
       output.adcStackFree = remaining;
@@ -496,20 +675,33 @@ void captureTask(void *) {
       framesUntilStackCheck = 375;
     }
     // Recovery after a missed DMA timestamp or after a scheduling break.
-    if(lastStamp && (stamp <= lastStamp || stamp - lastStamp >= 12000)) reportGap(State::Gap);
+    if(lastStamp && (stamp <= lastStamp || stamp - lastStamp >= 12000)) {
+      reportInputGap(InputGap::Adc);
+      if(stamp <= lastStamp) continue;
+    }
     lastStamp = stamp;
+    const uint32_t epoch = session.generation;
     const bool paused = session.rfBusy || uint32_t(millis() - session.settleSince) < RfSettleMs;
+    int64_t newOffset = offset;
     if(session.haveClock) {
       if(!offset || stamp - lastClockCheck > 100000) {
-        offset = utcOffset();
+        newOffset = utcOffset();
         lastClockCheck = stamp;
       }
-    } else if(offset) {
-      offset = 0;
+    } else {
+      newOffset = 0;
     }
-    if(paused != wasPaused || capture.generation != session.generation) {
-      capture.reset();
+    if((offset == 0) != (newOffset == 0) || std::abs(newOffset - offset) > 200000) {
+      portENTER_CRITICAL(&snapshotLock);
+      ++session.clockRevision;
+      output.spectrumUtcUs = NoUtc;
+      portEXIT_CRITICAL(&snapshotLock);
+    }
+    offset = newOffset;
+    if(paused != wasPaused || capture.generation != epoch) {
+      capture.reset(epoch);
       spectrum->reset();
+      clock.reset();
     }
     wasPaused = paused;
     if(paused) continue;
@@ -532,19 +724,24 @@ void captureTask(void *) {
       capture.baseline += (raw - capture.baseline) * (1.0f / 512);
       pcm[i] = int16_t(std::clamp((raw - capture.baseline) * 16.0f, -32768.0f, 32767.0f));
     }
-    if(!valid) { reportGap(State::Gap); continue; }
+    if(!valid) { reportInputGap(InputGap::Adc); continue; }
+    if(capture.generation != session.generation) continue;
+    const int64_t frameEndUs = clock.frameEnd(stamp);
     spectrum->rail += rail;
     const bool record = recordingRequested;
+    const bool retain = history.enabled;
     int16_t recorded[FrameSamples * Rate / InputRate + 1];
     size_t recordedCount = 0;
+    const uint64_t firstRecordIndex = capture.nextSampleIndex;
     int64_t firstRecordUs = 0, firstRecordUtc = 0, lastRecordUs = 0;
     for(int i = 0; i < FrameSamples; ++i) {
       const auto sample = capture.downsample.push(pcm[i]);
       if(!sample) continue;
       const int64_t lag = (FrameSamples - 1 - i + ats::PcmDecimator::delay) * Microseconds / InputRate;
-      const int64_t sampleUs = stamp - lag;
+      const uint64_t sampleIndex = capture.nextSampleIndex++;
+      const int64_t sampleUs = frameEndUs - lag;
       const int64_t utcUs = offset ? sampleUs + offset : NoUtc;
-      if(record) {
+      if(record || retain) {
         if(!recordedCount) {
           firstRecordUs = sampleUs;
           firstRecordUtc = utcUs;
@@ -552,12 +749,19 @@ void captureTask(void *) {
         recorded[recordedCount++] = *sample;
         lastRecordUs = sampleUs;
       }
-      capture.push(*sample, sampleUs, utcUs);
-      spectrum->push(*sample, sampleUs, utcUs, capture.generation);
+      capture.push(*sample, sampleIndex, sampleUs, utcUs);
+      spectrum->push(*sample, sampleIndex, sampleUs, utcUs, capture.generation);
     }
-    if(record) recordFrame(recorded, recordedCount, firstRecordUs, firstRecordUtc, lastRecordUs, capture.generation);
+    if(retain) history.append(firstRecordIndex, capture.generation, recorded, recordedCount);
+    if(record) recordFrame(recorded, recordedCount, firstRecordIndex, firstRecordUs, firstRecordUtc, lastRecordUs,
+                           capture.generation);
+    const uint32_t elapsed = esp_timer_get_time() - processingStart;
+    portENTER_CRITICAL(&snapshotLock);
+    output.maxCaptureUs = std::max(output.maxCaptureUs, elapsed);
+    if(elapsed > FrameSamples * Microseconds / InputRate) ++output.captureDeadlineMisses;
+    portEXIT_CRITICAL(&snapshotLock);
   }
-  capture.reset();
+  capture.reset(session.generation);
   if(started && adc_continuous_stop(adc) != ESP_OK) error = ESP_ERR_INVALID_STATE;
   if(adc && adc_continuous_deinit(adc) != ESP_OK) {
     session.adcFault = true; // Keep callback storage alive until reset.
@@ -576,7 +780,7 @@ void captureTask(void *) {
 }
 
 void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
-             int64_t signalUs = 0) {
+             int64_t signalUs = 0, float duplicateHz = 18) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
@@ -589,11 +793,20 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
     }
     portENTER_CRITICAL(&snapshotLock);
     if(session.requested && window.generation == session.generation) {
+      const bool clockCurrent = window.clockRevision == session.clockRevision && session.haveClock;
+      if(isFt(session.config.mode) && session.config.timeSync == TimeSync::Utc && !clockCurrent) {
+        portEXIT_CRITICAL(&snapshotLock);
+        return;
+      }
+      if(!clockCurrent) {
+        result.utcUs = NoUtc;
+        if(isFt(session.config.mode)) result.dt = NAN;
+      }
       bool duplicate = false;
       if(signalUs) {
         for(unsigned i = 0; i < output.count; ++i) {
           const auto &previous = output.history[(historyWrite + HistoryRows - 1 - i) % HistoryRows];
-          if(std::abs(previous.signalUs - signalUs) < 400000 && std::abs(previous.hz - hz) < 18 &&
+          if(std::abs(previous.signalUs - signalUs) < 400000 && std::abs(previous.hz - hz) < duplicateHz &&
              strcmp(previous.text, result.text) == 0) {
             duplicate = true;
             break;
@@ -641,9 +854,13 @@ struct NavtexFramer {
   }
 };
 
-void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous) {
+bool ftUsesUtc(const Window &window) {
+  return window.utcUs && window.clockRevision == session.clockRevision &&
+         session.haveClock && session.config.timeSync != TimeSync::Signal;
+}
+
+void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, bool retry = false) {
   const Config &cfg = session.config;
-  if(!continuous) ft.reset();
   const bool ft8 = cfg.mode == Mode::Ft8;
   const bool ft2 = cfg.mode == Mode::Ft2;
   const int64_t period = slotDuration(cfg.mode);
@@ -651,35 +868,119 @@ void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous) {
   const int64_t nominalStart = ft2 ? 0 : 500000;
   const int64_t maxDt = ft8 ? 1400000 : ft2 ? 400000 : 800000;
   const int64_t utcCorrection = window.utcUs ? window.utcUs - window.sampleUs : 0;
-  const bool useUtc = window.utcUs && cfg.timeSync != TimeSync::Signal;
-  const bool search = useUtc || cfg.timeSync != TimeSync::Utc;
+  const bool useUtc = ftUsesUtc(window);
+  const auto signalUs = origin + int64_t(std::llround(message.offsetSeconds * Microseconds)) - analysisDelay;
+  window.utcUs = NoUtc;
+  float dt = NAN;
+  if(useUtc) {
+    const int64_t utcStart = signalUs + utcCorrection - nominalStart;
+    const int64_t slot = (utcStart + period / 2) / period * period;
+    const int64_t error = utcStart - slot;
+    if(std::abs(error) <= maxDt) {
+      window.utcUs = slot;
+      dt = float(error) / Microseconds;
+    }
+  }
+  if(cfg.timeSync != TimeSync::Utc || window.utcUs) {
+    const auto protocol = ft8 ? ats::FtProtocol::Ft8 : ft2 ? ats::FtProtocol::Ft2 : ats::FtProtocol::Ft4;
+    publish(window, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs,
+            retry ? ats::ftRetryFrequencyTolerance(protocol) : 18);
+  }
+}
+
+struct FtFollowUp {
+  ats::FtDriftRetries pending;
+  size_t next = 0;
+  Window source{};
+  uint64_t originIndex = 0;
+  int64_t originUs = 0, expiresUs = 0, nextRunUs = 0;
+
+  void discard() {
+    if(next == pending.count) return;
+    portENTER_CRITICAL(&snapshotLock);
+    output.deepSkipped += pending.count - next;
+    portEXIT_CRITICAL(&snapshotLock);
+    next = pending.count;
+  }
+
+  struct Attempt {
+    uint32_t generation;
+    int64_t deadline;
+  };
+
+  static bool cancelled(void *context) {
+    const auto &attempt = *static_cast<const Attempt *>(context);
+    return !session.requested || attempt.generation != session.generation || !history.enabled ||
+           uxQueueMessagesWaiting(session.windows) != 0 || esp_timer_get_time() >= attempt.deadline;
+  }
+
+  void run() {
+    if(next == pending.count) return;
+    const int64_t now = esp_timer_get_time();
+    if(now >= expiresUs || source.generation != session.generation || !history.enabled) {
+      discard();
+      return;
+    }
+    if(now < nextRunUs || uxQueueMessagesWaiting(session.windows)) return;
+    auto &candidate = pending.jobs[next++];
+    const uint64_t probe = originIndex + candidate.endSample - Rate / 10;
+    if(!history.hasAudio(probe, source.generation)) {
+      portENTER_CRITICAL(&snapshotLock);
+      ++output.deepSkipped;
+      portEXIT_CRITICAL(&snapshotLock);
+      return;
+    }
+    Attempt attempt{source.generation, std::min(expiresUs, now + 24000)};
+    std::optional<ats::Ft8Message> message;
+    bool noMemory = false;
+    try {
+      message = candidate.decode(cancelled, &attempt);
+    } catch(const std::bad_alloc &) {
+      noMemory = true;
+      history.release();
+    }
+    const bool interrupted = noMemory || cancelled(&attempt);
+    const uint32_t elapsed = esp_timer_get_time() - now;
+    nextRunUs = now + std::max<int64_t>(80000, 8LL * elapsed);
+    portENTER_CRITICAL(&snapshotLock);
+    ++output.deepAttempts;
+    output.deepMaxUs = std::max(output.deepMaxUs, elapsed);
+    if(interrupted) ++output.deepSkipped;
+    else if(message) ++output.deepDecoded;
+    portEXIT_CRITICAL(&snapshotLock);
+    if(!interrupted && message) publishFt(source, *message, originUs, true);
+  }
+};
+
+void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous, FtFollowUp &followUp) {
+  const Config &cfg = session.config;
+  if(!continuous) {
+    ft.reset();
+    followUp.discard();
+  }
+  const bool search = ftUsesUtc(window) || cfg.timeSync != TimeSync::Utc;
   const auto depth = cfg.depth == Depth::Fast ? ats::FtDepth::Fast :
                      cfg.depth == Depth::Deep ? ats::FtDepth::Deep : ats::FtDepth::Normal;
   const auto *pcm = session.buffers[window.index];
   for(size_t pos = 0; pos < window.size;) {
     const auto count = std::min(ft.samplesUntilSearch(), window.size - pos);
-    const int64_t origin = window.sampleUs +
-        (int64_t(pos) - int64_t(ft.bufferedSamples())) * Microseconds / Rate;
+    const auto buffered = ft.bufferedSamples();
+    const int64_t origin = window.sampleUs + (int64_t(pos) - int64_t(buffered)) * Microseconds / Rate;
     ft.append(pcm + pos, count);
     pos += count;
     if(ft.samplesUntilSearch()) continue;
-    for(const auto &message : ft.search(depth, search)) {
-      const auto signalUs = origin + int64_t(std::llround(message.offsetSeconds * Microseconds)) - analysisDelay;
-      Window result = window;
-      result.utcUs = 0;
-      float dt = NAN;
-      if(useUtc) {
-        const int64_t utcStart = signalUs + utcCorrection - nominalStart;
-        const int64_t slot = (utcStart + period / 2) / period * period;
-        const int64_t error = utcStart - slot;
-        if(std::abs(error) <= maxDt) {
-          result.utcUs = slot;
-          dt = float(error) / Microseconds;
-        }
-      }
-      if(cfg.timeSync != TimeSync::Utc || result.utcUs)
-        publish(result, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs);
+    followUp.discard();
+    const bool idle = uxQueueMessagesWaiting(session.windows) == 0;
+    auto *jobs = cfg.depth == Depth::AutoDeep && history.enabled && idle ? &followUp.pending : nullptr;
+    const auto messages = ft.search(depth, search, jobs);
+    if(jobs) {
+      followUp.next = 0;
+      followUp.source = window;
+      followUp.originIndex = window.sampleIndex + pos - count - buffered;
+      followUp.originUs = origin;
+      followUp.expiresUs = window.sampleUs + int64_t(window.size) * Microseconds / Rate + 600000;
     }
+    for(const auto &message : messages) publishFt(window, message, origin);
   }
 }
 
@@ -728,6 +1029,7 @@ void decodeWindow(const Window &window, bool &rttyFigures, NavtexFramer &navtex)
 
 void decoderTask(void *) {
   std::unique_ptr<ats::Ft8Decoder> ft;
+  FtFollowUp followUp;
   std::unique_ptr<ats::DtmfDecoder> dtmf;
   bool rttyFigures = false;
   NavtexFramer navtex;
@@ -735,13 +1037,18 @@ void decoderTask(void *) {
   std::unique_ptr<ats::WefaxStream> faxDecoder;
   uint32_t imageGeneration = session.generation;
   const auto &cfg = session.config;
-  uint32_t previousSequence = 0, previousGeneration = 0;
+  uint64_t expectedIndex = 0;
+  uint32_t previousGeneration = 0;
   bool havePrevious = false;
   try {
     if(isFt(cfg.mode)) {
       const auto protocol = cfg.mode == Mode::Ft8 ? ats::FtProtocol::Ft8 :
                             cfg.mode == Mode::Ft4 ? ats::FtProtocol::Ft4 : ats::FtProtocol::Ft2;
       ft = std::make_unique<ats::Ft8Decoder>(protocol);
+      if(cfg.depth == Depth::AutoDeep) {
+        const std::lock_guard<std::mutex> guard(recordingMutex);
+        if(session.requested && !activeRecording) history.allocate();
+      }
     } else if(cfg.mode == Mode::Dtmf) {
       dtmf = std::make_unique<ats::DtmfDecoder>(Rate);
     } else if(cfg.mode == Mode::Sstv) {
@@ -757,30 +1064,38 @@ void decoderTask(void *) {
   }
   while(session.requested) {
     Window window{};
-    if(xQueueReceive(session.windows, &window, pdMS_TO_TICKS(40)) != pdTRUE) continue;
+    if(xQueueReceive(session.windows, &window, pdMS_TO_TICKS(40)) != pdTRUE) {
+      if(ft) followUp.run();
+      continue;
+    }
     if(session.requested && window.generation == session.generation) {
       const int64_t started = esp_timer_get_time();
       try {
         const bool continuous = havePrevious && previousGeneration == window.generation &&
-                                previousSequence + 1 == window.sequence;
+                                expectedIndex == window.sampleIndex;
+        if(!continuous && isImage(cfg.mode)) {
+          if(havePrevious) interruptImageAtGap(cfg.mode, previousGeneration);
+          if(sstvDecoder) sstvDecoder->reset();
+          else faxDecoder->reset();
+          imageGeneration = window.generation;
+        }
         previousGeneration = window.generation;
-        previousSequence = window.sequence;
+        expectedIndex = window.sampleIndex + window.size - (isTextWindow(cfg.mode) ? TextOverlap : 0);
         havePrevious = true;
         if(ft) {
-          decodeFt(window, *ft, continuous);
+          decodeFt(window, *ft, continuous, followUp);
         } else if(dtmf) {
           if(!continuous) dtmf->reset();
           const ats::AudioView audio{session.buffers[window.index], window.size, Rate};
           publish(window, NAN, NAN, NAN, NAN, dtmf->push(audio));
         } else if(isImage(cfg.mode)) {
-          if(imageGeneration != window.generation) {
-            if(sstvDecoder) sstvDecoder->reset();
-            else faxDecoder->reset();
-            imageGeneration = window.generation;
-          }
           if(sstvDecoder) sstvDecoder->push(session.buffers[window.index], window.size);
           else faxDecoder->push(session.buffers[window.index], window.size);
         } else {
+          if(!continuous) {
+            rttyFigures = false;
+            navtex = {};
+          }
           decodeWindow(window, rttyFigures, navtex);
         }
       } catch(const std::exception &) {
@@ -798,6 +1113,8 @@ void decoderTask(void *) {
     session.owned[window.index] = false;
     vTaskDelay(1);
   }
+  followUp.discard();
+  history.release();
   faxDecoder.reset();
   sstvDecoder.reset();
   dtmf.reset();
@@ -807,6 +1124,7 @@ void decoderTask(void *) {
 }
 
 void clearResources() {
+  history.release();
   if(session.windows) { vQueueDelete(session.windows); session.windows = nullptr; }
   if(session.stamps) { vQueueDelete(session.stamps); session.stamps = nullptr; }
   for(auto &buffer : session.buffers) { free(buffer); buffer = nullptr; }
@@ -844,7 +1162,7 @@ std::shared_ptr<const ReceivedImage> exportImage(Mode mode) {
 
 void finishWefax() {
   const std::lock_guard<std::mutex> guard(imageMutex);
-  if(session.requested && session.config.mode == Mode::Wefax) completeImage(wefax);
+  if(currentImageWindow(wefax.generation) && session.config.mode == Mode::Wefax) completeImage(wefax);
 }
 
 RecordStart startRecording(unsigned seconds, uint32_t frequencyHz, uint8_t receiverMode) {
@@ -852,6 +1170,7 @@ RecordStart startRecording(unsigned seconds, uint32_t frequencyHz, uint8_t recei
   if(!session.requested) return RecordStart::Inactive;
   const std::lock_guard<std::mutex> guard(recordingMutex);
   if(!session.requested) return RecordStart::Inactive;
+  const uint32_t generation = session.generation;
   if(activeRecording || (readyRecording && readyRecording.use_count() > 1)) return RecordStart::Busy;
   std::shared_ptr<Recording> next;
   try {
@@ -860,11 +1179,18 @@ RecordStart startRecording(unsigned seconds, uint32_t frequencyHz, uint8_t recei
     return RecordStart::NoMemory;
   }
   next->capacity = seconds * Rate;
-  next->pcm.reset(static_cast<int16_t *>(heap_caps_malloc(next->capacity * sizeof(int16_t),
-                                                          MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+  const size_t bytes = next->capacity * sizeof(int16_t);
+  next->pcm.reset(static_cast<int16_t *>(heap_caps_malloc(bytes, caps)));
+  if(!next->pcm && history.enabled) {
+    history.release();
+    next->pcm.reset(static_cast<int16_t *>(heap_caps_malloc(bytes, caps)));
+  }
   if(!next->pcm) return RecordStart::NoMemory;
+  if(!session.requested || generation != session.generation) return RecordStart::Inactive;
   next->id = ++recordingId;
   next->frequencyHz = frequencyHz;
+  next->generation = generation;
   next->receiverMode = receiverMode;
   readyRecording.reset();
   activeRecording = std::move(next);
@@ -906,6 +1232,7 @@ bool start(const Config &config) {
     return false;
   }
   for(auto &owned : session.owned) owned = false;
+  ++session.generation;
   if(isImage(config.mode)) {
     const std::lock_guard<std::mutex> guard(imageMutex);
     auto &reception = imageReception(config.mode);
@@ -952,13 +1279,26 @@ bool running() { return session.requested; }
 
 void poll(bool validUtc) {
   session.haveClock = validUtc;
+  static uint32_t observedGeneration = 0;
+  const uint32_t generation = session.generation;
+  if(observedGeneration != generation) {
+    observedGeneration = generation;
+    if(recordingRequested) {
+      const std::lock_guard<std::mutex> guard(recordingMutex);
+      if(activeRecording && activeRecording->generation != session.generation) sealRecordingLocked(true);
+    }
+    if(isImage(session.config.mode)) {
+      const std::lock_guard<std::mutex> guard(imageMutex);
+      if(imageReception(session.config.mode).generation != session.generation) interruptImageLocked(session.config.mode);
+    }
+  }
   if(!session.adcFault && !session.requested && !session.capturing && !session.decoding) clearResources();
 }
 
 void invalidate() {
   if(!session.requested) return;
   session.settleSince = millis();
-  reportGap(State::Gap);
+  reportInputGap(InputGap::Rf);
 }
 
 void setRfBusy(bool busy) {
@@ -969,6 +1309,7 @@ void snapshot(Snapshot &copy) {
   portENTER_CRITICAL(&snapshotLock);
   copy = output;
   copy.head = historyWrite;
+  copy.deepAvailable = history.enabled;
   portEXIT_CRITICAL(&snapshotLock);
 }
 

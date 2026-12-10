@@ -1,6 +1,7 @@
 #ifndef _INCLUDE_LDPC_H_
 #define _INCLUDE_LDPC_H_
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -14,7 +15,8 @@ extern "C"
 // ok == 87 means success.
 void ldpc_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
 
-void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok);
+void bp_decode(float codeword[], int max_iters, uint8_t plain[], int* ok,
+               bool (*cancel)(void*), void* context);
 
 #ifdef __cplusplus
 }

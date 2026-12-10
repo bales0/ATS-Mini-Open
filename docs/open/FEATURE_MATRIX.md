@@ -48,12 +48,29 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | SSTV | `implemented-unverified`, P1 | Pět původních formátů, ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP. Zopakovat starší syntetickou regresi a ověřit na rádiu. | Obě s ADC1_MOD |
 | WEFAX | `verified` na syntetickém WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Ruční konec nebo limit 1 200 řádků. | Obě s ADC1_MOD |
 | FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
+| FT8/4/2 AUTO DEEP | `verified` hostitelský DSP na referenčních WAV, `implemented-unverified` plánování na přijímači | Následné dekódování po korekci driftu jen při volné kapacitě. Změřit přínos v živém RF, dopad na latenci a chování při souběhu s Wi-Fi. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
 | SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
 | PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
 | Pokročilé audio DSP, Hell, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
 | Internetové rádio, Local FM, další audio výstupy | `planned`, P2 | Volitelné. Test kodeků, runtime paměti, emisí a obnovy. | Podmíněně |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
+
+## Host přehrání po etapě B
+
+U všech implementovaných režimů níže je zdroj `implemented-unverified` pro provoz. Měření na N8R2 a N16R8 i celý řetězec živého RF příjmu čekají na zkoušky. WAV z antény dokládá pouze host dekódování uloženého signálu. [Logy, buildy a souhrn referencí](../../HANDOFF.md#auto-deep-etapa-b)
+
+| Režim | Host ověření a otevřený rozsah |
+| --- | --- |
+| Spectrum a waterfall | `verified` referenční PC FFT. Souběh spektra s výpadkem dekodéru čeká na HW. |
+| FT8, FT4, FT2 | `verified` přehrání period a přeplněných ukázek. FT4 krátké klipy vyžadují koncové ticho. FT2 má referenční text a frekvenci. |
+| CW, RTTY, RTTY DWD, NAVTEX | `verified` shoda s výsledky předchozí etapy při stejných výřezech. Chybí přesná chybovost textu z anténních záznamů. |
+| PSK31, PSK63, PSK125 | `verified` host přehrání. PSK125 vyžaduje u krátké předlohy koncové ticho pro průběžný výsledek. |
+| DTMF | `verified` obě referenční sekvence a změna velikosti bloků. |
+| SSTV Robot 36, Martin M1/M2, Scottie S1/S2 | `verified` raster všech pěti formátů. U vybraných předloh chybí řádky. |
+| SSTV Robot 72 a PD | `planned`. Korpus obsahuje také nepodporované VIS. |
+| WEFAX | `verified` přehrání testovací karty. U úplné mapy chybí potvrzený začátek fázování. |
+| WSPR a další plánované režimy | `planned` v přijímači. |
 
 ## Funkční reference
 
