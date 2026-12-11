@@ -521,7 +521,7 @@ void webInit()
     char rate[24] = "null", spread[24] = "null";
     if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
     if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
-    char json[800];
+    char json[1100];
     snprintf(json, sizeof(json),
              "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
              "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
@@ -529,7 +529,9 @@ void webInit()
              "\"decoder_stack_free_bytes\":%lu,\"cpu_mhz\":%lu,\"adc_nominal_hz\":48000,"
              "\"adc_estimated_hz\":%s,\"adc_measured_intervals\":%lu,\"adc_rate_spread_hz\":%s,"
              "\"auto_deep_available\":%s,\"deep_attempts\":%lu,\"deep_decoded\":%lu,"
-             "\"deep_skipped\":%lu,\"deep_max_us\":%lu}\n",
+             "\"deep_skipped\":%lu,\"deep_max_us\":%lu,\"deep_wait_max_us\":%lu,"
+             "\"pcm_history_available\":%s,\"pcm_refined\":%lu,\"pcm_unavailable\":%lu,\"pcm_gap\":%lu,"
+             "\"pcm_overwritten\":%lu,\"pcm_cancelled\":%lu,\"pcm_inconclusive\":%lu,\"pcm_max_us\":%lu}\n",
              (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
              (unsigned long)data->decoderDrops, (unsigned long)data->decoderOverlapLosses,
              (unsigned long)data->decoderQueueHighWater, (unsigned long)data->maxCaptureUs,
@@ -537,7 +539,10 @@ void webInit()
              (unsigned long)data->adcStackFree, (unsigned long)data->decoderStackFree, (unsigned long)data->cpuMhz,
              rate, (unsigned long)data->adcRateIntervals, spread, data->deepAvailable ? "true" : "false",
              (unsigned long)data->deepAttempts, (unsigned long)data->deepDecoded,
-             (unsigned long)data->deepSkipped, (unsigned long)data->deepMaxUs);
+             (unsigned long)data->deepSkipped, (unsigned long)data->deepMaxUs, (unsigned long)data->deepWaitMaxUs,
+             data->pcmHistoryAvailable ? "true" : "false", (unsigned long)data->pcmRefined,
+             (unsigned long)data->pcmUnavailable, (unsigned long)data->pcmGaps, (unsigned long)data->pcmOverwritten,
+             (unsigned long)data->pcmCancelled, (unsigned long)data->pcmInconclusive, (unsigned long)data->pcmMaxUs);
     auto *response = request->beginResponse(200, "application/json", json);
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");

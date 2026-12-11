@@ -35,6 +35,37 @@ py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --replay-block 1500 --sstv-vis 
 
 Přehrávač končí posledním vzorkem souboru. Pro samostatné měření konce rámce udržte stejnou nahrávku a přidejte dokumentované koncové ticho v odvozeném vstupu. Výsledek na PC měří DSP. Provozní fronty, skutečné ADC mezery a dobu zpracování ESP32 ověřte na přijímači.
 
+### Reprodukce baseline R0
+
+Z kořene projektu s Pythonem 3.11 nebo novějším, CMake a Ninja. FFmpeg slouží pouze k převodu obrazových a textových testovacích vstupů. Používá zvolený první kanál a převádí na 12 kHz PCM16. Pro samotné FT porovnání stačí `--suite ft` nebo `--suite auto-deep`.
+
+```powershell
+py -3 -B tests/host/radio_manifest.py
+cmake -S dsp/ft8 -B build/r0-host -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc -DCMAKE_CXX_COMPILER=g++
+cmake --build build/r0-host
+py -3 -B tests/host/radio_replay.py --decoder build/r0-host/ats-ft8-pcm.exe --out build/r0-replay
+py -3 -B tests/host/wspr_prototype.py
+py -3 -B tests/host/wspr_prototype.py --shift
+py -3 -B tests/host/wspr_prototype.py --noise
+```
+
+Na systémech bez přípony `.exe` zadejte cestu k `ats-ft8-pcm`. Pokud FFmpeg není v `PATH`, předejte cestu přes `--ffmpeg`. Volitelný `--slot-decoder` používá starší referenční binárku pouze pro testy po jednotlivých souborech. Průběžné přehrání vždy používá zadaný aktuální dekodér. Výstupní složka obsahuje JSON výsledky, hash použité binárky a obrazové rastry.
+
+Manifest `tests/fixtures/radio-manifest.tsv` uvádí relativní cesty v místním `tests/fixtures/radio`, SHA‑256 a údaje z hlaviček WAV. Kontrola ověří také 724 rozbalených FT WAV přímo v ZIP archivech. Velké nahrávky se uchovávají místně. Původ jednotlivých veřejných zdrojů je v [seznamu V3](../../ATS_Mini_Open_download_test_samples_v3.py). FT2 periodická sada je odvozená a vlastní ADC WAV se vedou samostatně. WSPR se srovnává s nezávislým výpisem stejné nahrávky. [Výpis WSPR](https://using.tech/posts/wspr-spread/)
+
+Tabulka uvádí očekávaný výstup na revizi `5aed59bb6674bb0376aea0806f5032cd37ed528a` při dvou sekundách koncového ticha na každý soubor.
+
+| Sada | NORMAL | AUTO DEEP |
+| --- | ---: | ---: |
+| FT8, 240 period | 1 901 výstupů | 1 903 výstupů |
+| FT4, 240 period | 757 výstupů | 760 výstupů |
+| FT2, 240 odvozených period | 650 / 982 shod | 650 / 982 shod |
+| Přeplněné ukázky FT8, FT4 a FT2 | 20 / 98, 33 / 118, 10 / 27 | 20 / 98, 33 / 118, 10 / 27 |
+
+WSPR prototyp Type 1 hlásí 6, 7 a 0 zpráv. Druhý běh posune nahrávku o 4,7 s a třetí použije 120 s bílého šumu se seedem 3107. Počty FT8 a FT4 z periodických sad jsou počty výstupů. Shody v ostatních sadách se počítají podle referenčního textu a tolerance 25 Hz.
+
+Od R1 používá hostitelský AUTO DEEP stejnou historii PCM a analýzu koncové synchronizace jako přijímač. Počty zpráv v tabulce se zopakovaly. Změnil se odhad audio frekvence u dvou dodatečně dekódovaných zpráv. Dobu plánování, vytížení a souběh se záznamem ověřte na přijímači podle [plánu zkoušek](TEST_PLAN.md).
+
 | Režim | Obsluha a rozsah na PC |
 | --- | --- |
 | FT8, FT4, FT2 | Jedno okno, minimálně 12,64 / 5,04 / 2,52 s, nejvýše 15 / 7,5 / 3,75 s. WAV 12, 24 nebo 48 kHz. Pro vyšší vstupní frekvence se použije 97koeficientový FIR a decimace na 12 kHz. FT2 označuje 3,75s variantu kompatibilní s JTDX‑VU s rámcem FT4 a 24ms symbolem. [FT2 parametry JTDX‑VU](https://github.com/vu2cpl/jtdx-vu/blob/eecb8139a762b5c0162f83376be5b7d65a1282e0/lib/ft2/ft2_params.f90) |

@@ -32,7 +32,8 @@ constexpr int FrameSamples = FrameBytes / SOC_ADC_DIGI_RESULT_BYTES;
 constexpr int64_t Microseconds = 1000000;
 constexpr int64_t NoUtc = 0;
 constexpr size_t HistorySamples = 8 * Rate;
-constexpr size_t HistoryProbe = 64;
+constexpr size_t HistoryCopySamples = 64;
+constexpr size_t FtTailSamples = 9600;
 constexpr int FftSize = 512;
 constexpr int WindowBuffers = 2;
 constexpr int StreamBuffers = 8;
@@ -106,63 +107,75 @@ std::shared_ptr<const Recording> readyRecording;
 std::atomic<bool> recordingRequested{false};
 uint32_t recordingId = 0;
 
-struct PcmHistory {
+struct CaptureHistory {
+  using Status = ats::PcmRangeStatus;
   portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
   std::atomic<bool> enabled{false};
   int16_t *pcm = nullptr;
-  uint64_t first = 0, end = 0;
-  uint32_t generation = 0;
+  ats::PcmHistory ring{nullptr, HistorySamples};
+  uint32_t revision = 0;
 
   bool allocate() {
     constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     constexpr size_t reserve = MaxRecordingSeconds * Rate * sizeof(int16_t) + 64 * 1024;
-    if(heap_caps_get_largest_free_block(caps) < HistorySamples * sizeof(int16_t) + reserve) return false;
-    pcm = static_cast<int16_t *>(heap_caps_malloc(HistorySamples * sizeof(int16_t), caps));
-    enabled = pcm != nullptr;
-    return enabled;
+    if(heap_caps_get_largest_free_block(caps) < (HistorySamples + FtTailSamples) * sizeof(int16_t) + reserve)
+      return false;
+    auto *storage = static_cast<int16_t *>(heap_caps_malloc(HistorySamples * sizeof(int16_t), caps));
+    if(!storage) return false;
+    portENTER_CRITICAL(&lock);
+    pcm = storage;
+    ring = ats::PcmHistory(pcm, HistorySamples);
+    ++revision;
+    enabled = true;
+    portEXIT_CRITICAL(&lock);
+    return true;
   }
 
   void release() {
-    if(!enabled.exchange(false)) return;
     portENTER_CRITICAL(&lock);
+    enabled = false;
     auto *old = pcm;
     pcm = nullptr;
-    first = end = 0;
+    ring = ats::PcmHistory(nullptr, HistorySamples);
+    ++revision;
     portEXIT_CRITICAL(&lock);
     free(old);
   }
 
   void append(uint64_t index, uint32_t epoch, const int16_t *samples, size_t count) {
+    // A collision can leave a hole in optional history. It cannot stall LIVE.
     if(!count || !portTRY_ENTER_CRITICAL(&lock, 0)) return;
-    if(pcm) {
-      if(generation != epoch || index != end) first = index;
-      const size_t offset = index % HistorySamples;
-      const size_t contiguous = std::min(count, HistorySamples - offset);
-      memcpy(pcm + offset, samples, contiguous * sizeof(*samples));
-      if(contiguous != count) memcpy(pcm, samples + contiguous, (count - contiguous) * sizeof(*samples));
-      generation = epoch;
-      end = index + count;
-      if(end - first > HistorySamples) first = end - HistorySamples;
-    }
+    if(epoch == session.generation) ring.append(index, epoch, samples, count);
     portEXIT_CRITICAL(&lock);
   }
 
-  bool hasAudio(uint64_t index, uint32_t epoch) {
-    int16_t probe[HistoryProbe];
+  Status copySegment(uint64_t start, size_t count, uint32_t epoch, int16_t *dst,
+                     bool (*cancel)(void *), void *context) {
+    if(!dst) return Status::NoMemory;
+    if(cancel(context)) return Status::Cancelled;
+    const uint64_t end = start + count;
     portENTER_CRITICAL(&lock);
-    const bool present = pcm && generation == epoch && index >= first && index <= end && end - index >= HistoryProbe;
-    if(present) {
-      const size_t offset = index % HistorySamples;
-      const size_t contiguous = std::min(HistoryProbe, HistorySamples - offset);
-      memcpy(probe, pcm + offset, contiguous * sizeof(*pcm));
-      if(contiguous != HistoryProbe) memcpy(probe + contiguous, pcm, (HistoryProbe - contiguous) * sizeof(*pcm));
-    }
+    const auto expectedRevision = revision;
+    Status status = ring.status(start, end, epoch);
     portEXIT_CRITICAL(&lock);
-    return present && std::any_of(std::begin(probe), std::end(probe), [](int16_t sample) { return sample != 0; });
+    for(size_t copied = 0; status == Status::Ready && copied < count;) {
+      if(cancel(context)) return Status::Cancelled;
+      const auto step = std::min(HistoryCopySamples, count - copied);
+      portENTER_CRITICAL(&lock);
+      status = revision == expectedRevision ? ring.copy(start + copied, step, epoch, dst + copied) : Status::NoMemory;
+      portEXIT_CRITICAL(&lock);
+      copied += step;
+    }
+    if(status != Status::Ready) return status;
+    if(cancel(context)) return Status::Cancelled;
+    portENTER_CRITICAL(&lock);
+    status = revision == expectedRevision ? ring.status(start, end, epoch) : Status::NoMemory;
+    portEXIT_CRITICAL(&lock);
+    return status;
   }
 };
 
-PcmHistory history;
+CaptureHistory history;
 
 void sealRecordingLocked(bool interrupted) {
   if(activeRecording->samples) {
@@ -858,7 +871,8 @@ void captureTask(void *) {
 }
 
 void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
-             int64_t signalUs = 0, float duplicateHz = 18) {
+             int64_t signalUs = 0, float duplicateHz = 18, bool requireCurrentClock = false,
+             float duplicateCenterHz = NAN) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
@@ -872,7 +886,7 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
     portENTER_CRITICAL(&snapshotLock);
     if(session.requested && window.generation == session.generation) {
       const bool clockCurrent = window.clockRevision == session.clockRevision && session.haveClock;
-      if(isFt(session.config.mode) && session.config.timeSync == TimeSync::Utc && !clockCurrent) {
+      if(!clockCurrent && (requireCurrentClock || (isFt(session.config.mode) && session.config.timeSync == TimeSync::Utc))) {
         portEXIT_CRITICAL(&snapshotLock);
         return;
       }
@@ -882,9 +896,10 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
       }
       bool duplicate = false;
       if(signalUs) {
+        const float center = std::isfinite(duplicateCenterHz) ? duplicateCenterHz : hz;
         for(unsigned i = 0; i < output.count; ++i) {
           const auto &previous = output.history[(historyWrite + HistoryRows - 1 - i) % HistoryRows];
-          if(std::abs(previous.signalUs - signalUs) < 400000 && std::abs(previous.hz - hz) < duplicateHz &&
+          if(std::abs(previous.signalUs - signalUs) < 400000 && std::abs(previous.hz - center) < duplicateHz &&
              strcmp(previous.text, result.text) == 0) {
             duplicate = true;
             break;
@@ -937,7 +952,7 @@ bool ftUsesUtc(const Window &window) {
          session.haveClock && session.config.timeSync != TimeSync::Signal;
 }
 
-void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, bool retry = false) {
+void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, float retryHz = NAN) {
   const Config &cfg = session.config;
   const bool ft8 = cfg.mode == Mode::Ft8;
   const bool ft2 = cfg.mode == Mode::Ft2;
@@ -946,7 +961,10 @@ void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, bo
   const int64_t nominalStart = ft2 ? 0 : 500000;
   const int64_t maxDt = ft8 ? 1400000 : ft2 ? 400000 : 800000;
   const int64_t utcCorrection = window.utcUs ? window.utcUs - window.sampleUs : 0;
+  const bool retry = std::isfinite(retryHz);
+  const bool requireCurrentClock = retry && window.utcUs && cfg.timeSync != TimeSync::Signal;
   const bool useUtc = ftUsesUtc(window);
+  if(requireCurrentClock && !useUtc) return;
   const auto signalUs = origin + int64_t(std::llround(message.offsetSeconds * Microseconds)) - analysisDelay;
   window.utcUs = NoUtc;
   float dt = NAN;
@@ -964,16 +982,18 @@ void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, bo
                  window.sampleUs + int64_t(window.size) * Microseconds / Rate, 1400000);
     const auto protocol = ft8 ? ats::FtProtocol::Ft8 : ft2 ? ats::FtProtocol::Ft2 : ats::FtProtocol::Ft4;
     publish(window, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs,
-            retry ? ats::ftRetryFrequencyTolerance(protocol) : 18);
+            retry ? ats::ftRetryFrequencyTolerance(protocol) : 18, requireCurrentClock, retryHz);
   }
 }
 
 struct FtFollowUp {
   ats::FtDriftRetries pending;
+  std::unique_ptr<int16_t, decltype(&std::free)> scratch{nullptr, &std::free};
+  bool enabled = false;
   size_t next = 0;
   Window source{};
   uint64_t originIndex = 0;
-  int64_t originUs = 0, expiresUs = 0, nextRunUs = 0;
+  int64_t originUs = 0, enqueuedUs = 0, expiresUs = 0, nextRunUs = 0;
 
   void discard() {
     if(next == pending.count) return;
@@ -986,49 +1006,91 @@ struct FtFollowUp {
   struct Attempt {
     uint32_t generation;
     int64_t deadline;
+    uint16_t clockRevision;
+    bool timedByUtc;
   };
+
+  static bool current(const Attempt &attempt) {
+    return session.requested && attempt.generation == session.generation &&
+           (!attempt.timedByUtc || (attempt.clockRevision == session.clockRevision && session.haveClock));
+  }
 
   static bool cancelled(void *context) {
     const auto &attempt = *static_cast<const Attempt *>(context);
-    return !session.requested || attempt.generation != session.generation || !history.enabled ||
+    return !current(attempt) ||
            uxQueueMessagesWaiting(session.windows) != 0 || esp_timer_get_time() >= attempt.deadline;
+  }
+
+  enum class TailResult { Refined, Unavailable, Gap, Overwritten, Cancelled, Inconclusive };
+
+  TailResult refineTail(const ats::FtDriftRetry &candidate, ats::Ft8Message &message, Attempt &attempt) {
+    const auto mode = session.config.mode;
+    const auto protocol = mode == Mode::Ft8 ? ats::FtProtocol::Ft8 : mode == Mode::Ft4 ? ats::FtProtocol::Ft4 : ats::FtProtocol::Ft2;
+    const auto tail = ats::ftSyncTail(protocol);
+    if(candidate.endSample < tail.beforeEnd || tail.samples > FtTailSamples) return TailResult::Inconclusive;
+    const uint64_t start = originIndex + candidate.endSample - tail.beforeEnd;
+    switch(history.copySegment(start, tail.samples, source.generation, scratch.get(), cancelled, &attempt)) {
+      case ats::PcmRangeStatus::Ready: break;
+      case ats::PcmRangeStatus::Gap: return TailResult::Gap;
+      case ats::PcmRangeStatus::Overwritten: return TailResult::Overwritten;
+      case ats::PcmRangeStatus::StaleEpoch:
+      case ats::PcmRangeStatus::Cancelled: return TailResult::Cancelled;
+      default: return TailResult::Unavailable;
+    }
+    const auto refined = ats::refineFtSyncTail(protocol, scratch.get(), tail.samples, message.audioHz, cancelled, &attempt);
+    if(cancelled(&attempt)) return TailResult::Cancelled;
+    if(!refined) return TailResult::Inconclusive;
+    message.audioHz = *refined;
+    return TailResult::Refined;
   }
 
   void run() {
     if(next == pending.count) return;
     const int64_t now = esp_timer_get_time();
-    if(now >= expiresUs || source.generation != session.generation || !history.enabled) {
+    Attempt attempt{source.generation, std::min(expiresUs, now + 24000), source.clockRevision,
+                    source.utcUs && session.config.timeSync != TimeSync::Signal};
+    if(now >= expiresUs || !current(attempt) || !enabled) {
       discard();
       return;
     }
     if(now < nextRunUs || uxQueueMessagesWaiting(session.windows)) return;
     auto &candidate = pending.jobs[next++];
-    const uint64_t probe = originIndex + candidate.endSample - Rate / 10;
-    if(!history.hasAudio(probe, source.generation)) {
-      portENTER_CRITICAL(&snapshotLock);
-      ++output.deepSkipped;
-      portEXIT_CRITICAL(&snapshotLock);
-      return;
-    }
-    Attempt attempt{source.generation, std::min(expiresUs, now + 24000)};
     std::optional<ats::Ft8Message> message;
     bool noMemory = false;
     try {
       message = candidate.decode(cancelled, &attempt);
     } catch(const std::bad_alloc &) {
       noMemory = true;
+      enabled = false;
       history.release();
+      scratch.reset();
     }
     const bool interrupted = noMemory || cancelled(&attempt);
-    const uint32_t elapsed = esp_timer_get_time() - now;
+    const int64_t tailStart = esp_timer_get_time();
+    const auto tail = !interrupted && message ? refineTail(candidate, *message, attempt) : TailResult::Cancelled;
+    const int64_t finished = esp_timer_get_time();
+    const uint32_t elapsed = finished - now;
     nextRunUs = now + std::max<int64_t>(80000, 8LL * elapsed);
     portENTER_CRITICAL(&snapshotLock);
+    output.deepAvailable = enabled;
     ++output.deepAttempts;
     output.deepMaxUs = std::max(output.deepMaxUs, elapsed);
+    output.deepWaitMaxUs = std::max(output.deepWaitMaxUs, uint32_t(now - enqueuedUs));
     if(interrupted) ++output.deepSkipped;
-    else if(message) ++output.deepDecoded;
+    else if(message) {
+      ++output.deepDecoded;
+      output.pcmMaxUs = std::max(output.pcmMaxUs, uint32_t(finished - tailStart));
+      switch(tail) {
+        case TailResult::Refined: ++output.pcmRefined; break;
+        case TailResult::Unavailable: ++output.pcmUnavailable; break;
+        case TailResult::Gap: ++output.pcmGaps; break;
+        case TailResult::Overwritten: ++output.pcmOverwritten; break;
+        case TailResult::Cancelled: ++output.pcmCancelled; break;
+        case TailResult::Inconclusive: ++output.pcmInconclusive; break;
+      }
+    }
     portEXIT_CRITICAL(&snapshotLock);
-    if(!interrupted && message) publishFt(source, *message, originUs, true);
+    if(!interrupted && message && current(attempt)) publishFt(source, *message, originUs, candidate.audioHz);
   }
 };
 
@@ -1057,13 +1119,14 @@ void decodeFt(const Window &window, ats::Ft8Decoder &ft, bool continuous, FtFoll
     if(ft.samplesUntilSearch()) continue;
     followUp.discard();
     const bool idle = uxQueueMessagesWaiting(session.windows) == 0;
-    auto *jobs = cfg.depth == Depth::AutoDeep && history.enabled && idle ? &followUp.pending : nullptr;
+    auto *jobs = followUp.enabled && idle ? &followUp.pending : nullptr;
     const auto messages = ft.search(depth, search, jobs);
     if(jobs) {
       followUp.next = 0;
       followUp.source = window;
       followUp.originIndex = window.sampleIndex + pos - count - buffered;
       followUp.originUs = origin;
+      followUp.enqueuedUs = esp_timer_get_time();
       followUp.expiresUs = window.sampleUs + int64_t(window.size) * Microseconds / Rate + 600000;
     }
     for(const auto &message : messages) publishFt(window, message, origin);
@@ -1135,7 +1198,15 @@ void decoderTask(void *) {
       ft = std::make_unique<ats::Ft8Decoder>(protocol);
       if(cfg.depth == Depth::AutoDeep) {
         const std::lock_guard<std::mutex> guard(recordingMutex);
-        if(session.requested && !activeRecording) history.allocate();
+        if(session.requested && !activeRecording && history.allocate()) {
+          constexpr auto caps = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
+          followUp.scratch.reset(static_cast<int16_t *>(heap_caps_malloc(FtTailSamples * sizeof(int16_t), caps)));
+          if(!followUp.scratch) history.release();
+        }
+        followUp.enabled = true;
+        portENTER_CRITICAL(&snapshotLock);
+        output.deepAvailable = true;
+        portEXIT_CRITICAL(&snapshotLock);
       }
     } else if(cfg.mode == Mode::Dtmf) {
       dtmf = std::make_unique<ats::DtmfDecoder>(Rate);
@@ -1209,6 +1280,10 @@ void decoderTask(void *) {
   }
   followUp.discard();
   history.release();
+  followUp.scratch.reset();
+  portENTER_CRITICAL(&snapshotLock);
+  output.deepAvailable = false;
+  portEXIT_CRITICAL(&snapshotLock);
   faxDecoder.reset();
   sstvDecoder.reset();
   dtmf.reset();
@@ -1403,7 +1478,7 @@ void snapshot(Snapshot &copy) {
   portENTER_CRITICAL(&snapshotLock);
   copy = output;
   copy.head = historyWrite;
-  copy.deepAvailable = history.enabled;
+  copy.pcmHistoryAvailable = history.enabled;
   portEXIT_CRITICAL(&snapshotLock);
   if(copy.signalUntilUs <= esp_timer_get_time()) copy.signal = Signal::None;
 }

@@ -42,6 +42,16 @@ struct FtDriftRetries {
     std::size_t count = 0;
 };
 
+struct FtSyncTail {
+    std::size_t beforeEnd;
+    std::size_t samples;
+};
+
+FtSyncTail ftSyncTail(FtProtocol protocol);
+// Re-estimate the audio frequency from the final sync tones of a CRC-valid retry.
+std::optional<float> refineFtSyncTail(FtProtocol protocol, const std::int16_t* pcm, std::size_t count,
+                                     float audioHz, bool (*cancel)(void*) = nullptr, void* context = nullptr);
+
 // One contiguous receive window at 12 kHz. Reset at the next slot or after a gap.
 class Ft8Decoder {
 public:

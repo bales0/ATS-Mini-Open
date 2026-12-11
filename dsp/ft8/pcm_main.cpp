@@ -1,4 +1,5 @@
 #include "ft8_decoder.h"
+#include "pcm_history.h"
 #include "image_decoder.h"
 #include "pcm_decimator.h"
 #include "text_decoder.h"
@@ -83,6 +84,11 @@ void replayPcm(const Replay& replay, Consumer consume) {
 
 void replayFt(ats::FtProtocol protocol, int rate, const Replay& replay) {
     ats::Ft8Decoder decoder(protocol);
+    constexpr auto rateHz = ats::Ft8Decoder::sampleRate;
+    const auto tail = ats::ftSyncTail(protocol);
+    std::vector<std::int16_t> retained(replay.autoDeep ? 8 * rateHz : 0);
+    std::vector<std::int16_t> scratch(replay.autoDeep ? tail.samples : 0);
+    ats::PcmHistory history(retained.empty() ? nullptr : retained.data(), retained.size());
     std::optional<ats::PcmDecimator> filter;
     if (rate != ats::Ft8Decoder::sampleRate) filter.emplace(rate);
     const double symbol = protocol == ats::FtProtocol::Ft8 ? 0.160 :
@@ -95,12 +101,14 @@ void replayFt(ats::FtProtocol protocol, int rate, const Replay& replay) {
     const auto append = [&](const std::int16_t* pcm, std::size_t size) {
         while (size) {
             const auto count = std::min(size, decoder.samplesUntilSearch());
+            if (replay.autoDeep) history.append(received, epoch, pcm, count);
             decoder.append(pcm, count);
             pcm += count;
             size -= count;
             received += count;
             if (decoder.samplesUntilSearch()) continue;
-            const double origin = epochStart + double(received - decoder.bufferedSamples()) / ats::Ft8Decoder::sampleRate;
+            const auto originSample = received - decoder.bufferedSamples();
+            const double origin = epochStart + double(originSample) / rateHz;
             const auto emit = [&](const ats::Ft8Message& message) {
                 std::cout << epoch << '\t' << origin + message.offsetSeconds - symbol << '\t'
                           << message.audioHz << '\t' << message.syncScore << '\t'
@@ -110,13 +118,22 @@ void replayFt(ats::FtProtocol protocol, int rate, const Replay& replay) {
             auto messages = decoder.search(replay.depth, true, replay.autoDeep ? &retries : nullptr);
             for (const auto& message : messages) emit(message);
             for (std::size_t i = 0; i < retries.count; ++i) {
-                if (auto result = retries.jobs[i].decode()) {
+                auto& job = retries.jobs[i];
+                if (auto result = job.decode()) {
                     if (std::none_of(messages.begin(), messages.end(), [&](const auto& previous) {
                         return previous.text == result->text &&
                                std::abs(previous.offsetSeconds - result->offsetSeconds) < 0.4f &&
                                std::abs(previous.audioHz - result->audioHz) < ats::ftRetryFrequencyTolerance(protocol);
                     })) {
-                        emit(*result);
+                        auto reported = *result;
+                        if (job.endSample >= tail.beforeEnd) {
+                            const auto start = originSample + job.endSample - tail.beforeEnd;
+                            if (history.copy(start, tail.samples, epoch, scratch.data()) == ats::PcmRangeStatus::Ready) {
+                                if (auto hz = ats::refineFtSyncTail(protocol, scratch.data(), tail.samples, result->audioHz))
+                                    reported.audioHz = *hz;
+                            }
+                        }
+                        emit(reported);
                         messages.push_back(std::move(*result));
                     }
                 }

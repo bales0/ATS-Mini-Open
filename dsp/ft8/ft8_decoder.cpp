@@ -23,6 +23,28 @@ constexpr std::size_t symbolSamples = Ft8Decoder::sampleRate * 160 / 1000;
 static_assert(Ft8Decoder::minSamples == FT8_NN * symbolSamples);
 static_assert(FtDriftRetry{}.likelihood.size() == FTX_LDPC_N);
 
+struct TailLayout {
+    std::size_t symbolSize, prefix, symbols;
+    const std::uint8_t* tones;
+};
+
+TailLayout tailLayout(FtProtocol protocol) {
+    if (protocol == FtProtocol::Ft8) return {symbolSamples, 7, 5, kFT8_Costas_pattern + 1};
+    return {protocol == FtProtocol::Ft4 ? 576u : 288u, 6, 4, kFT4_Costas_pattern[FT4_NUM_SYNC - 1]};
+}
+
+float syncTailTonePower(const std::int16_t* samples, std::size_t count, float hz) {
+    constexpr float radiansPerHz = 6.28318530718f / Ft8Decoder::sampleRate;
+    const float coefficient = 2 * std::cos(hz * radiansPerHz);
+    float previous = 0, older = 0;
+    for (std::size_t i = 0; i < count; ++i) {
+        const float value = samples[i] + coefficient * previous - older;
+        older = previous;
+        previous = value;
+    }
+    return std::max(0.0f, previous * previous + older * older - coefficient * previous * older);
+}
+
 std::optional<float> latestSync(const monitor_t& monitor) {
     const auto& wf = monitor.wf;
     const bool ft8 = wf.protocol == FTX_PROTOCOL_FT8;
@@ -106,6 +128,42 @@ float snrIn2500Hz(const monitor_t& monitor, const ftx_candidate_t& candidate) {
 }
 
 } // namespace
+
+FtSyncTail ftSyncTail(FtProtocol protocol) {
+    // The waterfall reports one symbol of analysis delay and FT4/FT2 have a ramp at each end.
+    const auto layout = tailLayout(protocol);
+    return {layout.prefix * layout.symbolSize, layout.symbols * layout.symbolSize};
+}
+
+std::optional<float> refineFtSyncTail(FtProtocol protocol, const std::int16_t* pcm, std::size_t count,
+                                     float audioHz, bool (*cancel)(void*), void* context) {
+    const auto layout = tailLayout(protocol);
+    if (!pcm || count != layout.symbolSize * layout.symbols || !(audioHz >= 180 && audioHz <= 3050)) return {};
+    const float spacing = float(Ft8Decoder::sampleRate) / layout.symbolSize;
+    std::array<float, 3> shape{};
+    unsigned supported = 0;
+    for (std::size_t i = 0; i < layout.symbols; ++i) {
+        const auto* middle = pcm + i * layout.symbolSize + layout.symbolSize / 8;
+        const auto length = layout.symbolSize * 3 / 4;
+        const auto measure = [&](float offset) {
+            return syncTailTonePower(middle, length, audioHz + (layout.tones[i] + offset) * spacing);
+        };
+        if (cancel && cancel(context)) return {};
+        const float left = measure(-0.5f), center = measure(0), right = measure(0.5f);
+        const float reference = std::max(measure(-2.5f), measure(2.5f));
+        if (!(center > 4 * reference && center > 0)) continue;
+        ++supported;
+        shape[0] += left / center;
+        shape[1] += 1;
+        shape[2] += right / center;
+    }
+    if (supported < layout.symbols - 1 || (cancel && cancel(context))) return {};
+    const float curve = 2 * shape[1] - shape[0] - shape[2];
+    if (!(curve > 0.2f * supported)) return {};
+    const float shift = (shape[2] - shape[0]) / (2 * curve);
+    if (!(std::abs(shift) <= 1)) return {};
+    return audioHz + shift * spacing * 0.5f;
+}
 
 struct Ft8Decoder::State {
     monitor_t monitor{};

@@ -6,4 +6,6 @@ Digitální panel rozlišuje mezery ve vstupu a vynechané bloky dekodéru. Spek
 
 FT8, FT4 a FT2 mají volbu AUTO DEEP. Při volné kapacitě zkouší znovu přečíst vybrané signály s driftem a dává přednost živému příjmu.
 
+AUTO DEEP může u dodatečně přečtené zprávy zpřesnit audio frekvenci. Pokusy o přečtení pokračují i při nedostupné zvukové historii. Webová diagnostika ukazuje, jestli byl k dispozici potřebný úsek zvuku.
+
 Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX rozpozná koncovou sekvenci APT a umožní stáhnout přerušený fax.

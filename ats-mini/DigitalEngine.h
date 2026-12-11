@@ -72,6 +72,14 @@ struct Snapshot {
   uint32_t deepDecoded;
   uint32_t deepSkipped;
   uint32_t deepMaxUs;
+  uint32_t deepWaitMaxUs;
+  uint32_t pcmRefined;
+  uint32_t pcmUnavailable;
+  uint32_t pcmGaps;
+  uint32_t pcmOverwritten;
+  uint32_t pcmCancelled;
+  uint32_t pcmInconclusive;
+  uint32_t pcmMaxUs;
   float adcRateHz;
   float adcRateSpreadHz;
   uint32_t maxDecodeUs;
@@ -89,6 +97,7 @@ struct Snapshot {
   uint8_t waterfallRange;
   bool spectrumValid;
   bool deepAvailable;
+  bool pcmHistoryAvailable;
   State state;
   Signal signal;
   Mode mode;

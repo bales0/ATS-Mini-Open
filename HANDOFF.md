@@ -72,6 +72,59 @@ Základ je `c5b13ceebdfd5532c24777c9e433f5f6fdfce9b5`. Digitální panel rozsví
 
 Lokální protokoly, ověřené obrazy, rastry a diff jsou v ignorované složce `build/digital-signal-c5b13ce/`.
 
+## R1 sdílená historie PCM
+
+- `verified` hostitelský DSP. Historie ověřila ticho, přetočení, neplatný rozsah, mezeru, přepsání, starou epochu, chybějící alokaci a 600 s průběžných 32vzorkových zápisů. Analýza koncové synchronizace reagovala na zrušení a odmítla ticho, zadaný šum a samostatnou nosnou. Na třech syntetických vstupech se známou frekvencí klesla chyba z 1,88 na 0,20 Hz (FT8), z 6,25 na 0,57 Hz (FT4) a z 12,50 na 1,42 Hz (FT2).
+- `verified` hostitelské přehrání R0 na sdíleném DSP. Po vyloučení časů běhu souhlasí 1 456 FT průchodů, kontroly hranic bloků a epochy, 111 textových a obrazových průchodů i doplňkové zkoušky. AUTO DEEP při stejných textech a počtech zpráv změnil odhad audio frekvence u `F4BNZ AE6CH R-13` z 2598,438 na 2598,245 Hz a u `CQ WW KC9EOQ EN51` z 901,042 na 902,798 Hz. Skutečná frekvence těchto dvou vysílání není nezávisle změřená.
+- `implemented-unverified` plánování na přijímači. Dva připravené pokusy LDPC mají přednostně krátký časový rozpočet v době bez živých bloků a používají soft data i při nedostupném PCM. Platný dekód může použít zpřesnění z jednoho společného 8s bufferu a pracovního prostoru 19 200 B v PSRAM. Čtení po 64 vzorcích ověřuje celý úsek, epochu a revizi alokace. Zachovává se původní odhad, pokud úsek chybí, je rušený nebo vyprší čas. Prvním odběratelem segmentů jsou FT8/4/2. Navázání SSTV a WEFAX je `planned` v R3/R4.
+- `verified` standardní `pio run --jobs 8` pro oba profily a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK z kořene projektu. Prošly čtyři parserové testy, dva host testy audio FFT a `uv run prek run --all-files` v oddělené kopii.
+- Hardware `NOT RUN`. Na obou variantách je třeba ověřit souběh záznamu, Wi-Fi a živého příjmu při zatížení, přeladění a změně UTC. [Zkouška DEEP‑1](docs/open/TEST_PLAN.md)
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 898 371 B | 1 944 800 B | 74 212 B | `c1b9cc181f5c3c73e7927664df4bf592838a59c697fa7d469b8db9d8d4ba3199` |
+| `universal-n16r8` | 1 900 603 B | 1 947 024 B | 74 592 B | `1f79519cfd41f6899333a1609e253f1ddd38be08ff1b79926c0c7e22d805db47` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `fae5cb7dfef1400394c1b0e48f8eeaa816c2baf89735e045547d25e3a097b52f` |
+
+Ověřeny integrita obrazů, hlavičky ESP32-S3 a velikosti flash, OTA 130 u univerzálních profilů a OTA 1 u STOCK, rozložení sloučených obrazů a shodná tabulka oddílů se dvěma 3MiB OTA sloty. Statická RAM proti R0 narostla o 224 B na N8R2 a 208 B na N16R8. V závěrečném běhu se neobjevila varování kompilátoru. Rozpis sekcí, obrazy, hashe a protokoly jsou v `build/r1-5aed59bb/`.
+
+Výchozí revize, použitý upstream a korpus jsou stejné jako při R0.
+
+## R0 nového zadání
+
+Výchozí revize `5aed59bb6674bb0376aea0806f5032cd37ed528a`, čistá pracovní kopie. `upstream` odkazuje na `esp32-si4732/ats-mini`, převzatý v2.50 je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. R0 přidává testovací nástroje, manifest a dokumentaci. [Postup reprodukce](docs/open/DSP_REFERENCE.md#reprodukce-baseline-r0)
+
+- `verified` korpus, 804 položek včetně 789 WAV s odlišným SHA‑256. Z nich 724 rozbalených FT WAV souhlasí bajt po bajtu se členy čtyř ZIP archivů. Vlastní ADC WAV má 178 200 vzorků a CRC32 PCM `4f166fd6`. Původní JSON k tomuto WAV se v místním korpusu a specifikacích nepodařilo najít.
+- `verified` hostitelský DSP. Nový CMake build dekodéru sdílí zdroje s `AtsOpenDsp`. Shodovalo se 732 průběžných FT průchodů, 108 porovnání délek bloků, kontrola hranice epochy, 74 přehrání textových a obrazových režimů a doplňkové zkoušky s předchozími protokoly. WEFAX APT 450 Hz zachoval osm obrazových řádků, 300 Hz příjem neukončilo. Celá dostupná mapa dala 1 132 řádků v průběžném přehrání. Pro převody byl použit FFmpeg 9.1.
+- `verified` hostitelský AUTO DEEP při dvou sekundách koncového ticha na soubor. NORMAL a AUTO DEEP zopakovaly 1 901 a 1 903 výstupů FT8, 757 a 760 FT4 a v obou případech 650 shod FT2 z 982 referencí. Přeplněné ukázky mají stejné počty 20/98, 33/118 a 10/27. Přímý ADC WAV znovu nedal zprávu v projektovém DSP. Nezávislé dekódování tohoto WAV zůstává otevřené.
+- `verified` hostitelský prototyp WSPR Type 1. Přenesený do `tests/host/wspr_prototype.py` a znovu ověřen na místním referenčním WAV, s posunem 4,7 s a se 120 s šumu. Výstupy mají 6, 7 a 0 zpráv. Nativní WSPR zůstává `planned`. [Referenční výpis](https://using.tech/posts/wspr-spread/)
+
+### Sestavení R0
+
+`verified` sestavení a integrita obrazů. Standardní `pio run --jobs 8` použil PlatformIO Core 6.2.0, pioarduino 55.03.313 a Arduino ESP32 3.3.13 (ESP-IDF `v5.5.6-436-ga45de8ccca1`). Po dokončení obou profilů prošel `arduino-cli compile --jobs 8 --warnings all ats-mini` s Arduino CLI 1.6.0 a profilem STOCK `esp32s3-ospi`. V protokolech z těchto běhů nejsou hlášená varování kompilátoru.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 895 655 B | 1 942 016 B | 73 988 B | `53902f1e8d442fabf14cb19d996f2e7781111f0b803fcb5312498f73e2f0cfa7` |
+| `universal-n16r8` | 1 897 883 B | 1 944 240 B | 74 384 B | `7143eb1eedad1872ca5294f2683e91e195ee446583785d6cca8b442c8613a419` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `4ca11224f050ed44f55cccdfdc006875ef81c1c610107321fce4029c5c0d3613` |
+
+Ověřeny hlavičky ESP32-S3 a kapacity flash, checksum a vnitřní SHA-256 aplikací i bootloaderů, generace OTA 130 u univerzálních profilů a 1 u STOCK, umístění jednotlivých částí ve sloučených obrazech a shoda tabulek oddílů se dvěma 3MiB OTA sloty. SHA-256 tabulky je `e62c77319610898fb524685f371a95a100686bea384cf43df43503a243dd303c`. Program a statická RAM mají stejné velikosti jako v předchozí kontrole. SHA-256 obou univerzálních aplikací se proti archivovaným obrazům liší. Úplný rozpis sekcí je v `sections-*.txt`, hashe ve `firmware-images.json` a `stock-images.txt`.
+
+Prošly čtyři existující testy parserů, dva host testy audio FFT a `uv run prek run --all-files` v oddělené pracovní kopii. Kontrola GitHub Actions se přeskočila podle výběru souborů hooku. Kontrola `decode_wav.py` přečetla známé zprávy z místního FT8 slotu a potvrdila prázdný výsledek přímého ADC WAV.
+
+Provozní měření na přijímači jsou `NOT RUN`. Protokoly a výchozí kopie revize jsou v ignorovaném `build/r0-5aed59bb/`.
+
+### Další etapy k samostatnému schválení
+
+| Etapa | Návrh a přejímka |
+| --- | --- |
+| R1 | V `ats-mini/DigitalEngine.cpp` využít jeden stávající volitelný 8s PCM buffer v PSRAM (192 000 B). Ověřovat celý rozsah v jedné epoše a číst ho po dávkách do předalokovaného pracovního prostoru s navrženým limitem 24 KiB. Oddělit pokusy LDPC ze soft dat od úloh vyžadujících PCM. Ověřit ticho, přetočení, mezeru, přepsání, starou epochu, deadline, přetížení a souběh se záznamem. Přejímka vyžaduje doložené čtení PCM následnou analýzou a shodu NORMAL na korpusu. |
+| R2–R4 | Samostatně porovnat citlivost FT, obnovu řádků a všech devět formátů SSTV a příjem WEFAX včetně APT 450 Hz. Každé porovnání zahrne základní průchod, pokus o opravu a případy bez potvrzené opravy. |
+| R5–R7 | Pro textové režimy ověřit známý text a chování při ztrátě synchronizace. Nativní WSPR porovnat s nezávislým dekodérem při driftu a na šumu. Zbývající plánované režimy nejprve posoudit podle přijímaného pásma, veřejné specifikace, licence, FEC a rozpočtu N8R2. |
+| R8a–R8b | Oddělit laboratorní transport Local FM od síťového MP3 přehrávače. Před zkouškami s RF schválit převzetí GPIO38, obnovu stavu přijímače a samostatný laboratorní postup. Síťovou část ověřit i s diagnostickým PCM výstupem při výpadku, zastavení a podtečení. |
+| R9 | Na obou variantách změřit odezvu indikace během rámce či obrazu, poté zkontrolovat výsledky, chyby a diagnostiku. |
+
 ## Aktuální etapa obnovy dekodérů
 
 - FT8, FT4 a FT2 používají omezenou historii magnitud. Při chybějícím UTC dávají výsledky v režimech AUTO a SIGNAL s monotónním časem signálu. DEEP může zopakovat omezený počet pokusů s odhadem frekvenčního driftu ze synchronizačních symbolů.

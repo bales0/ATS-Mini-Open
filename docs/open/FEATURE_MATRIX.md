@@ -42,14 +42,14 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | ETM/ETM+, RF bandscope se sweepem, historie a RF auto-optimize | `planned`, P1 | Si4732 seek/RSQ. Změřit dwell a návrat na původní VFO. | Obě |
 | Současné širokopásmové RF I/Q spektrum | `unsupported` | Si4732 nenabízí potřebný širokopásmový I/Q výstup. | Vyžadovalo by jiný HW |
 | SAM, externí konvertory a Lo-offset | `planned`, P1 | SAM podmíněno doloženou metodou. Konvertor se testuje s externím LO. | Obě |
-| WSPR | `verified` přes externí wsprd na PC, `planned` na zařízení, P1 | WSJT‑X v3.0.2, devět výsledků na referenčním záznamu. | PC, rádio podmíněně |
+| WSPR | `verified` na PC pro externí wsprd a omezený prototyp Type 1. Nativní přijímač `planned`, P1 | Na místním WAV prototyp souhlasí v 6 z 9 položek nezávislého výpisu a po časovém posunu v 7 z 9. [Reprodukce R0](DSP_REFERENCE.md#reprodukce-baseline-r0) | PC |
 | NAVTEX | `verified` referenční WAV ve stávajícím PC dekodéru, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, průběžná historie a TSV, nastavitelná polarita, filtry stanice a typu. | Obě s ADC1_MOD |
 | RTTY DWD | `verified` na syntetickém WAV, `implemented-unverified` na zařízení, P1 | Profil 50 Bd a 450 Hz s testem polarity a posunu nosné. | Obě s ADC1_MOD |
 | SSTV | `verified` na PC pro devět formátů, `implemented-unverified` na zařízení, P1 | Ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP a užší export PD při nedostatku PSRAM. | Obě s ADC1_MOD |
 | WEFAX | `verified` na WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Konec ručně, podle APT 450 Hz nebo po 1 200 řádcích. | Obě s ADC1_MOD |
 | Včasný indikátor příjmu | `verified` v host testu FT synchronizace, `implemented-unverified` na zařízení | Rozpoznaná synchronizace, fázování, hlavička VIS a obrazové řádky. U textových režimů také pomocné tónové indikátory. | Obě s ADC1_MOD |
 | FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
-| FT8/4/2 AUTO DEEP | `verified` hostitelský DSP na referenčních WAV, `implemented-unverified` plánování na přijímači | Následné dekódování po korekci driftu jen při volné kapacitě. Změřit přínos v živém RF, dopad na latenci a chování při souběhu s Wi-Fi. | Obě s ADC1_MOD |
+| FT8/4/2 AUTO DEEP | `verified` hostitelský DSP, `implemented-unverified` plánování a historie na přijímači | Pokusy ze spektrálních dat a volitelné zpřesnění audio frekvence z konce rámce. Změřit přínos v živém RF, latenci a souběh se záznamem a Wi-Fi. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
 | SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
 | PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
