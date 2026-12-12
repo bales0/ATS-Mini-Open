@@ -143,10 +143,12 @@ static void webStartRecording(AsyncWebServerRequest *request) {
 static void webReceivedImage(AsyncWebServerRequest *request, digital::Mode mode) {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
   if(!usesAdc1Audio()) return request->send(404);
-  const auto image = digital::exportImage(mode);
+  bool busy = false;
+  const auto image = mode == digital::Mode::FeldHell ? digital::exportHell(busy) : digital::exportImage(mode, busy);
+  if(busy) return request->send(503, "text/plain", "Image export is busy.");
   if(!image) return request->send(404, "text/plain", "No image available.");
 
-  // Top-down 24-bit BMP. Both raster widths give BGR rows without padding.
+  // Top-down 24-bit BMP. Export widths are aligned to four pixels.
   static_assert(ats::SstvWidth * 3 % 4 == 0 && ats::WefaxWidth * 3 % 4 == 0);
   std::array<uint8_t, 54> header{};
   const auto put32 = [&header](size_t offset, uint32_t value) {
@@ -196,7 +198,10 @@ static void webReceivedImage(AsyncWebServerRequest *request, digital::Mode mode)
   if(!response) return request->send(503);
   response->addHeader("Cache-Control", "no-store");
   if(image->partial) response->addHeader("X-Image-Partial", "1");
-  response->addHeader("Content-Disposition", mode == digital::Mode::Wefax ?
+  if(image->cropped) response->addHeader("X-Image-Cropped", "1");
+  if(image->repaired) response->addHeader("X-Image-Repaired-Rows", String(image->repaired));
+  response->addHeader("Content-Disposition", mode == digital::Mode::FeldHell ? "attachment; filename=ats-hell.bmp" :
+                      mode == digital::Mode::Wefax ?
                       (image->partial ? "attachment; filename=ats-wefax-partial.bmp" : "attachment; filename=ats-wefax.bmp") :
                       image->partial ?
                       "attachment; filename=ats-sstv-partial.bmp" : "attachment; filename=ats-sstv.bmp");
@@ -490,6 +495,9 @@ void webInit()
   server.on("/wefax.bmp", HTTP_GET, [](AsyncWebServerRequest *request) {
     webReceivedImage(request, digital::Mode::Wefax);
   });
+  server.on("/hell.bmp", HTTP_GET, [](AsyncWebServerRequest *request) {
+    webReceivedImage(request, digital::Mode::FeldHell);
+  });
   server.on("/digital.tsv", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     if(!usesAdc1Audio()) return request->send(404);
@@ -499,6 +507,17 @@ void webInit()
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");
     response->addHeader("Content-Disposition", "attachment; filename=ats-digital.tsv");
+    request->send(response);
+  });
+  server.on("/packets.tsv", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!usesAdc1Audio()) return request->send(404);
+    const String content = digital::exportPackets();
+    if(content.isEmpty()) return request->send(503, "text/plain", "Packet history unavailable.");
+    auto *response = request->beginResponse(200, "text/tab-separated-values", content);
+    if(!response) return request->send(503);
+    response->addHeader("Cache-Control", "no-store");
+    response->addHeader("Content-Disposition", "attachment; filename=ats-packets.tsv");
     request->send(response);
   });
   server.on("/spectrum.csv", HTTP_GET, [](AsyncWebServerRequest *request) {
@@ -521,7 +540,7 @@ void webInit()
     char rate[24] = "null", spread[24] = "null";
     if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
     if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
-    char json[1100];
+    char json[1500];
     snprintf(json, sizeof(json),
              "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
              "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
@@ -531,7 +550,9 @@ void webInit()
              "\"auto_deep_available\":%s,\"deep_attempts\":%lu,\"deep_decoded\":%lu,"
              "\"deep_skipped\":%lu,\"deep_max_us\":%lu,\"deep_wait_max_us\":%lu,"
              "\"pcm_history_available\":%s,\"pcm_refined\":%lu,\"pcm_unavailable\":%lu,\"pcm_gap\":%lu,"
-             "\"pcm_overwritten\":%lu,\"pcm_cancelled\":%lu,\"pcm_inconclusive\":%lu,\"pcm_max_us\":%lu}\n",
+             "\"pcm_overwritten\":%lu,\"pcm_cancelled\":%lu,\"pcm_inconclusive\":%lu,\"pcm_max_us\":%lu,"
+             "\"wspr_pcm_seconds\":%u,\"wspr_searching\":%s,\"wspr_expired_starts\":%lu,\"wspr_work_max_us\":%lu,"
+             "\"packet_frames\":%lu,\"packet_bad_fcs_candidates\":%lu,\"packet_malformed_candidates\":%lu}\n",
              (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
              (unsigned long)data->decoderDrops, (unsigned long)data->decoderOverlapLosses,
              (unsigned long)data->decoderQueueHighWater, (unsigned long)data->maxCaptureUs,
@@ -542,7 +563,10 @@ void webInit()
              (unsigned long)data->deepSkipped, (unsigned long)data->deepMaxUs, (unsigned long)data->deepWaitMaxUs,
              data->pcmHistoryAvailable ? "true" : "false", (unsigned long)data->pcmRefined,
              (unsigned long)data->pcmUnavailable, (unsigned long)data->pcmGaps, (unsigned long)data->pcmOverwritten,
-             (unsigned long)data->pcmCancelled, (unsigned long)data->pcmInconclusive, (unsigned long)data->pcmMaxUs);
+             (unsigned long)data->pcmCancelled, (unsigned long)data->pcmInconclusive, (unsigned long)data->pcmMaxUs,
+             data->wsprSeconds, data->wsprSearching ? "true" : "false",
+             (unsigned long)data->wsprExpiredStarts, (unsigned long)data->wsprWorkMaxUs,
+             (unsigned long)data->packetFrames, (unsigned long)data->packetBadFcs, (unsigned long)data->packetMalformed);
     auto *response = request->beginResponse(200, "application/json", json);
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");

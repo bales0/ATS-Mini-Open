@@ -1,3 +1,5 @@
 #include "../../ft8/ft8_decoder.cpp"
 #include "../../ft8/pcm_decimator.cpp"
 #include "../../ft8/text_decoder.cpp"
+#include "../../ft8/packet_decoder.cpp"
+#include "../../ft8/framed_fsk.cpp"

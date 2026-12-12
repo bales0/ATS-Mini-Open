@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdlib>
 #include <new>
@@ -13,6 +14,92 @@
 #include <utility>
 
 namespace ats {
+
+HellStream::HellStream(int rate, float toneHz, Sink sink, void* context)
+    : rate_(rate), sink_(sink), context_(context) {
+    if (rate < 8000 || rate > 48000 || !std::isfinite(toneHz) || toneHz < 300 || toneHz > 2900 || !sink)
+        throw std::invalid_argument("invalid Feld Hell rate, tone or sink");
+    constexpr float tau = 6.28318530718f;
+    rotationI_ = std::cos(tau * toneHz / rate);
+    rotationQ_ = std::sin(tau * toneHz / rate);
+    filterGain_ = 1 - std::exp(-tau * 230 / rate);
+    peakDecay_ = std::exp(-4.f / (.45f * rate));
+    noiseGain_ = 1 - std::exp(-4.f / (.12f * rate));
+}
+
+void HellStream::reset() {
+    oscillatorI_ = 1;
+    oscillatorQ_ = filterI_ = filterQ_ = basebandI_ = basebandQ_ = 0;
+    peak_ = broadband_ = phase_ = 0;
+    floor_ = 1;
+    row_ = tick_ = sinceEdge_ = goodEdges_ = 0;
+    ink_ = centered_ = false;
+}
+
+void HellStream::observe(float level) {
+    constexpr float pixelsPerSecond = 245;
+    const float step = 4 * pixelsPerSecond / rate_;
+    phase_ += step;
+    if (phase_ >= 1) {
+        phase_ -= 1;
+        centered_ = false;
+    }
+
+    peak_ = std::max(level, peak_ * peakDecay_);
+    if (!ink_ || level < floor_) floor_ += (level - floor_) * noiseGain_;
+    const float threshold = std::max({8.f, 2.7f * floor_, peak_ * (ink_ ? .28f : .45f),
+                                      std::sqrt(.14f * broadband_)});
+    const bool ink = level > threshold;
+    ++sinceEdge_;
+    if (sinceEdge_ > unsigned(rate_ / 8)) goodEdges_ = 0;
+    if (ink != ink_ && sinceEdge_ * step >= .70f) {
+        const float error = phase_ < .5f ? phase_ : phase_ - 1;
+        const bool finishedPulse = ink_ && sinceEdge_ * step >= 1.4f && sinceEdge_ * step <= 16;
+        if (std::abs(error) < .32f) {
+            if (finishedPulse) goodEdges_ = std::min(goodEdges_ + 1, 8U);
+            phase_ -= .22f * error;
+        } else if (goodEdges_) {
+            if (finishedPulse) --goodEdges_;
+        } else {
+            phase_ -= .35f * error;
+        }
+        ink_ = ink;
+        sinceEdge_ = 0;
+    }
+    if (!centered_ && phase_ >= .5f) {
+        const bool pulsed = ink_ && sinceEdge_ * step <= 2 * HellRows;
+        const float black = pulsed ? std::clamp((level / std::max(peak_, 1.f) - .22f) / .55f, 0.f, 1.f) : 0.f;
+        column_[HellRows - 1 - row_] = 255 - std::lround(255 * black);
+        centered_ = true;
+        if (++row_ == HellRows) {
+            sink_(context_, column_, goodEdges_ >= 3);
+            row_ = 0;
+        }
+    }
+}
+
+void HellStream::push(AudioView audio) {
+    if (audio.rate != rate_ || (audio.count && !audio.samples)) throw std::invalid_argument("invalid Feld Hell PCM");
+    for (std::size_t n = 0; n < audio.count; ++n) {
+        const float input = audio.samples[n];
+        broadband_ += .25f * filterGain_ * (input * input - broadband_);
+        filterI_ += filterGain_ * (input * oscillatorI_ - filterI_);
+        filterQ_ += filterGain_ * (input * oscillatorQ_ - filterQ_);
+        basebandI_ += filterGain_ * (filterI_ - basebandI_);
+        basebandQ_ += filterGain_ * (filterQ_ - basebandQ_);
+        const float nextI = rotationI_ * oscillatorI_ - rotationQ_ * oscillatorQ_;
+        oscillatorQ_ = rotationI_ * oscillatorQ_ + rotationQ_ * oscillatorI_;
+        oscillatorI_ = nextI;
+        ++tick_;
+        if (tick_ % 4 == 0) observe(std::sqrt(basebandI_ * basebandI_ + basebandQ_ * basebandQ_));
+        if (tick_ % 256 == 0) {
+            const float scale = 1 / std::sqrt(oscillatorI_ * oscillatorI_ + oscillatorQ_ * oscillatorQ_);
+            oscillatorI_ *= scale;
+            oscillatorQ_ *= scale;
+        }
+    }
+}
+
 namespace image_detail {
 
 class FmTrace {
@@ -64,6 +151,12 @@ public:
 
     double duration() const { return static_cast<double>(samples_) / rate_; }
 
+    void skip(std::size_t count) {
+        samples_ += count;
+        dc_ = prev_ = 0;
+        last_ = static_cast<double>(samples_) - rate_;
+    }
+
     double hz(double seconds) const {
         const double sample = seconds * rate_;
         const auto end = capacity_ ? written_ : tones_.size();
@@ -96,6 +189,49 @@ private:
     std::unique_ptr<Tone, decltype(&std::free)> ring_{nullptr, &std::free};
 };
 
+// Centered FIR Hilbert approximation over the image audio band at 12 kHz.
+// Both quadratures refer to the same sample. The phase difference between
+// consecutive samples refers to the midpoint, so pixel positions stay aligned.
+class PhaseTrace {
+public:
+    PhaseTrace(const std::int16_t* pcm, std::size_t size, double start)
+        : pcm_(pcm), size_(size), start_(start) {
+        std::int64_t sum = 0;
+        for (std::size_t i = 0; i < size; ++i) sum += pcm[i];
+        dc_ = float(sum) / size;
+    }
+
+    double hz(double seconds) const {
+        const double at = (seconds - start_) * 12000 - .5;
+        if (at < 7 || at + 9 >= size_) return 0;
+        const auto n = static_cast<std::size_t>(at);
+        const auto a = phase(n), b = phase(n + 1);
+        const float fraction = at - n;
+        return a && b ? a + (b - a) * fraction : 0;
+    }
+
+private:
+    float quadrature(std::size_t at) const {
+        return .615f * (pcm_[at - 1] - pcm_[at + 1]) +
+               .152f * (pcm_[at - 3] - pcm_[at + 3]) +
+               .047f * (pcm_[at - 5] - pcm_[at + 5]) +
+               .010f * (pcm_[at - 7] - pcm_[at + 7]);
+    }
+
+    float phase(std::size_t at) const {
+        const float a = pcm_[at] - dc_, b = pcm_[at + 1] - dc_;
+        const float qa = quadrature(at), qb = quadrature(at + 1);
+        if (std::min(a * a + qa * qa, b * b + qb * qb) < 400) return 0;
+        const float hz = std::atan2(a * qb - b * qa, a * b + qa * qb) * (12000.f / 6.28318530718f);
+        return hz >= 900 && hz <= 2850 ? hz : 0;
+    }
+
+    const std::int16_t* pcm_;
+    const std::size_t size_;
+    const double start_;
+    float dc_;
+};
+
 bool near(double y, double x, double tolerance = 65) { return std::abs(y - x) <= tolerance; }
 
 int visAt(const FmTrace& trace, double t) {
@@ -119,10 +255,6 @@ std::pair<int, double> readVis(const FmTrace& trace) {
 
 std::uint8_t byte(double level) {
     return static_cast<std::uint8_t>(std::lround(std::clamp(level, 0.0, 255.0)));
-}
-
-std::uint8_t shade(const FmTrace& trace, double at, double offset = 0) {
-    return byte((trace.hz(at) - offset - 1500) * (255.0 / 800));
 }
 
 std::optional<double> findSyncEnd(const FmTrace& trace, double predicted, int radius = 14) {
@@ -187,12 +319,19 @@ struct SstvRows {
     std::array<std::uint8_t, MaxSstvWidth * 3> current{}, previous{};
     std::array<std::uint8_t, SstvWidth> chroma{};
 
-    void decode(const FmTrace& trace, const SstvFormat& format, unsigned y, double edge,
-                double scale = 1, double offset = 0) {
-        const auto pixel = [&](double t) { return shade(trace, edge + t * scale, offset); };
+    template<class Trace>
+    bool decode(const Trace& trace, const SstvFormat& format, unsigned y, double edge,
+                double scale = 1, double offset = 0, bool (*cancel)(void*) = nullptr, void* context = nullptr) {
+        unsigned invalid = 0;
+        const auto pixel = [&](double t) {
+            const auto pitch = trace.hz(edge + t * scale);
+            if (pitch < 1300 + offset || pitch > 2500 + offset) ++invalid;
+            return byte((pitch - offset - 1500) * (255.0 / 800));
+        };
         const double red = format.separator + (format.scottie ? 0 : 2 * (format.separator + format.scan));
         const double green = format.scottie ? -format.sync - 2 * format.scan - format.separator : format.separator;
         for (unsigned x = 0; x < format.width; ++x) {
+            if (cancel && x % 16 == 0 && cancel(context)) return false;
             const double fraction = (x + 0.5) / format.width;
             const auto pos = x * 3;
             const auto convert = [&](std::uint8_t* rgb, double value, double cr, double cb) {
@@ -227,6 +366,7 @@ struct SstvRows {
                 current[pos + 2] = pixel(green + format.scan + format.separator + fraction * format.scan);
             }
         }
+        return invalid <= format.width / 16;
     }
 };
 
@@ -251,36 +391,47 @@ bool faxPulse(const FmTrace& trace, double at, double line, double pulse, bool t
     return foreground >= 3 && background >= (tracking ? 5 : 6);
 }
 
-bool faxStopPattern(const FmTrace& trace, double start, double span) {
-    // The WMO APT stop signal alternates black and white at 450 Hz.
-    constexpr double step = .00025;
-    constexpr double transitionsPerSecond = 900;
-    const auto periodic = [&](double duration) {
-        int level = 0;
-        unsigned transitions = 0, onTime = 0;
-        double last = 0;
-        for (double t = step; t + step < duration; t += step) {
-            const double hz = trace.hz(start + t);
-            const int next = hz >= 2070 && hz <= 2550 ? 1 : hz >= 1250 && hz <= 1730 ? -1 : 0;
-            if (!next || next == level) continue;
-            if (level) {
-                ++transitions;
-                const double interval = t - last;
-                if (interval >= .00070 && interval <= .00155) ++onTime;
-            }
-            level = next;
-            last = t;
+bool faxAptPattern(const FmTrace& trace, double start, double duration, double rate, double offset = 0) {
+    constexpr double step = .000125;
+    const double halfCycle = .5 / rate;
+    int level = 0;
+    unsigned transitions = 0, onTime = 0, occupied = 0, checked = 0;
+    double last = 0;
+    for (double t = step; t + step < duration; t += step) {
+        const double hz = trace.hz(start + t) - offset;
+        const int next = hz >= 2070 && hz <= 2550 ? 1 : hz >= 1250 && hz <= 1730 ? -1 : 0;
+        ++checked;
+        occupied += next != 0;
+        if (!next || next == level) continue;
+        if (level) {
+            ++transitions;
+            const double interval = t - last;
+            if (interval >= halfCycle * .57 && interval <= halfCycle * 1.43) ++onTime;
         }
-        return std::abs(transitions - transitionsPerSecond * duration) <= 3 + 0.03 * transitions &&
-               onTime >= .88 * transitions;
-    };
-    return periodic(.045) && periodic(span);
+        level = next;
+        last = t;
+    }
+    return std::abs(transitions - 2 * rate * duration) <= 3 + 0.03 * transitions &&
+           onTime >= .88 * transitions && occupied >= .60 * checked;
+}
+
+bool faxRapidContrast(const FmTrace& trace, double start, double offset) {
+    unsigned transitions = 0;
+    int last = 0;
+    for (unsigned index = 0; index < 12; ++index) {
+        const double hz = trace.hz(start + index * .000375) - offset;
+        const int level = hz >= 2070 && hz <= 2550 ? 1 : hz >= 1250 && hz <= 1730 ? -1 : 0;
+        if (!level) continue;
+        transitions += last && last != level;
+        last = level;
+    }
+    return transitions >= 2;
 }
 
 struct FaxPhase {
     double nominal;
     double line = nominal, start = 0;
-    double search = .003, first = 0, last = 0, pulse = 0;
+    double search = .003, first = 0, last = 0, pulse = 0, offset = 0;
     unsigned matched = 0, intervals = 0, misses = 0;
 
     bool find(const FmTrace& trace, double duration, WefaxSink sink = nullptr, void* context = nullptr) {
@@ -312,6 +463,10 @@ struct FaxPhase {
                 intervals += misses + 1;
                 misses = 0;
                 line = std::clamp((last - first) / intervals, nominal * .994, nominal * 1.006);
+                const double foreground = trace.hz(edge + .026 * line) - pulse;
+                const double background = trace.hz(edge + .52 * line) - (3800 - pulse);
+                if (near(foreground, background, 65) && std::abs(foreground) < 200)
+                    offset += .20 * ((foreground + background) * .5 - offset);
                 ++matched;
                 if (sink) sink(context, WefaxEvent::Phasing, matched, nullptr);
             } else if (!misses && matched >= 3) {
@@ -323,6 +478,7 @@ struct FaxPhase {
                 search = std::max(last + .001, expected + .90 * nominal - .60);
                 matched = 0;
                 line = nominal;
+                offset = 0;
             }
         }
     }
@@ -334,11 +490,14 @@ std::pair<double, double> faxPhasing(const FmTrace& trace, double line, double d
     throw std::invalid_argument("WEFAX phasing not found, specify the first image line manually");
 }
 
-std::uint8_t faxPixel(const FmTrace& trace, double start, double line, unsigned x, unsigned width,
-                      unsigned row, double slant, bool reversed) {
+double faxColumn(double start, double line, unsigned x, unsigned width, unsigned row, double slant) {
     double column = std::fmod(x + 0.5 + row * slant, width);
     if (column < 0) column += width;
-    const auto pixel = shade(trace, start + column * line / width);
+    return start + column * line / width;
+}
+
+std::uint8_t faxGray(double hz, bool reversed) {
+    const auto pixel = byte((hz - 1500) * (255.0 / 800));
     return reversed ? 255 - pixel : pixel;
 }
 
@@ -370,10 +529,12 @@ struct SstvStream::Impl {
     void* context;
     const SstvFormat* format = nullptr;
     const SstvFormat* const midFrameFormat;
-    const bool autoMidFrame, useAfc;
+    const bool autoMidFrame, useAfc, repairEnabled;
     SstvRows rows;
     double search = 0.025, expected = 0;
     double period = 0, lastEdge = 0, pitchOffset = 0;
+    std::array<double, 5> observedPeriods{};
+    unsigned periodsSeen = 0;
     struct Probe {
         double edge = 0;
         unsigned matches = 0;
@@ -383,17 +544,42 @@ struct SstvStream::Impl {
     const unsigned serviceInterval;
     unsigned row = 0, published = 0, missed = 0, samplesUntilService;
     bool robotEven = false;
+    double gapStart = 0, gapEnd = 0;
+    struct Repair {
+        unsigned row;
+        double edge, period, offset;
+    };
+    std::array<Repair, 4> repairs{};
+    unsigned queued = 0;
+    bool finishing = false;
+    std::bitset<616> missingRows;
 
-    Impl(int rate, SstvSink callback, void* user, int midFrameVis, bool afc)
+    Impl(int rate, SstvSink callback, void* user, int midFrameVis, bool afc, bool repair)
         : trace(rate, ToneCapacity), sink(callback), context(user),
           midFrameFormat(midFrameVis < 0 ? nullptr : findFormat(midFrameVis)),
-          autoMidFrame(midFrameVis == SstvAutoMidFrame), useAfc(afc),
+          autoMidFrame(midFrameVis == SstvAutoMidFrame), useAfc(afc), repairEnabled(repair && rate == 12000),
           serviceInterval(rate / 8), samplesUntilService(serviceInterval) {}
 
     bool syncEdge(double at, const SstvFormat& mode, double pitch) const {
         const double after = trace.hz(at + 0.0005);
-        return near(trace.hz(at - mode.sync * 0.55), pitch, 100) &&
+        unsigned supporting = 0;
+        for (double fraction : {0.27, 0.52, 0.77})
+            supporting += near(trace.hz(at - mode.sync * fraction), pitch, 100);
+        return supporting >= 2 &&
                near(trace.hz(at - 0.0012), pitch, 90) && after && !near(after, pitch, 105);
+    }
+
+    template<class Trace>
+    static int robotParity(const Trace& audio, double edge, double scale, double offset) {
+        unsigned even = 0, odd = 0;
+        for (double t : {.092, .0926, .0932, .0938, .0944}) {
+            const auto pitch = audio.hz(edge + t * scale) - offset;
+            even += near(pitch, 1500, 145);
+            odd += near(pitch, 2300, 145);
+        }
+        if (even >= 3) return 0;
+        if (odd >= 3) return 1;
+        return -1;
     }
 
     void startImage(const SstvFormat& mode, double edge, bool partial) {
@@ -401,8 +587,12 @@ struct SstvStream::Impl {
         expected = edge;
         period = format->line;
         lastEdge = pitchOffset = 0;
+        periodsSeen = 0;
         row = published = missed = 0;
         robotEven = false;
+        finishing = false;
+        queued = 0;
+        missingRows.reset();
         sink(context, partial ? SstvEvent::StartedPartial : SstvEvent::Started, format->vis, 0, nullptr);
     }
 
@@ -423,7 +613,7 @@ struct SstvStream::Impl {
                 track.matches = track.edge && std::abs(probe - track.edge - mode.line) < 0.008 ? track.matches + 1 : 1;
                 track.edge = probe;
                 if (track.matches < (autoMidFrame ? 4U : 3U) ||
-                    (mode.color == ColorScan::Robot36 && !near(trace.hz(probe + 0.093), 1500, 100))) continue;
+                    (mode.color == ColorScan::Robot36 && robotParity(trace, probe, 1, 0) != 0)) continue;
                 detected = &mode;
                 ++matches;
             }
@@ -452,12 +642,85 @@ struct SstvStream::Impl {
     }
 
     void publishRow(unsigned y, const std::uint8_t* pixels) {
-        while (published < y)
+        while (published < y) {
+            missingRows.set(published);
             sink(context, SstvEvent::MissingRow, format->vis, published++, nullptr);
+        }
         sink(context, SstvEvent::Row, format->vis, published++, pixels);
     }
 
+    void endImage(bool complete) {
+        sink(context, complete ? SstvEvent::Finished : SstvEvent::Interrupted, format->vis, published, nullptr);
+        search = std::max(search, expected - period + format->pixelsAfterSync());
+        probe = std::max(probe, search);
+        probes = {};
+        format = nullptr;
+        queued = 0;
+        finishing = false;
+    }
+
+    void queueRepairs(double edge, double measured) {
+        if (!repairEnabled || !missed || missed > 4 || !lastEdge ||
+            !near(measured, period, .003)) return;
+        const auto step = format->rowsPerSync();
+        const bool robot = format->color == ColorScan::Robot36;
+        for (auto y = row - missed * step; y < row && queued < repairs.size(); y += step) {
+            const auto group = robot ? y & ~1u : y;
+            queueRepair(group, edge - ((row - group) / step) * measured, measured);
+        }
+    }
+
+    void queueRepair(unsigned y, double edge, double scalePeriod) {
+        if (!repairEnabled || queued == repairs.size() ||
+            std::any_of(repairs.begin(), repairs.begin() + queued, [y](const auto& job) { return job.row == y; })) return;
+        repairs[queued++] = {y, edge, scalePeriod, pitchOffset};
+    }
+
+    void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                   bool (*cancel)(void*), void* user) {
+        if (!format || !queued) return;
+        const auto job = repairs[0];
+        const bool robot = format->color == ColorScan::Robot36;
+        const unsigned count = robot ? 2 : format->rowsPerSync();
+        if (job.row + count > published && !finishing) return;
+        std::move(repairs.begin() + 1, repairs.begin() + queued, repairs.begin());
+        --queued;
+        const auto attempt = [&] {
+            if (job.row + count > published || !scratch || !read || (cancel && cancel(user))) return;
+            for (unsigned y = job.row; y < job.row + count; ++y)
+                if (!missingRows.test(y)) return;
+            constexpr double rate = 12000;
+            const double scale = job.period / format->line;
+            const double before = format->scottie ? format->sync + 2 * format->scan + format->separator : 0;
+            const auto start = static_cast<std::int64_t>(std::floor((job.edge - before * scale) * rate)) - 12;
+            const auto end = static_cast<std::int64_t>(std::ceil((job.edge + (robot ? job.period : 0) +
+                                                       format->pixelsAfterSync() * scale) * rate)) + 12;
+            if (start < 0 || end <= start || std::size_t(end - start) > capacity ||
+                !read(user, start, end - start, scratch)) return;
+            const PhaseTrace audio(scratch, end - start, start / rate);
+            if (robot && (robotParity(audio, job.edge, scale, job.offset) != 0 ||
+                          robotParity(audio, job.edge + job.period, scale, job.offset) != 1)) return;
+            SstvRows corrected;
+            if (!corrected.decode(audio, *format, job.row, job.edge, scale, job.offset, cancel, user)) return;
+            if (robot && !corrected.decode(audio, *format, job.row + 1, job.edge + job.period,
+                                           scale, job.offset, cancel, user)) return;
+            if (cancel && cancel(user)) return;
+            const bool firstInPrevious = robot;
+            sink(context, SstvEvent::RepairedRow, format->vis, job.row,
+                 firstInPrevious ? corrected.previous.data() : corrected.current.data());
+            missingRows.reset(job.row);
+            if (count == 2) {
+                sink(context, SstvEvent::RepairedRow, format->vis, job.row + 1,
+                     firstInPrevious ? corrected.current.data() : corrected.previous.data());
+                missingRows.reset(job.row + 1);
+            }
+        };
+        attempt();
+        if (!queued && finishing) endImage(true);
+    }
+
     void service() {
+        if (finishing) return;
         const double duration = trace.duration();
         if (!format || missed >= 2) detectVis(duration);
         while (true) {
@@ -465,8 +728,9 @@ struct SstvStream::Impl {
                 probeMidFrame(duration);
                 if (!format) return;
             }
-            // Some encoders share the VIS stop tone with the first PD sync pulse.
-            const int radius = !row && format->color == ColorScan::Pd ? 120 : missed ? 48 : 16;
+            // Some encoders share the VIS stop with the first line sync or
+            // omit Scottie's extra starting pulse. Later searches follow cadence.
+            const int radius = !row && !lastEdge ? 120 : 16 + 8 * std::min(missed, 8U);
             if (duration < expected + format->pixelsAfterSync() * (period / format->line) + radius * 0.00025) return;
             double edge = 0;
             for (int step = 0; step <= radius && !edge; ++step) {
@@ -481,25 +745,48 @@ struct SstvStream::Impl {
             if (edge) {
                 if (lastEdge) {
                     const double measured = (edge - lastEdge) / (missed + 1);
-                    period += 0.12 * (std::clamp(measured, format->line * 0.99, format->line * 1.01) - period);
+                    queueRepairs(edge, measured);
+                    if (near(measured, format->line, format->line * .012)) {
+                        observedPeriods[periodsSeen++ % observedPeriods.size()] = measured;
+                        const auto size = std::min<std::size_t>(periodsSeen, observedPeriods.size());
+                        auto sorted = observedPeriods;
+                        std::sort(sorted.begin(), sorted.begin() + size);
+                        const auto median = sorted[size / 2];
+                        const auto interval = near(measured, median, .0015) ? measured : median;
+                        period += 0.12 * (std::clamp(interval, format->line * .99, format->line * 1.01) - period);
+                    }
                 }
                 if (useAfc) {
                     const double pitch = trace.hz(edge - format->sync * 0.55);
                     pitchOffset += 0.2 * (std::clamp(pitch - 1200, -180.0, 180.0) - pitchOffset);
                 }
+                const bool continuousParity = !missed;
                 lastEdge = edge;
                 missed = 0;
-                if (format->color != ColorScan::Robot36 || row % 2 == 0 || robotEven)
-                    rows.decode(trace, *format, row, edge, period / format->line, pitchOffset);
-                if (format->color == ColorScan::Pd) {
-                    publishRow(row, rows.current.data());
-                    publishRow(row + 1, rows.previous.data());
-                } else if (format->color != ColorScan::Robot36) publishRow(row, rows.current.data());
-                else if (row % 2 && robotEven) {
-                    publishRow(row - 1, rows.previous.data());
-                    publishRow(row, rows.current.data());
+                const double scale = period / format->line;
+                const double lead = format->scottie ? format->sync + 2 * format->scan + format->separator : 0;
+                const bool validVideo = !(gapEnd > edge - lead * scale &&
+                                          gapStart < edge + format->pixelsAfterSync() * scale);
+                const bool robot = format->color == ColorScan::Robot36;
+                int parity = robot ? robotParity(trace, edge, scale, pitchOffset) : -1;
+                if (robot && parity < 0 && continuousParity) parity = row % 2;
+                if (!validVideo) {
+                    const bool second = robot && row % 2;
+                    queueRepair(row - unsigned(second), edge - (second ? period : 0), period);
                 }
-                robotEven = row % 2 == 0;
+                const bool usable = validVideo && (!robot || parity == int(row % 2));
+                if (usable && (!robot || parity == 0 || robotEven)) {
+                    rows.decode(trace, *format, row, edge, scale, pitchOffset);
+                    if (format->color == ColorScan::Pd) {
+                        publishRow(row, rows.current.data());
+                        publishRow(row + 1, rows.previous.data());
+                    } else if (!robot) publishRow(row, rows.current.data());
+                    else if (parity == 1) {
+                        publishRow(row - 1, rows.previous.data());
+                        publishRow(row, rows.current.data());
+                    }
+                }
+                robotEven = usable && parity == 0;
                 expected = edge + period;
             } else {
                 ++missed;
@@ -507,21 +794,26 @@ struct SstvStream::Impl {
                 expected += period;
             }
             row += format->rowsPerSync();
-            if (row >= format->height || missed * period >= 15) {
-                if (published != format->height)
-                    sink(context, SstvEvent::Interrupted, format->vis, published, nullptr);
-                search = std::max(search, expected - period + format->pixelsAfterSync());
-                probe = std::max(probe, search);
-                probes = {};
-                format = nullptr;
+            if (missed * period >= 15) {
+                endImage(false);
+            } else if (row >= format->height) {
+                while (published < format->height) {
+                    missingRows.set(published);
+                    sink(context, SstvEvent::MissingRow, format->vis, published++, nullptr);
+                }
+                if (queued) {
+                    finishing = true;
+                    return;
+                }
+                endImage(true);
             }
         }
     }
 };
 
-SstvStream::SstvStream(int rate, SstvSink sink, void* context, int midFrameVis, bool afc) {
+SstvStream::SstvStream(int rate, SstvSink sink, void* context, int midFrameVis, bool afc, bool repair) {
     if (!sink) throw std::invalid_argument("expected an SSTV output callback");
-    impl_ = std::make_unique<Impl>(rate, sink, context, midFrameVis, afc);
+    impl_ = std::make_unique<Impl>(rate, sink, context, midFrameVis, afc, repair);
 }
 
 SstvStream::~SstvStream() = default;
@@ -550,7 +842,23 @@ void SstvStream::reset() {
     decoder.search = 0.025;
     decoder.probe = 0.025;
     decoder.probes = {};
+    decoder.gapStart = decoder.gapEnd = 0;
+    decoder.queued = 0;
+    decoder.finishing = false;
     decoder.samplesUntilService = decoder.serviceInterval;
+}
+
+void SstvStream::skip(std::size_t count) {
+    auto& decoder = *impl_;
+    const auto now = decoder.trace.duration();
+    if (now - decoder.gapEnd > 1 || decoder.gapEnd == 0) decoder.gapStart = now;
+    decoder.trace.skip(count);
+    decoder.gapEnd = decoder.trace.duration();
+}
+
+void SstvStream::runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                           bool (*cancel)(void*), void* context) {
+    impl_->runRepair(scratch, capacity, read, cancel, context);
 }
 
 Raster decodeSstv(AudioView input) {
@@ -592,58 +900,164 @@ struct WefaxStream::Impl {
     static constexpr std::size_t ToneCapacity = 8192;
     FmTrace trace;
     const double slant;
-    const bool reversed, autoPhase;
+    const bool reversed, autoPhase, repairEnabled;
     WefaxSink sink;
     void* context;
     const unsigned serviceInterval;
     unsigned samplesUntilService;
     std::array<std::uint8_t, WefaxWidth> pixels{};
     FaxPhase phasing;
-    double next = 0;
-    unsigned rows = 0, stopRows = 0, videoRows = 0;
-    bool receiving = false, finished = false;
+    double next = 0, gapStart = 0, gapEnd = 0;
+    unsigned rows = 0, videoRows = 0, aptFirstRow = 0;
+    double aptSeconds = 0, blackSeconds = 0;
+    unsigned aptProfile = 0, aptMatches = 0;
+    bool receiving = false, finished = false, seenVideo = false;
+    struct Repair { unsigned row; double start; };
+    std::array<Repair, 4> repairs{};
+    unsigned queued = 0;
+    std::optional<WefaxEvent> ending;
+    unsigned finalRows = 0;
 
-    Impl(int rate, unsigned lpm, double drift, bool reverse, bool phased, WefaxSink callback, void* user)
+    Impl(int rate, unsigned lpm, double drift, bool reverse, bool phased, WefaxSink callback, void* user, bool repair)
         : trace(rate, lpm == 60 ? 12288 : ToneCapacity), slant(drift), reversed(reverse), autoPhase(phased),
+          repairEnabled(repair && rate == 12000),
           sink(callback), context(user), serviceInterval(rate / 8), samplesUntilService(serviceInterval),
           phasing{60.0 / lpm} {}
+
+    void startEvidence(double duration) {
+        constexpr double span = .075;
+        if (duration < span || phasing.matched || aptMatches == 5) return;
+        unsigned profile = 0;
+        if (faxAptPattern(trace, duration - span, span, 300)) profile = 576;
+        else if (faxAptPattern(trace, duration - span, span, 675)) profile = 288;
+        aptMatches = profile && profile == aptProfile ? aptMatches + 1 : unsigned(profile != 0);
+        aptProfile = profile;
+        if (aptMatches == 5) sink(context, WefaxEvent::AptStart, profile, nullptr);
+    }
+
+    void finish(WefaxEvent event, unsigned row) {
+        finished = true;
+        finalRows = row;
+        if (queued) ending = event;
+        else sink(context, event, row, nullptr);
+    }
+
+    double calibration() const {
+        return std::abs(phasing.offset) >= 30 ? phasing.offset : 0;
+    }
+
+    bool stopEvidence(double line, double offset, bool gap) {
+        if (gap || rows < 4 || !seenVideo) {
+            aptSeconds = blackSeconds = 0;
+            return false;
+        }
+        const unsigned steps = std::ceil(line / .125);
+        const double span = line / steps;
+        for (unsigned i = 0; i < steps; ++i) {
+            const double at = next + i * span;
+            const bool alternating = faxRapidContrast(trace, at, offset) &&
+                                     faxAptPattern(trace, at, span, 450, offset);
+            if (alternating) {
+                if (!aptSeconds || blackSeconds) {
+                    aptFirstRow = rows + (2 * i >= steps ? 1 : 0);
+                    aptSeconds = blackSeconds = 0;
+                }
+                aptSeconds += span;
+                if (aptSeconds >= 4.5) return true;
+                continue;
+            }
+            if (aptSeconds >= 2.5) {
+                unsigned black = 0;
+                for (unsigned sample = 1; sample <= 5; ++sample)
+                    black += near(trace.hz(at + sample * span / 6) - offset, reversed ? 2300 : 1500, 130);
+                if (black >= 4) {
+                    blackSeconds += span;
+                    if (blackSeconds >= .28) return true;
+                    continue;
+                }
+            }
+            aptSeconds = blackSeconds = 0;
+        }
+        return false;
+    }
+
+    void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                   bool (*cancel)(void*), void* user) {
+        if (!queued) return;
+        const auto job = repairs[0];
+        std::move(repairs.begin() + 1, repairs.begin() + queued, repairs.begin());
+        --queued;
+        const auto attempt = [&] {
+            if (!scratch || !read || (ending && job.row >= finalRows) || (cancel && cancel(user))) return;
+            constexpr double rate = 12000;
+            const auto start = static_cast<std::int64_t>(std::floor(job.start * rate)) - 12;
+            const auto end = static_cast<std::int64_t>(std::ceil((job.start + phasing.line) * rate)) + 12;
+            if (start < 0 || end <= start || std::size_t(end - start) > capacity ||
+                !read(user, start, end - start, scratch)) return;
+            const PhaseTrace audio(scratch, end - start, start / rate);
+            unsigned observed = 0;
+            for (unsigned x = 0; x < WefaxWidth; ++x) {
+                if (cancel && x % 16 == 0 && cancel(user)) return;
+                const double hz = audio.hz(faxColumn(job.start, phasing.line, x, WefaxWidth, job.row, slant)) - calibration();
+                observed += hz >= 1300 && hz <= 2500;
+                pixels[x] = faxGray(hz, reversed);
+            }
+            if (observed >= WefaxWidth * .95 && (!cancel || !cancel(user)))
+                sink(context, WefaxEvent::RepairedRow, job.row, pixels.data());
+        };
+        attempt();
+        if (!queued && ending) {
+            sink(context, *ending, finalRows, nullptr);
+            ending.reset();
+        }
+    }
 
     void service() {
         if (finished) return;
         const double duration = trace.duration();
         if (!receiving) {
-            if (autoPhase && !phasing.find(trace, duration, sink, context)) return;
+            if (autoPhase) {
+                startEvidence(duration);
+                if (!phasing.find(trace, duration, sink, context)) return;
+            }
             next = phasing.start;
             receiving = true;
             sink(context, WefaxEvent::Started, 0, nullptr);
         }
         const double line = phasing.line;
         while (duration >= next + line + .003) {
-            stopRows = rows >= 4 && faxStopPattern(trace, next, line) ? stopRows + 1 : 0;
-            if (stopRows * line >= 2.5) {
-                finished = true;
-                sink(context, WefaxEvent::Finished, rows + 1 - stopRows, nullptr);
-                return;
-            }
-            unsigned observed = 0;
+            const double offset = calibration();
+            const bool gap = gapEnd > next && gapStart < next + line;
+            unsigned observed = 0, usable = 0;
             double low = 2400, high = 1400;
             for (int probe = 1; probe <= 8; ++probe) {
-                const double hz = trace.hz(next + probe * line / 9);
+                const double hz = trace.hz(next + probe * line / 9) - offset;
+                usable += hz >= 1150 && hz <= 2720;
                 if (hz < 1400 || hz > 2400) continue;
                 ++observed;
                 low = std::min(low, hz);
                 high = std::max(high, hz);
             }
-            videoRows = observed >= 6 && (autoPhase || high - low >= 180) ? std::min(2U, videoRows + 1) : 0;
-            if (videoRows >= 2) sink(context, WefaxEvent::Video, rows, nullptr);
-            for (unsigned x = 0; x < WefaxWidth; ++x) {
-                pixels[x] = faxPixel(trace, next, line, x, WefaxWidth, rows, slant, reversed);
+            if (stopEvidence(line, offset, gap)) {
+                finish(WefaxEvent::Finished, aptFirstRow);
+                return;
             }
-            sink(context, WefaxEvent::Row, rows, pixels.data());
+            videoRows = observed >= 6 && (autoPhase || high - low >= 180) ? std::min(2U, videoRows + 1) : 0;
+            if (videoRows >= 2 && !gap) {
+                seenVideo = true;
+                sink(context, WefaxEvent::Video, rows, nullptr);
+            }
+            if (gap || usable < 4) {
+                sink(context, WefaxEvent::MissingRow, rows, nullptr);
+                if (repairEnabled && queued < repairs.size()) repairs[queued++] = {rows, next};
+            } else {
+                for (unsigned x = 0; x < WefaxWidth; ++x)
+                    pixels[x] = faxGray(trace.hz(faxColumn(next, line, x, WefaxWidth, rows, slant)) - offset, reversed);
+                sink(context, WefaxEvent::Row, rows, pixels.data());
+            }
             next += line;
             if (++rows == WefaxMaxRows) {
-                finished = true;
-                sink(context, WefaxEvent::Finished, rows, nullptr);
+                finish(WefaxEvent::Cropped, rows);
                 return;
             }
         }
@@ -651,10 +1065,10 @@ struct WefaxStream::Impl {
 };
 
 WefaxStream::WefaxStream(int rate, unsigned lpm, double slant, bool reversed, bool autoPhase,
-                         WefaxSink sink, void* context) {
+                         WefaxSink sink, void* context, bool repair) {
     if (!sink || lpm < 60 || lpm > 240 || !std::isfinite(slant) || std::abs(slant) > 4)
         throw std::invalid_argument("invalid streaming WEFAX settings");
-    impl_ = std::make_unique<Impl>(rate, lpm, slant, reversed, autoPhase, sink, context);
+    impl_ = std::make_unique<Impl>(rate, lpm, slant, reversed, autoPhase, sink, context, repair);
 }
 
 WefaxStream::~WefaxStream() = default;
@@ -676,13 +1090,30 @@ void WefaxStream::push(const std::int16_t* samples, std::size_t count) {
 
 void WefaxStream::reset() {
     auto& decoder = *impl_;
-    if (decoder.finished) return;
     decoder.trace.reset();
     decoder.receiving = false;
     decoder.samplesUntilService = decoder.serviceInterval;
     decoder.phasing = FaxPhase{decoder.phasing.nominal};
     decoder.next = 0;
-    decoder.rows = decoder.stopRows = decoder.videoRows = 0;
+    decoder.rows = decoder.videoRows = 0;
+    decoder.aptSeconds = decoder.blackSeconds = 0;
+    decoder.aptMatches = decoder.aptProfile = decoder.queued = 0;
+    decoder.gapStart = decoder.gapEnd = 0;
+    decoder.finished = decoder.seenVideo = false;
+    decoder.ending.reset();
+}
+
+void WefaxStream::skip(std::size_t samples) {
+    auto& decoder = *impl_;
+    const auto now = decoder.trace.duration();
+    if (decoder.gapEnd == 0 || now - decoder.gapEnd > decoder.phasing.line) decoder.gapStart = now;
+    decoder.trace.skip(samples);
+    decoder.gapEnd = decoder.trace.duration();
+}
+
+void WefaxStream::runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                            bool (*cancel)(void*), void* context) {
+    impl_->runRepair(scratch, capacity, read, cancel, context);
 }
 
 Raster decodeWefax(AudioView input, double lpm, unsigned width, double slant, bool reversed,
@@ -699,7 +1130,7 @@ Raster decodeWefax(AudioView input, double lpm, unsigned width, double slant, bo
     image.pixels.reserve(width * height);
     for (unsigned y = 0; y < height; ++y) {
         for (unsigned x = 0; x < width; ++x) {
-            image.pixels.push_back(faxPixel(trace, start + y * line, line, x, width, y, slant, reversed));
+            image.pixels.push_back(faxGray(trace.hz(faxColumn(start + y * line, line, x, width, y, slant)), reversed));
         }
     }
     return image;

@@ -1,8 +1,12 @@
 #include "ft8_decoder.h"
+#include "framed_fsk.h"
+#include "keyboard_fsk.h"
 #include "pcm_history.h"
 #include "image_decoder.h"
+#include "packet_decoder.h"
 #include "pcm_decimator.h"
 #include "text_decoder.h"
+#include "wspr_decoder.h"
 
 #include <algorithm>
 #include <array>
@@ -29,6 +33,7 @@ struct Replay {
     std::optional<std::size_t> gap;
     ats::FtDepth depth;
     bool autoDeep = false;
+    bool finish = false;
 };
 
 std::size_t sampleCount(std::string_view input) {
@@ -98,46 +103,49 @@ void replayFt(ats::FtProtocol protocol, int rate, const Replay& replay) {
     double epochStart = 0;
     std::cout << "epoch\tstream_offset_s\taudio_hz\tsync_score\tsnr_db_2500hz\tmessage\n"
               << std::fixed << std::setprecision(3);
+    const auto search = [&](bool finish) {
+        const auto originSample = received - decoder.bufferedSamples();
+        const double origin = epochStart + double(originSample) / rateHz;
+        const auto emit = [&](const ats::Ft8Message& message) {
+            std::cout << epoch << '\t' << origin + message.offsetSeconds - symbol << '\t'
+                      << message.audioHz << '\t' << message.syncScore << '\t'
+                      << message.snrDb << '\t' << message.text << '\n';
+        };
+        ats::FtDriftRetries retries;
+        auto* jobs = replay.autoDeep ? &retries : nullptr;
+        auto messages = finish ? decoder.finish(replay.depth, jobs) : decoder.search(replay.depth, true, jobs);
+        for (const auto& message : messages) emit(message);
+        for (std::size_t i = 0; i < retries.count; ++i) {
+            auto& job = retries.jobs[i];
+            if (auto result = job.decode()) {
+                if (std::none_of(messages.begin(), messages.end(), [&](const auto& previous) {
+                    return previous.text == result->text &&
+                           std::abs(previous.offsetSeconds - result->offsetSeconds) < 0.4f &&
+                           std::abs(previous.audioHz - result->audioHz) < ats::ftRetryFrequencyTolerance(protocol);
+                })) {
+                    auto reported = *result;
+                    if (job.endSample >= tail.beforeEnd) {
+                        const auto start = originSample + job.endSample - tail.beforeEnd;
+                        if (history.copy(start, tail.samples, epoch, scratch.data()) == ats::PcmRangeStatus::Ready) {
+                            if (auto hz = ats::refineFtSyncTail(protocol, scratch.data(), tail.samples, result->audioHz))
+                                reported.audioHz = *hz;
+                        }
+                    }
+                    emit(reported);
+                    messages.push_back(std::move(*result));
+                }
+            }
+        }
+    };
     const auto append = [&](const std::int16_t* pcm, std::size_t size) {
         while (size) {
             const auto count = std::min(size, decoder.samplesUntilSearch());
             if (replay.autoDeep) history.append(received, epoch, pcm, count);
-            decoder.append(pcm, count);
+            decoder.append(pcm, count, replay.autoDeep);
             pcm += count;
             size -= count;
             received += count;
-            if (decoder.samplesUntilSearch()) continue;
-            const auto originSample = received - decoder.bufferedSamples();
-            const double origin = epochStart + double(originSample) / rateHz;
-            const auto emit = [&](const ats::Ft8Message& message) {
-                std::cout << epoch << '\t' << origin + message.offsetSeconds - symbol << '\t'
-                          << message.audioHz << '\t' << message.syncScore << '\t'
-                          << message.snrDb << '\t' << message.text << '\n';
-            };
-            ats::FtDriftRetries retries;
-            auto messages = decoder.search(replay.depth, true, replay.autoDeep ? &retries : nullptr);
-            for (const auto& message : messages) emit(message);
-            for (std::size_t i = 0; i < retries.count; ++i) {
-                auto& job = retries.jobs[i];
-                if (auto result = job.decode()) {
-                    if (std::none_of(messages.begin(), messages.end(), [&](const auto& previous) {
-                        return previous.text == result->text &&
-                               std::abs(previous.offsetSeconds - result->offsetSeconds) < 0.4f &&
-                               std::abs(previous.audioHz - result->audioHz) < ats::ftRetryFrequencyTolerance(protocol);
-                    })) {
-                        auto reported = *result;
-                        if (job.endSample >= tail.beforeEnd) {
-                            const auto start = originSample + job.endSample - tail.beforeEnd;
-                            if (history.copy(start, tail.samples, epoch, scratch.data()) == ats::PcmRangeStatus::Ready) {
-                                if (auto hz = ats::refineFtSyncTail(protocol, scratch.data(), tail.samples, result->audioHz))
-                                    reported.audioHz = *hz;
-                            }
-                        }
-                        emit(reported);
-                        messages.push_back(std::move(*result));
-                    }
-                }
-            }
+            if (!decoder.samplesUntilSearch()) search(false);
         }
     };
     replayPcm(replay, [&](const auto* pcm, auto size, auto offset, bool gap) {
@@ -155,6 +163,7 @@ void replayFt(ats::FtProtocol protocol, int rate, const Replay& replay) {
                 if (const auto sample = filter->push(pcm[i])) append(&*sample, 1);
         }
     });
+    if (replay.finish) search(true);
 }
 
 void decodeFt(ats::FtProtocol protocol, int rate) {
@@ -197,10 +206,10 @@ void writeRaster(const ats::Raster& raster) {
 
 struct ReplayImage {
     ats::Raster raster;
-    unsigned vis = 0, limit = 0, missing = 0;
-    bool partial = false, ended = false;
+    unsigned vis = 0, limit = 0, missing = 0, repaired = 0;
+    bool partial = false, ended = false, cropped = false, aptStop = false;
 
-    void row(unsigned y, const std::uint8_t* pixels) {
+    void row(unsigned y, const std::uint8_t* pixels, bool close = true) {
         if (ended || y != raster.height || y >= limit) return;
         const auto size = raster.width * raster.channels;
         if (pixels) raster.pixels.insert(raster.pixels.end(), pixels, pixels + size);
@@ -208,7 +217,37 @@ struct ReplayImage {
             raster.pixels.resize(raster.pixels.size() + size, 0);
             ++missing;
         }
-        ended = ++raster.height == limit;
+        ++raster.height;
+        ended = close && raster.height == limit;
+    }
+};
+
+struct ImageReplayPcm {
+    std::vector<std::int16_t> retained, scratch;
+    ats::PcmHistory history;
+    std::uint64_t position = 0;
+    unsigned epoch = 0;
+
+    ImageReplayPcm(int rate, bool repair, std::size_t workingSamples)
+        : retained(repair ? 8 * rate : 0), scratch(repair ? workingSamples : 0),
+          history(retained.empty() ? nullptr : retained.data(), retained.size()) {}
+
+    static bool read(void* user, std::uint64_t at, std::size_t count, std::int16_t* output) {
+        const auto& input = *static_cast<const ImageReplayPcm*>(user);
+        return input.history.copy(at, count, input.epoch, output) == ats::PcmRangeStatus::Ready;
+    }
+
+    template<class Stream>
+    void push(Stream& stream, const std::int16_t* pcm, std::size_t count, std::size_t step, const ReplayImage& image) {
+        while (count && !image.ended) {
+            const auto block = std::min(count, step);
+            if (!scratch.empty()) history.append(position, epoch, pcm, block);
+            stream.push(pcm, block);
+            stream.runRepair(scratch.data(), scratch.size(), read, nullptr, this);
+            position += block;
+            pcm += block;
+            count -= block;
+        }
     }
 };
 
@@ -217,6 +256,8 @@ void replayImage(int argc, char** argv, const Replay& replay) {
     if ((sstv && argc != 3 && argc != 4) || (!sstv && argc != 9))
         throw std::invalid_argument("invalid image replay arguments");
     const int rate = std::stoi(argv[2]);
+    const bool repair = replay.autoDeep && rate == 12000;
+    ImageReplayPcm input(rate, repair, sstv ? ats::SstvRepairSamples : ats::WefaxRepairSamples);
     ReplayImage image{{sstv ? ats::SstvWidth : ats::WefaxWidth, 0, sstv ? 3U : 1U, {}}};
     if (sstv) {
         const std::string_view selection = argc == 4 ? argv[3] : "off";
@@ -237,44 +278,77 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                 case ats::SstvEvent::Interrupted:
                     out.partial = out.ended = out.raster.height != 0;
                     return;
+                case ats::SstvEvent::Finished:
+                    out.ended = true;
+                    return;
+                case ats::SstvEvent::RepairedRow: {
+                    const auto stride = out.raster.width * out.raster.channels;
+                    std::copy_n(pixels, stride, out.raster.pixels.data() + row * stride);
+                    --out.missing;
+                    ++out.repaired;
+                    return;
+                }
                 case ats::SstvEvent::Row:
                 case ats::SstvEvent::MissingRow:
-                    out.row(row, pixels);
+                    out.row(row, pixels, false);
                     return;
             }
-        }, &image, vis);
+        }, &image, vis, true, repair);
         replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
-            if (gap) stream.reset();
-            if (!image.ended) stream.push(pcm, size);
+            if (gap) {
+                stream.reset();
+                ++input.epoch;
+                input.position = 0;
+            }
+            input.push(stream, pcm, size, rate / 8, image);
         });
+        for (unsigned i = 0; repair && !image.ended && i < 4; ++i)
+            stream.runRepair(input.scratch.data(), input.scratch.size(), ImageReplayPcm::read, nullptr, &input);
     } else {
         if (std::stoul(argv[4]) != ats::WefaxWidth) throw std::invalid_argument("live WEFAX requires width 576");
         const auto lpm = std::stoul(argv[3]);
         if (lpm > 240) throw std::invalid_argument("invalid live WEFAX line rate");
         const auto lines = std::stoul(argv[8]);
         image.limit = lines ? std::min<unsigned long>(lines, ats::WefaxMaxRows) : ats::WefaxMaxRows;
+        const bool manual = std::string_view(argv[7]) != "1";
+        image.partial = manual;
         ats::WefaxStream stream(rate, static_cast<unsigned>(lpm), std::stod(argv[5]),
-                                std::string_view(argv[6]) == "1", std::string_view(argv[7]) == "1",
+                                std::string_view(argv[6]) == "1", !manual,
                                 [](void* context, ats::WefaxEvent event, unsigned row, const std::uint8_t* pixels) {
             auto& out = *static_cast<ReplayImage*>(context);
-            if (event == ats::WefaxEvent::Row) out.row(row, pixels);
-            if (event == ats::WefaxEvent::Finished) {
+            if (event == ats::WefaxEvent::Row || event == ats::WefaxEvent::MissingRow) {
+                out.row(row, pixels, false);
+                if (out.limit < ats::WefaxMaxRows && out.raster.height == out.limit) out.cropped = out.ended = true;
+            } else if (event == ats::WefaxEvent::RepairedRow && !out.ended && row < out.raster.height) {
+                std::copy_n(pixels, out.raster.width, out.raster.pixels.data() + row * out.raster.width);
+                --out.missing;
+                ++out.repaired;
+            } else if (event == ats::WefaxEvent::Finished || event == ats::WefaxEvent::Cropped) {
                 out.raster.height = std::min(out.raster.height, row);
                 out.raster.pixels.resize(out.raster.width * out.raster.height);
                 out.ended = true;
+                out.cropped = event == ats::WefaxEvent::Cropped;
+                out.aptStop = event == ats::WefaxEvent::Finished;
             }
-        }, &image);
+        }, &image, repair);
         replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
             if (gap) {
                 stream.reset();
                 if (image.raster.height && !image.ended) image.partial = image.ended = true;
+                ++input.epoch;
+                input.position = 0;
             }
-            if (!image.ended) stream.push(pcm, size);
+            input.push(stream, pcm, size, rate / 8, image);
         });
+        for (unsigned i = 0; repair && !image.ended && i < 4; ++i)
+            stream.runRepair(input.scratch.data(), input.scratch.size(), ImageReplayPcm::read, nullptr, &input);
     }
     if (!image.raster.height) throw std::runtime_error("live replay produced no image rows");
     std::cerr << "vis=" << image.vis << " rows=" << image.raster.height << " missing=" << image.missing
-              << " partial=" << (image.partial || !image.ended || image.missing != 0) << '\n';
+              << " partial=" << (image.partial || !image.ended || image.cropped || image.missing != 0);
+    if (replay.autoDeep) std::cerr << " repaired=" << image.repaired;
+    if (!sstv) std::cerr << " cropped=" << image.cropped << " apt_stop=" << image.aptStop;
+    std::cerr << '\n';
     writeRaster(image.raster);
 }
 
@@ -292,7 +366,9 @@ void decodeImage(int argc, char** argv) {
 
 void decodeText(int argc, char** argv, const Replay* replay) {
     const std::string_view mode = argv[1];
-    const bool psk = mode == "psk31" || mode == "psk63" || mode == "psk125";
+    const double pskBaud = mode == "psk31" ? 31.25 : mode == "psk63" ? 62.5 :
+                           mode == "psk125" ? 125 : mode == "psk250" ? 250 : 0;
+    const bool psk = pskBaud != 0;
     if ((mode == "cw" && argc != 5) || (psk && argc != 4) || (mode == "dtmf" && argc != 3) ||
         (mode == "rtty" && argc != 7) || (mode == "navtex" && argc != 5) ||
         (mode != "cw" && !psk && mode != "rtty" && mode != "navtex" && mode != "dtmf")) {
@@ -315,13 +391,32 @@ void decodeText(int argc, char** argv, const Replay* replay) {
     const double tone = std::stod(argv[3]);
     if (replay) {
         if (rate < 8000 || rate > 48000) throw std::invalid_argument("unsupported sample rate");
+        if (mode == "rtty") {
+            ats::RttyStream decoder(rate, tone, std::stod(argv[4]), std::stod(argv[5]), std::stod(argv[6]));
+            replayPcm(*replay, [&](const auto* pcm, auto size, auto, bool gap) {
+                if (gap) {
+                    std::cout << decoder.finish().text;
+                    decoder.reset();
+                }
+                std::cout << decoder.push({pcm, size, rate}).text;
+            });
+            std::cout << decoder.finish().text;
+            return;
+        }
         std::vector<std::int16_t> window;
-        const std::size_t hop = 4 * rate, overlap = 3 * rate, behind = 2 * rate;
+        const auto plan = ats::textWindowPlan(rate, psk);
+        window.reserve(plan.capacity());
         std::size_t begin = 0;
         bool figures = false;
         const double second = psk ? 0 : std::stod(argv[4]);
-        const double baud = mode == "rtty" ? std::stod(argv[5]) : 0;
-        const double afc = mode == "rtty" ? std::stod(argv[6]) : 0;
+        const auto decode = [&](std::size_t end) {
+            const ats::AudioView audio{window.data(), window.size(), rate};
+            const ats::TextRange range{begin, end};
+            const auto result = mode == "cw" ? ats::decodeCw(audio, tone, second, range) :
+                                psk ? ats::decodePsk(audio, tone, pskBaud, range) :
+                                ats::decodeNavtexBlock(audio, tone, second, range, figures);
+            std::cout << result.text;
+        };
         replayPcm(*replay, [&](const auto* pcm, auto size, auto, bool gap) {
             if (gap) {
                 window.clear();
@@ -329,35 +424,160 @@ void decodeText(int argc, char** argv, const Replay* replay) {
                 figures = false;
             }
             while (size) {
-                const auto limit = hop + overlap - (begin ? 0 : behind);
+                const auto limit = plan.capacity() - (begin ? 0 : plan.before);
                 const auto count = std::min(size, limit - window.size());
                 window.insert(window.end(), pcm, pcm + count);
                 pcm += count;
                 size -= count;
                 if (window.size() != limit) continue;
-                const ats::AudioView audio{window.data(), window.size(), rate};
-                const ats::TextRange range{begin, begin + hop};
-                const auto result = mode == "cw" ? ats::decodeCw(audio, tone, second, range) :
-                                    psk ? ats::decodePsk(audio, tone, mode == "psk31" ? 31.25 : (mode == "psk63" ? 62.5 : 125), range) :
-                                    mode == "navtex" ? ats::decodeNavtexBlock(audio, tone, second, range, figures) :
-                                    ats::decodeRtty(audio, tone, second, baud, afc, range, &figures);
-                if (mode == "navtex" && result.text.empty()) figures = false;
-                std::cout << result.text;
-                window.erase(window.begin(), window.end() - overlap);
-                begin = behind;
+                decode(begin + plan.step);
+                window.erase(window.begin(), window.end() - plan.overlap());
+                begin = plan.before;
             }
         });
+        if (window.size() > begin) decode(window.size() + 1);
         return;
     }
     const auto pcm = readAudio(rate, 120);
     const ats::AudioView audio{pcm.data(), pcm.size(), rate};
     const auto result = mode == "cw" ? ats::decodeCw(audio, tone, std::stod(argv[4])) :
-                        psk ? ats::decodePsk(audio, tone, mode == "psk31" ? 31.25 : (mode == "psk63" ? 62.5 : 125)) :
+                        psk ? ats::decodePsk(audio, tone, pskBaud) :
                         mode == "navtex" ? ats::decodeNavtex(audio, tone, std::stod(argv[4])) :
                         ats::decodeRtty(audio, tone, std::stod(argv[4]), std::stod(argv[5]), std::stod(argv[6]));
     std::cout << result.text;
     std::cerr << std::fixed << std::setprecision(2) << "tone_hz=" << result.toneHz
               << (mode == "cw" ? " wpm=" : " baud=") << result.speed << '\n';
+}
+
+void decodeHell(int rate, float toneHz, const Replay& replay) {
+    struct Reception {
+        std::vector<ats::HellColumn> columns;
+        std::size_t active = 0;
+    } reception;
+    ats::HellStream decoder(rate, toneHz, [](void* data, const ats::HellColumn& pixels, bool active) {
+        auto& rx = *static_cast<Reception*>(data);
+        if (rx.columns.size() >= 16000) throw std::invalid_argument("Feld Hell raster exceeds the replay limit");
+        rx.columns.push_back(pixels);
+        rx.active += active;
+    }, &reception);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
+        if (gap) {
+            decoder.reset();
+            if (!reception.columns.empty() && reception.columns.size() < 16000) {
+                ats::HellColumn blank;
+                blank.fill(255);
+                reception.columns.push_back(blank);
+            }
+        }
+        decoder.push({pcm, size, rate});
+    });
+    const auto width = static_cast<unsigned>(reception.columns.size());
+    if (!width) throw std::invalid_argument("Feld Hell replay needs at least one complete column");
+    ats::Raster raster{width, 2 * ats::HellRows, 1, {}};
+    raster.pixels.reserve(raster.width * raster.height);
+    for (unsigned y = 0; y < raster.height; ++y)
+        for (const auto& column : reception.columns)
+            raster.pixels.push_back(column[y % ats::HellRows]);
+    std::cerr << "columns=" << width << " active=" << reception.active << '\n';
+    writeRaster(raster);
+}
+
+void decodePacket(int rate, const Replay& replay) {
+    struct Reception { unsigned epoch = 0; double offset = 0; int rate; } reception{0, 0, rate};
+    std::cout << "epoch\tstream_end_s\tbytes\tframe\n" << std::fixed << std::setprecision(6);
+    ats::PacketStream decoder(rate, [](void* data, const ats::PacketFrame& frame) {
+        const auto& rx = *static_cast<const Reception*>(data);
+        std::cout << rx.epoch << '\t' << rx.offset + double(frame.endSample) / rx.rate << '\t'
+                  << frame.size << '\t' << ats::formatPacket(frame) << '\n';
+    }, &reception);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto offset, bool gap) {
+        if (gap) {
+            decoder.reset();
+            ++reception.epoch;
+            reception.offset = double(offset) / rate;
+        }
+        decoder.push({pcm, size, rate});
+    });
+    const auto stats = decoder.stats();
+    std::cerr << "frames=" << stats.frames << " bad_fcs_candidates=" << stats.badFcs
+              << " malformed_candidates=" << stats.malformed << '\n';
+}
+
+void decodeFramedFsk(std::string_view mode, int rate, float center, const Replay& replay) {
+    if (rate != ats::FramedFskStream::sampleRate) throw std::invalid_argument("framed FSK requires 12 kHz PCM");
+    using Mode = ats::FramedFskMode;
+    const auto selected = mode == "js8" ? Mode::Js8Normal :
+                          mode == "jtty" ? Mode::Jtty :
+                          mode == "jt9" ? Mode::Jt9 :
+                          mode == "jt65a" ? Mode::Jt65A :
+                          mode == "jt65b" ? Mode::Jt65B :
+                          mode == "fst4" ? Mode::Fst4_60 : Mode::Fst4w_120;
+    struct Reception { unsigned epoch = 0; double offset = 0; } reception;
+    std::cout << "epoch\tstream_start_s\taudio_hz\tsync_score\tmessage\n" << std::fixed << std::setprecision(3);
+    ats::FramedFskStream decoder(selected, [](void* data, const ats::FramedFskMessage& result) {
+        const auto& rx = *static_cast<const Reception*>(data);
+        std::cout << rx.epoch << '\t' << rx.offset + double(result.startSample) / ats::FramedFskStream::sampleRate
+                  << '\t' << result.audioHz << '\t' << result.syncScore << '\t' << result.text << '\n';
+    }, &reception, center);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto offset, bool gap) {
+        if (gap) {
+            decoder.reset();
+            ++reception.epoch;
+            reception.offset = double(offset) / rate;
+        }
+        decoder.push({pcm, size, rate});
+    });
+}
+
+void decodeKeyboardFsk(std::string_view mode, int rate, float center, const Replay& replay) {
+    if (rate != ats::KeyboardFskStream::sampleRate) throw std::invalid_argument("keyboard FSK requires 12 kHz PCM");
+    using Mode = ats::KeyboardFskMode;
+    const auto selected = mode == "mfsk16" ? Mode::Mfsk16 :
+                          mode == "olivia" ? Mode::Olivia32_1000 :
+                          mode == "domino11" ? Mode::Domino11 : Mode::Domino16;
+    ats::KeyboardFskStream decoder(selected, center, [](void*, char value) { std::cout << value; }, nullptr);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
+        if (gap) decoder.reset();
+        decoder.push({pcm, size, rate});
+    });
+}
+
+void decodeWspr(int rate, const Replay& replay) {
+    if (rate != ats::WsprStream::sampleRate && rate != 24000 && rate != 48000)
+        throw std::invalid_argument("WSPR needs 12000, 24000 or 48000 Hz PCM");
+    struct Context { unsigned epoch = 0; double offset = 0; } context;
+    std::cout << "epoch\tstream_offset_s\taudio_hz\tdrift_hz\tsync_score\tconfidence\tmessage\n"
+              << std::fixed << std::setprecision(3);
+    ats::WsprStream decoder([](void* data, const ats::WsprMessage& message) {
+        const auto& ctx = *static_cast<const Context*>(data);
+        std::cout << ctx.epoch << '\t' << ctx.offset + message.startSeconds << '\t' << message.audioHz << '\t'
+                  << message.driftHz << '\t' << message.sync << '\t' << message.confidence << '\t'
+                  << message.text << '\n';
+    }, &context);
+    std::optional<ats::PcmDecimator> decimator;
+    if (rate != ats::WsprStream::sampleRate) decimator.emplace(rate);
+    std::vector<std::int16_t> downsampled;
+    if (decimator) downsampled.resize(replay.block);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto offset, bool gap) {
+        if (gap) {
+            while (decoder.work(true)) {}
+            decoder.reset();
+            if (decimator) decimator->reset();
+            ++context.epoch;
+            context.offset = double(offset) / rate;
+        }
+        if (decimator) {
+            std::size_t written = 0;
+            for (std::size_t i = 0; i < size; ++i) {
+                if (auto sample = decimator->push(pcm[i])) downsampled[written++] = *sample;
+            }
+            size = written;
+            pcm = downsampled.data();
+        }
+        decoder.push({pcm, size, ats::WsprStream::sampleRate});
+        while (decoder.work()) {}
+    });
+    while (decoder.work(true)) {}
 }
 
 } // namespace
@@ -387,14 +607,37 @@ int main(int argc, char** argv) {
             argv += 4;
         }
         const std::string_view mode = argc > 1 ? argv[1] : "ft8";
-        if ((mode == "ft8" || mode == "ft4" || mode == "ft2") && argc <= 3) {
+        if (mode == "ft8" || mode == "ft4" || mode == "ft2") {
+            if (argc > 3 && (!replay || argc != 4 || std::string_view(argv[3]) != "eof"))
+                throw std::invalid_argument("invalid FT mode arguments");
+            if (replay) replay->finish = argc == 4;
             const auto protocol = mode == "ft8" ? ats::FtProtocol::Ft8 :
                                   (mode == "ft4" ? ats::FtProtocol::Ft4 : ats::FtProtocol::Ft2);
-            const int rate = argc == 3 ? std::stoi(argv[2]) : ats::Ft8Decoder::sampleRate;
+            const int rate = argc >= 3 ? std::stoi(argv[2]) : ats::Ft8Decoder::sampleRate;
             if (replay) replayFt(protocol, rate, *replay);
             else decodeFt(protocol, rate);
         }
-        else if (mode == "sstv" || mode == "wefax") {
+        else if (mode == "mfsk16" || mode == "olivia" || mode == "domino11" || mode == "domino16") {
+            if (argc != 4) throw std::invalid_argument("usage: mfsk16|olivia|domino11|domino16 RATE CENTER_HZ");
+            decodeKeyboardFsk(mode, std::stoi(argv[2]), std::stof(argv[3]),
+                              replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
+        }
+        else if (mode == "js8" || mode == "fst4" || mode == "fst4w" ||
+                 mode == "jt9" || mode == "jt65a" || mode == "jt65b" || mode == "jtty") {
+            if (argc != 4) throw std::invalid_argument("usage: js8|jt9|jt65a|jt65b|fst4|fst4w|jtty RATE CENTER_HZ");
+            decodeFramedFsk(mode, std::stoi(argv[2]), std::stof(argv[3]),
+                            replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
+        }
+        else if (mode == "packet1200") {
+            if (argc != 3) throw std::invalid_argument("usage: packet1200 RATE");
+            decodePacket(std::stoi(argv[2]), replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
+        } else if (mode == "feld-hell") {
+            if (argc != 4) throw std::invalid_argument("usage: feld-hell RATE TONE");
+            decodeHell(std::stoi(argv[2]), std::stof(argv[3]), replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
+        } else if (mode == "wspr") {
+            if (argc != 3) throw std::invalid_argument("usage: wspr RATE");
+            decodeWspr(std::stoi(argv[2]), replay.value_or(Replay{3840, std::nullopt, ats::FtDepth::Normal, false}));
+        } else if (mode == "sstv" || mode == "wefax") {
             if (replay) replayImage(argc, argv, *replay);
             else decodeImage(argc, argv);
         }

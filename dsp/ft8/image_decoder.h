@@ -2,6 +2,7 @@
 
 #include "text_decoder.h"
 
+#include <array>
 #include <memory>
 #include <vector>
 
@@ -14,22 +15,54 @@ struct Raster {
     std::vector<std::uint8_t> pixels;
 };
 
+constexpr unsigned HellRows = 14;
+using HellColumn = std::array<std::uint8_t, HellRows>;
+
+class HellStream {
+public:
+    using Sink = void (*)(void*, const HellColumn&, bool);
+
+    HellStream(int rate, float toneHz, Sink sink, void* context);
+    void push(AudioView audio);
+    void reset();
+
+private:
+    void observe(float level);
+
+    const int rate_;
+    const Sink sink_;
+    void* const context_;
+    float rotationI_, rotationQ_, filterGain_, peakDecay_, noiseGain_;
+    float oscillatorI_ = 1, oscillatorQ_ = 0;
+    float filterI_ = 0, filterQ_ = 0, basebandI_ = 0, basebandQ_ = 0;
+    float peak_ = 0, floor_ = 1, broadband_ = 0, phase_ = 0;
+    unsigned tick_ = 0, sinceEdge_ = 0, goodEdges_ = 0, row_ = 0;
+    bool ink_ = false, centered_ = false;
+    HellColumn column_{};
+};
+
 constexpr unsigned SstvWidth = 320;
 const char* sstvName(unsigned vis);
 unsigned sstvWidth(unsigned vis);
 unsigned sstvHeight(unsigned vis);
 
-enum class SstvEvent { Started, StartedPartial, Row, MissingRow, Interrupted };
+enum class SstvEvent { Started, StartedPartial, Row, MissingRow, RepairedRow, Finished, Interrupted };
 constexpr int SstvNoMidFrame = -1;
 constexpr int SstvAutoMidFrame = -2;
+constexpr std::size_t SstvRepairSamples = 12000; // One line or paired rows at 12 kHz.
 // Row events borrow one interleaved RGB row for the duration of the callback.
 using SstvSink = void (*)(void* context, SstvEvent event, unsigned vis, unsigned row, const std::uint8_t* rgb);
+using ImageReadPcm = bool (*)(void* context, std::uint64_t start, std::size_t count, std::int16_t* pcm);
 
 class SstvStream {
 public:
-    SstvStream(int rate, SstvSink sink, void* context, int midFrameVis = SstvNoMidFrame, bool afc = true);
+    SstvStream(int rate, SstvSink sink, void* context, int midFrameVis = SstvNoMidFrame, bool afc = true,
+               bool repair = false);
     ~SstvStream();
     void push(const std::int16_t* samples, std::size_t count);
+    void skip(std::size_t samples);
+    void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                   bool (*cancel)(void*), void* context);
     void reset();
 private:
     struct Impl;
@@ -38,16 +71,20 @@ private:
 
 constexpr unsigned WefaxWidth = 576;
 constexpr unsigned WefaxMaxRows = 1200;
-enum class WefaxEvent { Started, Row, Finished, Phasing, Video };
+constexpr std::size_t WefaxRepairSamples = 12288;
+enum class WefaxEvent { AptStart, Started, Row, MissingRow, RepairedRow, Finished, Cropped, Phasing, Video };
 // Row events borrow WefaxWidth grayscale pixels until the callback returns.
 using WefaxSink = void (*)(void* context, WefaxEvent event, unsigned row, const std::uint8_t* pixels);
 
 class WefaxStream {
 public:
     WefaxStream(int rate, unsigned lpm, double slant, bool reversed, bool autoPhase,
-                WefaxSink sink, void* context);
+                WefaxSink sink, void* context, bool repair = false);
     ~WefaxStream();
     void push(const std::int16_t* samples, std::size_t count);
+    void skip(std::size_t samples);
+    void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                   bool (*cancel)(void*), void* context);
     void reset();
 private:
     struct Impl;

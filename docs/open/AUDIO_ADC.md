@@ -2,17 +2,17 @@
 
 ## Digitální příjem v hlavním firmwaru
 
-Po proměření [úpravy ADC1_MOD](HARDWARE.md) vyberte toto zapojení v nabídce univerzálního firmwaru, případně použijte pevný profil `adc1-n8r2` nebo `adc1-n16r8`. V nabídce **Digital audio** jsou spektrum, FT8, FT4, FT2, CW, RTTY, RTTY DWD, NAVTEX, PSK31/63/125, DTMF, SSTV a WEFAX. Kliknutí spustí nebo zastaví příjem. Stisk na 0,5 až 2 s přepíná poslechové umlčení. Delší podržení při zastaveném příjmu otevře nastavení. Při příjmu otáčením listujete výsledky a otáčením se stisknutým tlačítkem měníte hlasitost. Volba **Back** zavře panel. Nastavení panelu včetně CZ/EN zůstává v aktuálním běhu přijímače.
+Po proměření [úpravy ADC1_MOD](HARDWARE.md) vyberte toto zapojení v nabídce univerzálního firmwaru, případně použijte pevný profil `adc1-n8r2` nebo `adc1-n16r8`. V nabídce **Digital audio** jsou spektrum, FT8, FT4, FT2, CW, RTTY, RTTY DWD, NAVTEX, PSK31/63/125/250, DTMF, SSTV, WEFAX, WSPR, Feld Hell a Packet/APRS. Kliknutí spustí nebo zastaví příjem. Stisk na 0,5 až 2 s přepíná poslechové umlčení. Delší podržení při zastaveném příjmu otevře nastavení. Při příjmu otáčením listujete výsledky a otáčením se stisknutým tlačítkem měníte hlasitost. Volba **Back** zavře panel. Nastavení panelu včetně CZ/EN zůstává v aktuálním běhu přijímače.
 
 FT8, FT4 a FT2 hledají zprávy průběžně. **AUTO** používá dostupný UTC pro přiřazení výsledku ke slotu, **SIGNAL** vyhodnocuje zprávy podle signálu a **UTC** přijímá výsledky v okolí očekávaného začátku slotu. Bez UTC mohou **AUTO** a **SIGNAL** dekódovat po studeném startu. Při ztrátě nebo skoku UTC pokračuje záznam PCM a obrazový příjem. **FAST**, **NORMAL** a **DEEP** mění rozsah vyhledávání a počet korekcí chyb. **DEEP** také zkouší frekvenční korekci u některých nerozpoznaných zpráv. `DT~` se zobrazí při přiřazení k UTC slotu. `SNR~` je odhad pro pásmo 2500 Hz. Úroveň audia je ve dBFS a `limit` udává počet vzorků na hranici ADC.
 
-Pro krátkovlnný FT příjem nalaďte stanici v USB ještě před otevřením panelu. RTTY DWD používá 50 Bd a posun 450 Hz s nastavitelným mark tónem, polaritou a AFC.
+Pro krátkovlnný FT příjem nalaďte stanici v USB ještě před otevřením panelu. RTTY DWD používá 50 Bd a nastavitelný mark tón, polaritu a AFC. Volba **DWD zdvih** nastavuje 450 Hz pro krátkovlnný profil nebo 85 Hz pro dlouhovlnný profil. [Vysílací plán DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2)
 
-Digitální panel ukazuje stav signálu ještě před dokončením zprávy nebo snímku. Zelená označuje rozpoznanou synchronizaci FT, přijatá data, hlavičku SSTV VIS, opakované fázování WEFAX nebo pokračující obrazový signál. Žlutá označuje tón CW, nosnou v pásmu PSK nebo dvojici tónů FSK. Tyto žluté stavy pomáhají s naladěním. Jakmile důkaz o signálu zestárne nebo se změní příjem, panel se vrátí do hledání.
+Digitální panel ukazuje stav signálu ještě před dokončením zprávy nebo snímku. Zelená označuje rozpoznanou synchronizaci FT, přijatá data, hlavičku SSTV VIS, start APT, opakované fázování WEFAX nebo pokračující obrazový signál. Žlutá označuje tón CW, nosnou v pásmu PSK nebo dvojici tónů FSK. Tyto žluté stavy pomáhají s naladěním. Jakmile důkaz o signálu zestárne nebo se změní příjem, panel se vrátí do hledání.
 
-V nastavení **FT hloubka analýzy** je pro FT8, FT4 a FT2 volba **AUTO DEEP**. Příjem běží jako v režimu **NORMAL**. Při volné kapacitě zkouší dodatečnou korekci driftu u kandidátů se silnou synchronizací, kteří prvním průchodem neprošli. U platné zprávy může zpřesnit audio frekvenci z poslední synchronizační skupiny. Při výpadku PCM nebo nedostatku paměti pro historii zůstává k dispozici pokus ze živého spektra. Pro obnovení historie spusťte příjem znovu. Příchozí živý blok má před dodatečným pokusem přednost. `/digital.json` uvádí zvlášť dostupnost AUTO DEEP a PCM historie, počty pokusů a důvody přeskočení.
+V nastavení **FT hloubka analýzy** je pro FT8, FT4 a FT2 volba **AUTO DEEP**. Příjem běží jako v režimu **NORMAL**. Při volné kapacitě zkouší dodatečnou korekci časování a driftu u zpráv, které prvním průchodem neprošly. U platné zprávy může zpřesnit audio frekvenci z poslední synchronizační skupiny. Při výpadku PCM nebo nedostatku paměti pro historii zůstávají k dispozici pokusy ze živého spektra. Pro obnovení historie spusťte příjem znovu. Příchozí živý blok má před dodatečným pokusem přednost. `/digital.json` uvádí zvlášť dostupnost AUTO DEEP a PCM historie, počty pokusů a důvody přeskočení.
 
-Panel uchovává 20 posledních řádků. `/digital.tsv` exportuje historii a u FT také monotónní čas signálu `signal_mono_us`. Výsledek bez přiřazeného UTC slotu má `utc_epoch_us` rovno nule. `/spectrum.csv` exportuje poslední platné spektrum ve dBFS s časem středu FFT, příznakem platného UTC, indexem PCM vzorku a epochou příjmu. V nastavení panelu lze změnit paletu waterfallu, rychlost a dynamický rozsah. Text CW, RTTY, RTTY DWD a PSK se objevuje po blocích.
+Panel uchovává 20 posledních řádků. `/digital.tsv` exportuje historii, monotónní čas signálu FT nebo konce analyzovaného bloku u textu a odhad kvality `decode_quality` od 0 do 1 podle režimu. Hodnota `nan` znamená, že odhad není dostupný. Kvalita není kalibrovaný SNR. Výsledek bez přiřazeného UTC má `utc_epoch_us` rovno nule. `/spectrum.csv` exportuje poslední platné spektrum ve dBFS s časem středu FFT, příznakem platného UTC, indexem PCM vzorku a epochou příjmu. V nastavení panelu lze změnit paletu waterfallu, rychlost a dynamický rozsah. RTTY a RTTY DWD aktualizují text po půlsekundových blocích, PSK přibližně po sekundě. U Farnsworthova časování použijte u CW automatickou rychlost nebo nastavte rychlost jednotlivých znaků. [Časování Morse od ARRL](https://www.arrl.org/files/file/Technology/x9004008.pdf)
 
 Čítače **ADC**, **RF** a **DSP** ukazují mezery na vstupu, změny příjmu a bloky zahozené při vytížení dekodéru. `/digital.json` přidává ztráty překryvu textových oken, pozorované maximum obsazení fronty, časy úloh a rezervu zásobníků. Odhad frekvence ADC vychází z nejméně desetisekundových souvislých úseků. Sledujte počet měření a jejich rozpětí. Před prvním měřením je odhad `null`, po jediném měření je rozpětí `null`. WAV a dekodéry používají nominálních 12 kHz. Exporty používají stejné přihlášení jako nastavení rádia.
 
@@ -20,7 +20,25 @@ Je-li ztlumen poslech, profil během příjmu ponechává audio výstup Si4732 a
 
 ### NAVTEX
 
-V režimu **NAVTEX** přijímač zpracovává SITOR‑B při 100 Bd se zdvihem 170 Hz a využívá opakování znaků pro opravu chyb. Při ladění podle waterfallu je výchozí dvojice tónů 1585 a 1415 Hz. V nastavení digitálního panelu je možné upravit **NAVTEX mark** a **NAVTEX polarity**. **NAVTEX station** filtruje první písmeno hlavičky, **NAVTEX subject** druhé. Hodnota **All** propustí všechny stanice nebo typy. Příjem textu začne po platné skupině `ZCZC B1B2B3B4` a skončí skupinou `NNNN`. Text se průběžně zobrazuje v historii a exportuje přes `/digital.tsv`. Delší zprávy využívají stejnou průběžnou historii 20 řádků. [ITU‑R M.540](https://www.itu.int/rec/R-REC-M.540-2-199006-I/en)
+V režimu **NAVTEX** přijímač zpracovává SITOR‑B při 100 Bd se zdvihem 170 Hz a využívá opakování znaků pro opravu chyb. Při ladění podle waterfallu je výchozí dvojice tónů 1585 a 1415 Hz. Pro dodané WAV z WebSDR nastavte 1085 a 915 Hz. **NAVTEX station** filtruje první písmeno hlavičky, **NAVTEX subject** druhé. Hodnota **All** propustí všechny stanice nebo typy. Text se zobrazí po platné hlavičce `ZCZC B1B2B3B4`. Po skupině `NNNN` si přijímač pamatuje až osm dokončených zpráv a po dobu deseti minut potlačí jejich opakovaný příjem ve stejné relaci. Zprávy se sériovým číslem `00` se zobrazují vždy. Text se exportuje přes `/digital.tsv`. [ITU‑R M.540](https://www.itu.int/rec/R-REC-M.540-2-199006-I/en) · [Referenční nahrávky](https://fractaldoctor.github.io/PhosphorTEX/tests.html)
+
+### WSPR
+
+Nalaďte WSPR v USB a soustřeďte signály do audio pásma přibližně 1400–1600 Hz. Panel ukazuje průběh sběru a může při silném signálu zobrazit synchronizaci během přenosu. WSPR průběžně dekóduje celé dvouminutové relace. **AUTO** přiřadí UTC slot, pokud má přijímač platné hodiny a začátek signálu odpovídá očekávanému času. **SIGNAL** používá relativní čas příjmu. **UTC** zobrazí pouze výsledky s přiřazeným slotem.
+
+Výsledek obsahuje značku, lokátor a výkon dBm podle typu zprávy. Složená značka může přijít bez lokátoru. Zpráva s hashovanou značkou ukáže hodnotu v podobě `<#0215>`. TSV přidává odhad driftu v Hz za rámec, skóre synchronizace a důvěru dekódování. [Protokol WSPR](https://wsjtx.github.io/wsjtx/guide-full.html#WSPR_PROTOCOL)
+
+### Feld Hell a PSK250
+
+Pro **Feld Hell** nastavte ve volbě **Ton Feld Hell** střed audio signálu. Výchozí hodnota je 1000 Hz. Čtěte text v dvojitém rastru během příjmu. Zelený stav **Casovani Hell** označuje rozpoznané časování pulzů. Posledních 304 sloupců lze stáhnout z `/hell.bmp` během příjmu i po zastavení. [Feld Hell ve Fldigi](https://www.w1hkj.org/FldigiHelp/feld_hell_page.html)
+
+**PSK250** přijímá BPSK při 250 Bd. Střed nastavíte stejnou volbou **PSK tone** jako pro ostatní rychlosti PSK. Text se zobrazuje v historii a exportuje přes `/digital.tsv`. PSK250R a QPSK250 jsou samostatné protokoly. [Režimy PSK ve Fldigi](https://www.w1hkj.org/FldigiHelp/mode_table_page.html)
+
+### Packet/APRS
+
+Zvolte **Packet/APRS** pro Bell 202 při 1 200 Bd s tóny 1 200 a 2 200 Hz. Zelená indikace potvrzuje rozpoznanou synchronizační sekvenci. Rámec se zobrazí po ověření AX.25 FCS. Posledních osm rámců v plné délce je k dispozici přes `/packets.tsv`. Export uvádí relativní čas od startu přijímače a při platných hodinách také UTC.
+
+Si4732 přijímá FM v rozsahu 64–108 MHz. Pro běžné APRS v pásmu 144 MHz potřebujete audio z externího přijímače přivedené do ověřeného vstupu ADC1_MOD. Přenos tónů přes jednotlivé audio filtry přijímače čeká na zkoušku na zařízení. [Parametry Si4732](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/data-shorts/Si4732-A10-short.pdf#page=1)
 
 ### Záznam audia během příjmu
 
@@ -30,13 +48,17 @@ Spusťte některý režim v **Digital audio**, včetně samotného spektra. Na w
 
 Po naladění SSTV signálu otevřete **Digital audio → SSTV** a kliknutím spusťte příjem. Podle platné hlavičky VIS přijímač zvolí **Robot 36/72, Martin M1/M2, Scottie S1/S2 nebo PD120/180/290**. V **SSTV without VIS** zvolte **AUTO** nebo známý formát pro příjem uprostřed obrázku. Takový snímek začíná prvním rozpoznaným řádkem a je označený jako částečný. **SSTV AFC** ovládá průběžnou frekvenční korekci. Po krátké ztrátě synchronizace se přijímač pokusí navázat. Chybějící řádky mezi zachycenými částmi zůstanou černé a panel zobrazí jejich počet.
 
-Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení k webu rádia. Plný BMP má 320 × 240 u Robot, 320 × 256 u Martin a Scottie, 640 × 496 u PD120/180 a 800 × 616 u PD290. Při nedostatku souvislé PSRAM se PD ukládá v šířce 320 pixelů se stejnou výškou. Částečný export má v názvu `partial`. Poslední export zůstává k dispozici i při příjmu nového snímku. [Časování a kódy VIS](https://www.classicsstv.com/downloads/daytonpaper.pdf)
+Volba **SSTV row repair → AUTO DEEP** může obnovit řádek, pokud přijímač zachytil obrazové tóny a krátce ztratil synchronizaci. Příjem dalších řádků má přednost. Při nedostatku paměti pokračuje běžný příjem. Panel uvádí chybějící řádky a u doplněného obrazu počet oprav.
+
+Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení k webu rádia. Plný BMP má 320 × 240 u Robot, 320 × 256 u Martin a Scottie, 640 × 496 u PD120/180 a 800 × 616 u PD290. Při nedostatku souvislé PSRAM se PD ukládá v šířce 320 pixelů se stejnou výškou. Částečný export má v názvu `partial`. Opravené řádky jsou uvedené v hlavičce `X-Image-Repaired-Rows`. Poslední snímek lze stahovat i během dalšího příjmu. Souběžný požadavek na tentýž export hlásí obsazeno. [Časování a kódy VIS](https://www.classicsstv.com/downloads/daytonpaper.pdf)
 
 ### WEFAX
 
 Nalaďte fax v USB tak, aby střed obrazového pásma ležel okolo 1 900 Hz, a otevřete **Digital audio → WEFAX**. Výchozí režim je 120 řádků za minutu a automatický začátek podle fázovacích impulsů. V nastavení panelu lze vybrat 60, 90, 100, 120, 180 nebo 240 LPM, ruční začátek, obrácenou polaritu i korekci sklonu v desetinách pixelu na řádek. Výstupní rastr 576 pixelů na řádek je velikost uloženého vzorkování obrazu.
 
-Po kliknutí se příjem spustí. Náhled sleduje nejnovější část snímku. Druhým kliknutím potvrďte konec a stáhněte BMP na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Příjem se ukončí také při rozpoznání koncové sekvence APT 450 Hz nebo na 1 200 řádcích. Po přerušení se už uložené řádky exportují jako `partial`. [Referenční tóny a rychlosti WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
+Po kliknutí se příjem spustí. Panel může zobrazit start APT ještě před potvrzením fázování. Pro vysílání zachycené uprostřed zvolte ruční začátek. Náhled sleduje nejnovější část snímku. Volba **Oprava řádků WEFAX → AUTO DEEP** může obnovit chybějící řádek, pokud jeho zvuk ještě zůstal v historii.
+
+Druhým kliknutím příjem ukončíte a BMP stáhnete na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Automatický příjem ukončí potvrzená koncová sekvence APT 450 Hz. Ruční začátek, ruční ukončení a přerušení se exportují jako `partial`. Při dosažení 1 200 řádků panel zobrazí limit řádků a BMP se označí jako oříznuté a částečné. [Referenční tóny a rychlosti WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
 
 ## Samostatný měřicí firmware
 

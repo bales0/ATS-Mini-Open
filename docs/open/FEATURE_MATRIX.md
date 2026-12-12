@@ -32,9 +32,9 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | ADC2 STOCK audio | `planned`, P0 | ESP-IDF oneshot. Měřit časy a dropout, nejprve bez Wi‑Fi. | Obě, volitelný GPIO11 |
 | FT8 a FT4 | `implemented-unverified`, P0 | Průběžný příjem, AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP. Zopakovat starší host regresi a změřit citlivost, CPU a mezery při příjmu bez času. | Obě s ADC1_MOD |
 | WAV a JSON z hlavního firmwaru | `implemented-unverified`, P0 | Volitelný záznam 1 až 15 s z běžícího dekodéru. Ověřit CRC, skutečný vzorkovací kmitočet, přerušení a souběh s Wi-Fi. | Obě s ADC1_MOD |
-| CW | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | Automatický a ruční tón a WPM. Ověřeno na 17 a 32 WPM. | Obě s ADC1_MOD |
-| RTTY | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | FSK/ITA2, mark, shift, rychlost, inverze a AFC. | Obě s ADC1_MOD |
-| PSK31 | `verified` na syntetickém WAV včetně překryvu, `implemented-unverified` na zařízení, P0 | DBPSK/Varicode s časováním a korekcí konstantního offsetu. | Obě s ADC1_MOD |
+| CW | `verified` na PC, `implemented-unverified` na zařízení, P0 | Automatický a ruční tón a WPM. Syntetické klipy 5–40 WPM a výřezy W1AW s přepisy. | Obě s ADC1_MOD |
+| RTTY | `verified` na PC, `implemented-unverified` na zařízení, P0 | Průběžný FSK/ITA2, mark, shift, rychlost, inverze, AFC a stav číslic mezi bloky. | Obě s ADC1_MOD |
+| PSK31 | `verified` na PC, `implemented-unverified` na zařízení, P0 | DBPSK/Varicode s časováním a průběžnou korekcí malého posunu nosné. | Obě s ADC1_MOD |
 | Audio FFT a digitální waterfall na displeji | `implemented-unverified` na zařízení, P0 | Živá úroveň dBFS, nastavitelná historie, značka výsledku, počty chyb a export spektra CSV. Porovnat s host FFT. | Obě s ADC1_MOD |
 | CZ/EN digitální panel, identifikace HW a export výsledků | `implemented-unverified` na zařízení, P0 | CZ/EN panelu, označení ADC1_MOD, historie a export TSV po přihlášení. | Obě s ADC1_MOD |
 | Výběr STOCK / ADC1_MOD | `implemented-unverified` na zařízení, P1 | Volba zapojení po restartu, výchozí STOCK, oddělené kalibrace. | Obě V4/V4B |
@@ -42,18 +42,21 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | ETM/ETM+, RF bandscope se sweepem, historie a RF auto-optimize | `planned`, P1 | Si4732 seek/RSQ. Změřit dwell a návrat na původní VFO. | Obě |
 | Současné širokopásmové RF I/Q spektrum | `unsupported` | Si4732 nenabízí potřebný širokopásmový I/Q výstup. | Vyžadovalo by jiný HW |
 | SAM, externí konvertory a Lo-offset | `planned`, P1 | SAM podmíněno doloženou metodou. Konvertor se testuje s externím LO. | Obě |
-| WSPR | `verified` na PC pro externí wsprd a omezený prototyp Type 1. Nativní přijímač `planned`, P1 | Na místním WAV prototyp souhlasí v 6 z 9 položek nezávislého výpisu a po časovém posunu v 7 z 9. [Reprodukce R0](DSP_REFERENCE.md#reprodukce-baseline-r0) | PC |
-| NAVTEX | `verified` referenční WAV ve stávajícím PC dekodéru, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, průběžná historie a TSV, nastavitelná polarita, filtry stanice a typu. | Obě s ADC1_MOD |
-| RTTY DWD | `verified` na syntetickém WAV, `implemented-unverified` na zařízení, P1 | Profil 50 Bd a 450 Hz s testem polarity a posunu nosné. | Obě s ADC1_MOD |
-| SSTV | `verified` na PC pro devět formátů, `implemented-unverified` na zařízení, P1 | Ruční výběr pro příjem bez VIS, navázání po výpadku, částečný BMP a užší export PD při nedostatku PSRAM. | Obě s ADC1_MOD |
-| WEFAX | `verified` na WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, ruční a automatický začátek podle fázování, polarita, sklon, náhled a BMP. Konec ručně, podle APT 450 Hz nebo po 1 200 řádcích. | Obě s ADC1_MOD |
+| WSPR | `verified` nativní DSP na PC, `implemented-unverified` na zařízení, P1 | Dvouminutový WSPR, příjem bez hodin, drift, běžné a složené značky, zobrazení přijaté hodnoty hashe. Volitelný UTC slot a export TSV. [Měření R6](../../HANDOFF.md#r6-nativní-wspr) | Obě s ADC1_MOD |
+| Packet/APRS | `verified` nativní DSP na PC, `implemented-unverified` na zařízení, P1 | Bell 202 při 1 200 Bd, indikace synchronizace, rámce AX.25 s platným FCS, export do TSV. [Měření R7b](../../HANDOFF.md#r7b-packetaprs-1200) | Obě s ADC1_MOD |
+| NAVTEX | `verified` přehrání referenčních WAV na PC, `implemented-unverified` na zařízení, P1 | SITOR‑B/CCIR 476, měkké hodnocení opakovaných znaků, filtry stanice a typu a potlačení nedávno dokončených zpráv. | Obě s ADC1_MOD |
+| RTTY DWD | `verified` na předlohách obou zdvihů a částečně na anténních WAV, `implemented-unverified` na zařízení, P1 | 50 Bd, volba 85 nebo 450 Hz, polarita a AFC. | Obě s ADC1_MOD |
+| SSTV | `verified` na PC pro devět formátů, `implemented-unverified` na zařízení, P1 | Příjem bez VIS, navázání po výpadku, segmentová oprava řádků v AUTO DEEP, částečný BMP a užší export PD při nedostatku PSRAM. | Obě s ADC1_MOD |
+| WEFAX | `verified` na WAV a v průběžném DSP na PC, `implemented-unverified` na zařízení, P1 | Volitelné LPM, indikace APT a fázování, ruční začátek, polarita, sklon, náhled a BMP. AUTO DEEP obnovuje dostupné řádky z historie. Rozlišuje konec APT 450 Hz, částečný příjem a ořez po 1 200 řádcích. | Obě s ADC1_MOD |
 | Včasný indikátor příjmu | `verified` v host testu FT synchronizace, `implemented-unverified` na zařízení | Rozpoznaná synchronizace, fázování, hlavička VIS a obrazové řádky. U textových režimů také pomocné tónové indikátory. | Obě s ADC1_MOD |
 | FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
-| FT8/4/2 AUTO DEEP | `verified` hostitelský DSP, `implemented-unverified` plánování a historie na přijímači | Pokusy ze spektrálních dat a volitelné zpřesnění audio frekvence z konce rámce. Změřit přínos v živém RF, latenci a souběh se záznamem a Wi-Fi. | Obě s ADC1_MOD |
+| FT8/4/2 AUTO DEEP | `verified` hostitelský DSP, `implemented-unverified` provoz na přijímači | Oprava časové fáze a driftu ze spektrálních dat, volitelné zpřesnění audio frekvence z konce rámce. Párované výsledky R2 jsou v předání. Změřit přínos v živém RF, latenci a souběh se záznamem a Wi-Fi. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
 | SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
 | PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
-| Pokročilé audio DSP, Hell, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
+| PSK250 | `verified` hostitelský DSP, `implemented-unverified` na zařízení, P1 | BPSK při 250 Bd, Varicode, korekce nosné a výstup TSV. | Obě s ADC1_MOD |
+| Feld Hell | `verified` rastr na WAV, `implemented-unverified` na zařízení, P1 | Průběžný dvojitý rastr, indikace časování a export BMP. | Obě s ADC1_MOD |
+| Pokročilé audio DSP, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
 | Internetové rádio, Local FM, další audio výstupy | `planned`, P2 | Volitelné. Test kodeků, runtime paměti, emisí a obnovy. | Podmíněně |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
 
@@ -65,22 +68,20 @@ U všech implementovaných režimů níže je zdroj `implemented-unverified` pro
 | --- | --- |
 | Spectrum a waterfall | `verified` referenční PC FFT. Souběh spektra s výpadkem dekodéru čeká na HW. |
 | FT8, FT4, FT2 | `verified` přehrání period a přeplněných ukázek. FT4 krátké klipy vyžadují koncové ticho. FT2 má referenční text a frekvenci. |
-| CW, RTTY, RTTY DWD, NAVTEX | `verified` shoda s výsledky předchozí etapy při stejných výřezech. Chybí přesná chybovost textu z anténních záznamů. |
-| PSK31, PSK63, PSK125 | `verified` host přehrání. PSK125 vyžaduje u krátké předlohy koncové ticho pro průběžný výsledek. |
+| CW, RTTY, RTTY DWD, NAVTEX | `verified` host přehrání na známých textech a vybraných anténních nahrávkách. Dlouhovlnný profil DWD prošel na známé předloze a dostupná anténní ukázka má částečný výsledek. |
+| PSK31, PSK63, PSK125 | `verified` host přehrání všech tří referenčních textů do konce ukázky. |
 | DTMF | `verified` obě referenční sekvence a změna velikosti bloků. |
-| SSTV Robot 36, Martin M1/M2, Scottie S1/S2 | `verified` raster všech pěti formátů. U vybraných předloh chybí řádky. |
+| SSTV Robot 36, Martin M1/M2, Scottie S1/S2 | `verified` úplný rastr všech pěti čistých referenčních předloh na PC. |
 | SSTV Robot 72 a PD120/180/290 | `verified` na místních testovacích kartách. PD120/180 ověřeny také ze záznamů ISS. |
-| WEFAX | `verified` přehrání testovací karty. U úplné mapy chybí potvrzený začátek fázování. |
-| WSPR a další plánované režimy | `planned` v přijímači. |
+| WEFAX | `verified` přehrání testovací karty, dvou map NOAA a kalibračních předloh 60/90/120/240 LPM. Mapa Surface byla zpracována s ručním začátkem. |
+| WSPR, Feld Hell, PSK250 a Packet/APRS | `verified` přehrání referenčních nebo syntetických vstupů na PC. |
 
 ## Zbývající dekodéry
 
 | Režim | Rozsah pro příští ověření |
 | --- | --- |
-| WSPR | `planned` nativně. Základ je úzkopásmová komplexní historie, vyhledání časové a frekvenční synchronizace a konvoluční FEC s validací obsahu. Při 375 komplexních vzorcích za sekundu zabere 120 s s 16bitovým I/Q 180 000 B. Ověřit filtr pro užitečné pásmo, drift, počty shod vůči samostatnému `wsprd` a latenci na N8R2. [Parametry WSPR](https://www.arrl.org/wspr) |
-| Hell, MFSK/Olivia, DominoEX, MT63 | `planned`. Každý režim potřebuje vlastní synchronizaci, referenční modulátor a měření chyb při rušení. |
+| MFSK/Olivia, DominoEX, MT63 | `planned`. Každý režim potřebuje vlastní synchronizaci, referenční modulátor a měření chyb při rušení. |
 | JS8, JT65/JT9, FST4/FST4W, JTTY a rychlejší PSK | `planned`. Nejprve ověřit konkrétní variantu rámce, dostupný referenční WAV a vlastní kódování; společný frontend může sdílet PCM. |
-| Packet/APRS | `planned` pro 1200 Bd AFSK. Potřebuje průběžné časování Bell 202, rámce AX.25 a ověřené FCS. |
 
 ## Funkční reference
 

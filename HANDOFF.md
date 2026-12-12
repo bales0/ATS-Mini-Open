@@ -8,9 +8,9 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 | ADC1_MOD | `implemented-unverified` na zařízení. Přijímací profily `adc1-n8r2` a `adc1-n16r8` přidávají průběžný ADC1 DMA na GPIO4, poslechovou politiku a kalibrovaný ADC2 vstup baterie na GPIO12. Samostatná měřicí verze používá FM a Wi‑Fi AP. |
 | USB záznam ADC1 do WAV | `verified` převod na PC, dekódování z přeneseného referenčního signálu a plánování FT na PC. Oba obrazy sestaveny. `implemented-unverified` sběr a USB na zařízení. [Postup záznamu](docs/open/AUDIO_ADC.md#záznam-wav-přes-usb) |
 | Host testy | `verified`. Čtyři sady upstream parserů a dva testy host FFT. |
-| Dekodéry z WAV | `verified` na PC v rozsahu uvedených zkoušek. FT8, FT4, FT2, CW, RTTY, RTTY DWD, PSK31/63/125, NAVTEX, SSTV, WEFAX, DTMF a WSPR přes `wsprd`. |
+| Dekodéry z WAV | `verified` na PC v rozsahu uvedených zkoušek. FT8, FT4, FT2, CW, RTTY, RTTY DWD, PSK31/63/125/250, NAVTEX, SSTV, WEFAX, DTMF, WSPR, Feld Hell a Packet/APRS. |
 | Provozní RF a ADC zkoušky | `blocked`. Vyžadují fyzický V4/V4B, ověření měřicích bodů, zátěže, biasu a obou poslechových větví. |
-| Univerzální firmware V4/V4B | `implemented-unverified` na zařízení. `universal-n8r2` a `universal-n16r8` mají volbu STOCK / ADC1_MOD v **Settings → HW wiring**. Volba nabývá účinku po restartu. Digitální panel v ADC1_MOD zahrnuje FT2, RTTY DWD, NAVTEX, SSTV a WEFAX. VS Code nabízí univerzální sestavení jako výchozí. [Volba zapojení](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru) |
+| Univerzální firmware V4/V4B | `implemented-unverified` na zařízení. `universal-n8r2` a `universal-n16r8` mají volbu STOCK / ADC1_MOD v **Settings → HW wiring**. Volba nabývá účinku po restartu. Digitální panel v ADC1_MOD zahrnuje FT2, RTTY DWD, NAVTEX, SSTV, WEFAX a WSPR. VS Code nabízí univerzální sestavení jako výchozí. [Volba zapojení](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru) |
 | PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
 | Digitální příjem v ADC1_MOD | `implemented-unverified`. FT8/4/2 průběžně, volba AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP, PSK63/125, DTMF, záznam WAV+JSON při příjmu a rozšířené SSTV včetně částečného BMP. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
 
@@ -72,6 +72,152 @@ Základ je `c5b13ceebdfd5532c24777c9e433f5f6fdfce9b5`. Digitální panel rozsví
 
 Lokální protokoly, ověřené obrazy, rastry a diff jsou v ignorované složce `build/digital-signal-c5b13ce/`.
 
+## R7b Packet/APRS 1200
+
+Základem je stav R7a nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream `esp32-si4732/ats-mini` zůstává připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Packet/APRS používá stávající audio ADC1_MOD na V4/V4B.
+
+- `verified` hostitelské dekódování Bell 202 a AX.25. Dva rámce sdílející jeden příznak HDLC byly přijaty samostatně. Chybný FCS, chybějící koncový příznak, abort a rámec přerušený mezerou vyšly bez vadného výsledku. Přehrání `--suite packet` pokrývá sedm případů při pěti velikostech bloků. Doplňkové syntetické zkoušky zachovaly text v rozsahu 8–48 kHz na krajních vzorkovacích frekvencích, při taktu 1 175 a 1 225 Bd, rozdílu úrovní tónů ±12 dB s šumem a posunu tónů ±70 Hz s šumem. Úplný 256bajtový informační obsah se přijal. [AX.25 v2.2](https://tapr.org/pdf/AX25.2.2.pdf)
+- `verified` na veřejné ukázce BARTG Packet1200. Po převodu na mono PCM16 12 kHz přijata jedna 22bajtová zpráva `NOCALL>CQ:hello\x0D` s platným FCS. Zdrojový SHA-256 je `63e506180396f9bd61905912d818a7249920fe1421bb8ac5b10c883abb1c77bb`. [Ukázka BARTG](https://bartg.org.uk/mode-samples/)
+- `verified` na druhé veřejné zvukové ukázce Signal Identification Wiki. Po převodu na 12 kHz dekodér přijal 13 rámců s platným FCS. Referenční počet rámců pro tuto nahrávku není uveden. Při syntetickém přehrání po 40ms blocích se první synchronizace objevila v čase 80 ms. První rámec dokončil dekodér přibližně v čase 492 ms. [Ukázka Signal Identification Wiki](https://www.sigidwiki.com/wiki/Automatic_Packet_Reporting_System_%28APRS%29)
+- `verified` také nad zkušebními WAV projektu gr-APRS. V `aprs.wav` a `aprs_random.wav` dekodér přijal 82 a 69 rámců s platným FCS po převodu na 12 kHz. Jde o výsledek přehrání. Úplný referenční výpis obou souborů není k dispozici. [Zkušební WAV gr-APRS](https://github.com/handiko/gr-APRS/tree/master/WAV)
+- `implemented-unverified` na přijímači. Panel ukazuje synchronizaci HDLC před výsledkem. Po ověření FCS zobrazí rámec a uchová až osm úplných výsledků pro `/packets.tsv`. Hardwarová přejímka zahrnuje odezvu indikace, příjem při souběhu s Wi‑Fi a průchod tónů přes FM, AM a SSB audio filtry. Si4732 má FM rozsah 64–108 MHz. Pro 144 MHz je potřeba externí přijímač. [Plán zkoušek](docs/open/TEST_PLAN.md) · [Parametry Si4732](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/data-shorts/Si4732-A10-short.pdf#page=1)
+- `verified` regresní shoda s R7a. Prošlo 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, 109 přehrání ostatních režimů, zkoušky WSPR, PSK250 a Feld Hell, čtyři parserové testy, dva host testy audio FFT a manifest se 789 rozbalenými WAV.
+- `verified` laboratorní zkouška audio filtrů na PC. Oba známé rámce prošly po aplikaci horní propusti 300 Hz a dolní propusti 1 800, 2 300 nebo 2 700 Hz. Oba prošly také samostatnou FM deemfází 50 µs. Maximální 328bajtový rámec s osmi digipeatery prošel a neplatná značka s korektním FCS byla odmítnuta. Třicet sekund bílého šumu a třicet sekund nepřerušovaných tónů nedalo žádný rámec.
+- `verified` standardní `pio run --jobs 8` pro oba univerzální profily a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, interní kontrolní součty a rozložení obrazů včetně bootloaderu a tabulky oddílů. Univerzální profily mají generaci OTA 130, STOCK generaci 1.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 944 707 B | 1 992 896 B | 77 212 B | `52d0b8f83264cbe616b1aacf7da71c7ad1862f2b78318d9a8a95c8148521936c` |
+| `universal-n16r8` | 1 946 947 B | 1 995 136 B | 77 608 B | `2a0379a2f5e598503821d9f20cb4824782229515ae59c5ffcc22734fecfa89c6` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `d24f5e3178975d339aafccf3db2fcb0c7eb82a01537fe3efaffb7c85644f6d37` |
+
+Měření, firmware a obnovovací diff jsou v `build/r7b-a6e0bce9/`. Hardware `NOT RUN`.
+
+## R7a Feld Hell a PSK250
+
+Základem byl pracovní strom R6 nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream `esp32-si4732/ats-mini` je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Oba režimy používají stávající vstup ADC1_MOD na V4/V4B.
+
+- `verified` Feld Hell na PC. Výsledný rastr má dva pruhy po 14 řádcích a 17,5 sloupce za sekundu. Známá 1 666pixelová předloha souhlasila bez chyb v pěti variantách, které zahrnují rozladění +45 Hz s přidaným šumem, změnu taktu ±1 500 ppm a nativní 8kHz vstup. Bloky 383, 1 500 a 4 096 vzorků se shodují. Dvě veřejné předlohy daly čitelné rastry o 192 a 349 sloupcích při 750 Hz a 1 310 Hz. V šestnáctisekundových kontrolách s nosnou a bílým šumem se indikace synchronizace neobjevila. [ÖVSV](https://wiki.oevsv.at/wiki/Hellschreiber) · [BARTG](https://bartg.org.uk/mode-samples/)
+- `verified` PSK250 na PC. Známou PSK125 předlohu jsme převedli na dvojnásobný symbolový takt a stejnou nosnou 1 kHz. PSK250 přečetl všech 62 znaků i při rozladění nastaveného tónu o ±85 Hz. Obsazené pásmo s 99 % měřeného výkonu vyšlo 185 Hz u PSK125 a 369 Hz u odvozeného PSK250. Druhá nezávislá nahrávka BARTG obsahovala čitelný meteorologický text při nastavení 1 400 Hz. Úplný referenční přepis BARTG není k dispozici. [BARTG](https://bartg.org.uk/mode-samples/) · [Tabulka režimů Fldigi](https://www.w1hkj.org/FldigiHelp/mode_table_page.html)
+- `implemented-unverified` firmware. PSK250 používá stávající historii a TSV. Feld Hell zobrazuje průběžný dvojitý rastr, indikuje časování a přes `/hell.bmp` exportuje posledních 304 sloupců. Po přerušení se obnoví časování a do rastru se vloží oddělovač. Hardwarová přejímka zahrnuje odezvu displeje, BMP při souběhu s příjmem a odolnost proti rušení. [Plán zkoušek](docs/open/TEST_PLAN.md)
+- `verified` shoda s R6 u 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, 109 přehrání ostatních režimů a pěti případů WSPR. Prošly čtyři parserové testy, dva host testy audio FFT a manifest se 789 rozbalenými WAV. Existující přehrávací program reprodukuje přejímku volbou `--suite r7a`.
+- `verified` standardní `pio run --jobs 8` obou profilů a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, interní kontrolní součty, generace OTA 130 a rozložení obrazů. STOCK má generaci OTA 1 a shodnou tabulku oddílů.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 937 299 B | 1 985 040 B | 76 964 B | `e20ce5b06490bb6ebdcfe988b29ed801c71ab8f0c36b107162fb20a28010de9f` |
+| `universal-n16r8` | 1 939 539 B | 1 987 280 B | 77 360 B | `df4b140d409b8f6a2c3d1c4f0405c42b4bfc95512a8e81b749b9dbe96aa8fad2` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `ddeb893905d24221e66830b67c583dd19ac80cee2a1203100e1935578186237d` |
+
+Měření, rastry, firmware a diff jsou v `build/r7a-a6e0bce9/`. Hardware `NOT RUN`.
+
+## R6 Nativní WSPR
+
+Základem byl pracovní strom R5 nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream `esp32-si4732/ats-mini` je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Příjem používá stávající ADC1_MOD na V4/V4B. Původní experiment zůstává reprodukovatelný v `tests/host/wspr_prototype.py`.
+
+- `verified` nativní DSP na PC. Na `150426_0918.wav` souhlasilo 6 z 9 zpráv s referenčním WSJT‑X. Posun začátku o 4,7 s umožnil přečíst 7 z 9. Přehrání dvou navazujících záznamů bez resetu dalo 13 zpráv, šest v první relaci a sedm ve druhé. Po hranici epochy se načetl druhý celý vstup a z neúplné první relace nevznikla žádná zpráva. [Referenční WAV](https://github.com/WSJTX/wsjtx/blob/v3.0.2/samples/WSPR/150426_0918.wav) · [Nezávislý výpis](https://using.tech/posts/wspr-spread/)
+- `verified` druhý referenční vstup z KiwiSDR. Po převodu na mono PCM16 12 kHz a posunu audio pásma o 750 Hz souhlasilo 7 z 11 zpráv s WSJT‑X, včetně hashované zprávy podle lokátoru a výkonu. Nativní výstup zobrazil přijatý hash `<#0215>`. Soubor neobsahoval ověřený UTC čas. Datum v názvu kopie použil pouze referenční nástroj. [Nahrávka KiwiSDR](https://distro.kiwisdr.com/samples/WSPR.test.au)
+- `verified` syntetické přehrání s 12, 24 a 48 kHz, s driftem −2,93 a +5,86 Hz za rámec a s nastaveným SNR −24 dB v jednom vzorku bílého šumu. Změna vzorkovacího taktu referenčního vstupu o ±100 a ±1 000 ppm zachovala šest zpráv. Zkoušky proti WSJT‑X pokryly složenou značku s předponou i příponou a šestiznakový lokátor s hashem. Přijatý hash je dostupný jako hodnota, překlad na značku je `planned`. Čtyři nezávislé 120s úseky bílého šumu a kontrolní nosná nedaly žádnou zprávu ani indikaci synchronizace. [Protokol WSPR](https://wsjtx.github.io/wsjtx/guide-full.html#WSPR_PROTOCOL)
+- `verified` indikace DSP na PC. Na dvojici referenčních relací se první synchronizace objevila v čase 50,880 s, první zpráva v 115,904 s a žádný čekající začátek nevypršel. Detekce běží nad 433 920 B spektrální historie a kompaktní pracovní pamětí. `implemented-unverified` provoz na obou přijímačích. Na zařízení zbývá ověřit UTC, dobu zpracování při 80/160/240 MHz, výpadky se zapnutou Wi‑Fi a rezervu PSRAM. [Provozní přejímka](docs/open/TEST_PLAN.md) · [Rozpočet paměti](docs/open/MEMORY_BUDGET.md)
+- `verified` shoda s R5 u 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, tří sad FT diagnostiky, 109 přehrání ostatních režimů a tří zkoušek WEFAX APT. Prošly čtyři parserové testy, dva host testy audio FFT, manifest s 789 rozbalenými WAV a kontrola prek v oddělené pracovní kopii.
+- `verified` standardní `pio run --jobs 8` obou profilů a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, kontrolní součty, interní SHA‑256, generace OTA 130 a rozložení obrazů. STOCK má generaci OTA 1 a shodnou tabulku oddílů.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 931 763 B | 1 979 232 B | 74 812 B | `1546c0c0299206ce01220d1b94c74c63de245fcd638cce65991d4a360f2aa732` |
+| `universal-n16r8` | 1 934 019 B | 1 981 488 B | 75 192 B | `643e11bd432eeb932c631e7346390aa8ca5b28a5d2b8df75eb1c9e9da83b2a62` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `171a6c981ac1d93d0eaab67d31d8be5e10d84bf59b85e3322224c02d0bb5772a` |
+
+Lokální měření a obrazy jsou v ignorované složce `build/r6-a6e0bce9/`. Základní reprodukce používá `tests/host/radio_replay.py --suite wspr --decoder <hostitelský dekodér> --out <výstup>`. Hardware `NOT RUN`.
+
+## R5 Textové dekodéry
+
+Základem byl pracovní strom R4 nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream `esp32-si4732/ats-mini` je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Firmware nadále zpracovává 12kHz PCM ze stávajícího ADC1_MOD.
+
+- `verified` RTTY na PC. Stav ITA2 zachovává číslice a rozpracovaný rámec mezi bloky. Známé předlohy při 45,45/50/75 Bd, s obrácenou polaritou a s driftem prošly beze změny textu. Na 14,086MHz anténním záznamu je čitelná celá referenční věta testu W6IWI. Při vložené hranici epochy se oba známé úseky přečetly samostatně. Na 7086kHz nahrávce není nezávislý úplný přepis. Přímý PCM rozpočet fronty RTTY klesl z 336 000 na 24 000 B.
+- `verified` DWD na předlohách 50 Bd se zdvihem 85/450 Hz. Pro dodané WAV byly zjištěny tóny 1315/1400 a 1130/1580 Hz. Krátkovlnná nahrávka dala seznam tří frekvencí DDK9 včetně 10100,8 kHz. Dlouhovlnná nahrávka zůstala částečně čitelná bez nezávislého přepisu celého záznamu. [Vysílací plán DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2)
+- `verified` PSK31/63/125 na PC po 62 z 62 znacích ve známých WAV. R4 při průběžném přehrání emitoval 48/32/0 znaků. První okno PSK má 1,44 s a další výsledek připadá na krok 0,96 s. Dvojice PCM bufferů klesla na 115 200 B. Výsledky na 383 a 3 840 vzorcích byly totožné.
+- `verified` CW na syntetických 5, 12, 20 a 40 WPM, včetně delších mezer při 12 WPM. U syntetického 40 WPM klesl počet editací z 12 na 0. U prvních 80 s záznamů W1AW s ruční volbou tónu 750 Hz a AUTO WPM měl přečtený prefix bez mezer po jedné editaci na 28, 113 a 247 znaků při 5, 20 a 40 WPM. U 5 WPM zůstaly chyby v oddělení slov. [Předlohy CW](https://www.arrl.org/code-practice-files) · [Časování Farnsworth](https://www.arrl.org/files/file/Technology/x9004008.pdf)
+- `verified` NAVTEX s referenčními tóny 1085/915 Hz. Přehrání obou celých nahrávek dalo 5 hlaviček stanice S a 9 hlaviček stanice P, z toho 2 a 8 rozpoznaných ukončení `NNNN`. Zkoušky zahrnuly poškozené kopie znaků a krátké záznamy. Firmware omezuje opakování dokončených zpráv podle identifikátoru, sériové číslo 00 prochází vždy. `implemented-unverified` pro filtrování v přijímači a chování při výpadcích RF. [Referenční nahrávky a hlavičky](https://fractaldoctor.github.io/PhosphorTEX/tests.html) · [ITU‑R M.625](https://www.itu.int/dms_pubrec/itu-r/rec/m/R-REC-M.625-4-201203-I%21%21PDF-E.pdf#page=19)
+- `verified` DTMF s úplnými sekvencemi z obou WAV. Při krátkých pulzech zůstal výstup prázdný. Při nadměrném druhém harmonickém R4 přijal tři klávesy a R5 žádnou. Na třech 30sekundových kontrolách s tichem, nosnou a bílým šumem žádný textový režim nic nevydal. Delší zkouška řečových falešných detekcí je `planned`.
+
+- `verified` shoda s R4 u 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, tří sad FT diagnostiky, 81 přehrání SSTV/WEFAX/DTMF a tří zkoušek koncového WEFAX APT. Prošly čtyři parserové testy, dva host testy audio FFT a manifest včetně 789 rozbalených WAV.
+- `verified` standardní `pio run --jobs 8` obou profilů a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřené obrazy mají hlavičky ESP32‑S3, interní kontrolní součty a SHA‑256, generace OTA 130 a 1 pro STOCK a shodnou tabulku oddílů.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 918 715 B | 1 965 872 B | 74 796 B | `f06024ecd5f0f13edb8d2822c9a6f18ec56882892149cdafdde5ef4e6e7188fe` |
+| `universal-n16r8` | 1 920 947 B | 1 968 096 B | 75 176 B | `f1cd149a006bdc0ac536c463f442b2cc1e40626342f049bd10c24576bebbaf5a` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `22dc6bf914c7e6c65cc5721077fc9391395b3941f6f70417383d4a3190d6c4df` |
+
+Výstupy host zkoušek, referenční audio, diff a firmware jsou v ignorované složce `build/r5-a6e0bce9/`. Hardware `NOT RUN`. Zbývá měření latence, interní RAM a provozu s Wi‑Fi u obou variant. Hostitelská měření jsou v `known-text.json`, `reference-text.json` a `replay/audio-results.json`. Korpus se přehrává přes existující `tests/host/radio_replay.py --decoder <hostitelský dekodér> --out <výstup>`.
+
+## R4 WEFAX a oprava řádků
+
+Základem byl pracovní strom R3 nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream `esp32-si4732/ats-mini` je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Příjem používá stávající ADC1_MOD na V4/V4B a společnou časovou osu PCM 12 kHz.
+
+- `verified` hostitelský DSP. Nezávislé kalibrační pruhy při 60, 90, 120 a 240 LPM daly po 32 řádcích, pixelově shodných s R3. Proti zdrojové předloze je MAE 2,34–2,61 z 255 a PSNR 35,77–37,60 dB. U syntetického sklonu 1,5 px na řádek klesla MAE z 24,88 na 2,46. Při posunu naladění −85/+85 Hz klesla MAE proti výstupu bez posunu z 25,64 na 2,71/6,11. Výsledek nezávisel na blocích 512, 1 500 a 4 096 vzorků. [Kalibrační předlohy](https://sstv.org.uk/docs/weather-fax/)
+- `verified` protokol na PC. Signál APT 300/675 Hz se ohlásil po 0,625 s, fázování následovalo po 4,5 s v syntetické sadě při 120 LPM. Obě úvodní sekvence prošly při 60/90/120/240 LPM. ITU/WMO profily používají 300 Hz pro IOC 576 a 675 Hz pro IOC 288 nebo alternativní řádkové snímání IOC 576. Šířka uloženého rastru je vždy 576 px. Potvrzený konec APT 450 Hz se odebere z obrazu i při začátku uprostřed řádku. Zkoušky pokryly 455 Hz, obrácenou polaritu, černý doběh, třísekundový vzor 450 Hz uvnitř obrazu, samostatný tón 300 Hz a ořez po 1 200 řádcích. [WMO-No. 386, část 5](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
+- `verified` přehrání WAV na PC. `phosphorfax_test_card.wav` dal 301 řádků a potvrzený konec APT. Ruční `hffax.wav` dal 20 řádků. NOAA Wind/Wave dal 1 132 řádků automaticky a NOAA Surface 943 při ručním začátku. Obě mapy zůstaly částečné bez potvrzeného konce APT. Při analýze mají 70 a 74 řádků s nedostatečným signálem. AUTO DEEP je ponechal označené. Pro mapy chybí nezávislá obrazová předloha a samostatný potvrzený záznam USCG v ověřené sadě.
+- `verified` segmentová oprava na PC. Při vynechání 100 ms ve vstupu živého dekodéru AUTO DEEP obnovil jeden řádek, pokud byl v PCM historii. Při skutečné ztrátě vzorků nebo zrušení opravy řádek zůstal označený. `implemented-unverified` provoz firmwaru na přijímači. Zbývá ověřit obnovu při příjmu s Wi‑Fi, rezervu PSRAM a latenci indikace na obou variantách. Stránkování delších map je `planned`. [Provozní přejímka](docs/open/TEST_PLAN.md) · [Rozpočet paměti](docs/open/MEMORY_BUDGET.md)
+- `verified` regrese na PC. S R3 se shoduje 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, tři sady FT diagnostiky a 102 přehrání ostatních audio režimů včetně SSTV. Prošly čtyři parserové testy, dva host testy audio FFT a manifest z rozbalených 789 WAV.
+- `verified` standardní `pio run --jobs 8` obou profilů a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, kontrolní součty, interní SHA‑256, generace OTA 130 a rozložení obrazů. STOCK má generaci OTA 1 a shodnou tabulku oddílů.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 912 979 B | 1 959 936 B | 74 476 B | `fc0e01802009d26749305b59c1203543c3d48423edde6701eaac7d1e7939e6c7` |
+| `universal-n16r8` | 1 915 211 B | 1 962 160 B | 74 856 B | `5d58c8dd95b184d75b048dbfd322468a35127f7b3a5e94c71945d6b401ec1cae` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `22dc6bf914c7e6c65cc5721077fc9391395b3941f6f70417383d4a3190d6c4df` |
+
+Obrazy, měření, záznamy přehrání a diff jsou v `build/r4-a6e0bce9/`. Hardware `NOT RUN`.
+
+## R3 SSTV a oprava řádků
+
+Základem byl pracovní strom R2 nad `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`. Upstream a profily ESP32‑S3 zůstávají podle záznamu R2.
+
+- `verified` hostitelský SSTV. Devět čistých testovacích WAV dalo 3 112 řádků bez ztrát. R2 vynechal první dvojici v Robot 36 a první řádek v Robot 72 a Scottie S1/S2. Oba Martin a všechny tři PD zůstaly vůči R2 pixelově shodné. U zbývajících čtyř formátů klesla MAE proti zdrojovým kartám. Automatická i ruční akvizice signálu bez VIS správně identifikovala všech devět formátů a označila obraz jako částečný. [Robot 36 a zdrojové testovací obrazy](https://sstv.org.uk/docs/modes/detail/robot-r36/) · [Časování SSTV](https://www.classicsstv.com/downloads/daytonpaper.pdf)
+- `verified` hostitelská oprava. Po ztlumení dvou synchronizačních pulzů na předlohu chybělo při NORMAL 26 řádků. AUTO DEEP obnovil 26 řádků a zvýšil PSNR vůči zdrojovým předlohám o 0,18–0,93 dB v jednotlivých obrazech. Při ztlumení celého obrazového úseku zůstala ztráta označena, bez opravy. Bloky 512, 1 500 a 4 096 vzorků daly totožné výstupy. Dvě známé mezery dlouhé 125 ms v Martin M1 s dostupným PCM opravily 2 a 1 řádek podle pozice mezery. Po neznámé mezeře se obraz označil jako částečný. Nový VIS během výpadku ukončil rozpracovaný obraz a přijímač zahájil nový.
+- `verified` přehrání ISS na PC. Šest ze sedmi nahrávek dalo plný počet řádků bez ztráty. U částečného PD180 z 12. dubna 2016 dekodér znovu navázal a vytvořil 496 pozic řádků s 12 označenými ztrátami. R2 skončil na 384 pozicích se dvěma označenými ztrátami. Pro ISS není k dispozici přesná zdrojová předloha.
+- `implemented-unverified` provoz na obou přijímačích. Živý demodulátor průchodů nulou má doplňkovou kvadraturní opravu s fázovým rozdílem a středově zarovnaným FIR. Oprava používá jednu 8s PCM historii a 24 000 B pracovního místa. Fronta drží nejvýše čtyři časové záznamy. Opravy probíhají jen v aktivním snímku a export zůstává po uzavření neměnný. Po přepsání historie se zachová RGB565 a stav chybějících řádků. Globální nová demodulace celého snímku je `planned`. [Provozní přejímka](docs/open/TEST_PLAN.md)
+- `verified` regrese a sestavení. Stejné výsledky mělo 1 456 FT průchodů, 1 448 průchodů s koncovým tichem, 45 přehrání ostatních audio režimů a tři zkoušky WEFAX APT. Prošly čtyři parserové testy, dva host testy audio FFT, kontrola manifestu z rozbalených FT8 WAV i prek. Standardní `pio run --jobs 8` prošel pro oba profily a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, kontrolní součty, konfigurace flash a PSRAM, generace OTA 130 a rozložení obrazů. STOCK má generaci OTA 1 a shodnou tabulku oddílů.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 909 815 B | 1 956 656 B | 74 316 B | `0c78dc942ee8e9f98627a45eec70d40335553fed66627a5ed5e0bdb1225c7b77` |
+| `universal-n16r8` | 1 912 031 B | 1 958 864 B | 74 696 B | `e9fad277b056066f4f2e08e64dfdfe307f6046b67976b43b93fd1ea0f5f98d00` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `15a0a7979baa4df2b5e4a0f877e6663e5cfed664d4224c0a0cfc8da17272b204` |
+
+Lokální měření MAE, PSNR, časů, obrazy, výpisy sekcí, původní rastry a zkoušky výpadků jsou v `build/r3-a6e0bce9/`. Hardware `NOT RUN`.
+
+## R2 časování a drift FT8, FT4 a FT2
+
+Výchozí stav `a6e0bce92d6c96f11adb681a1e417ba2dbb5d9a1`, čistá pracovní kopie. `upstream` odkazuje na `esp32-si4732/ats-mini`, převzatý v2.50 je připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. R2 upravuje sdílený DSP pro stávající ADC1 na V4/V4B. Při prvním silném FT8 Costas bloku je dostupná průběžná indikace. Další odpovídající skupina potvrdí čas a frekvenci pro omezené sledování kandidátů. Nová hypotéza AUTO DEEP vybírá sousední časovou fázi a interpoluje frekvenci a drift po symbolech z FFT historie. Zprávu přijme stávající LDPC a CRC.
+
+- `verified` hostitelský DSP. Přesná shoda s R1 u 1 456 FT průchodů, 724 dodatečných běhů NORMAL s koncovým tichem, kontrol hranic bloků a epochy i 111 přehrání textových a obrazových režimů. Na 12 po sobě jdoucích původních WAV na režim bez vloženého ticha dal AUTO DEEP počty FT8 78 → 78, FT4 35 → 36 a FT2 36 → 37. Shoda výstupů mezi bloky 512, 1 500, 3 840 a 8 192 vzorků.
+- `verified` včasná synchronizace na syntetických klipech při 12 kHz. Indikace přišla v čase 1,76 s z 13,22 s (FT8), 2,40 s z 5,57 s (FT4) a 1,20 s z 2,79 s (FT2), měřeno od začátku jednotlivých vstupů. Zkouška ověřuje DSP indikaci. Odezva displeje je součástí ověření přijímače.
+- `verified` hostitelské srovnání po textu, periodě a toleranci 25 Hz v pásmu 200–3000 Hz. WSJT‑X 3.0.2, hloubka 1, po 240 slotech FT8 a FT4. JTDX Contest 3.0.0-rc13, FT2 3,75 s, hloubka 3 a dvě vlákna, 240 odvozených slotů. První sloupec výstupů zahrnuje i položky bez shody s daným dekodérem. [WSJT‑X](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) · [JTDX Contest a zdroje testovacích dat](https://ce3tsk.com/download/wav/index.html?lang=en)
+
+| Sada | AUTO DEEP výstupy R1 → R2 | Shody NORMAL | Shody AUTO DEEP R1 → R2 | Reference |
+| --- | ---: | ---: | ---: | ---: |
+| FT8 | 1 903 → 1 924 | 1 883 | 1 885 → 1 906 | 3 644 |
+| FT4 | 760 → 773 | 738 | 741 → 753 | 1 081 |
+| FT2 | 650 → 657 | 646 | 646 → 653 | 909 |
+
+- `verified` testy se známým obsahem. V přeplněných ukázkách má FT2 11 z 27 shod místo 10, FT8 20 z 98 a FT4 33 ze 118. V odvozené periodické sadě má FT2 657 z 982 shod podle manifestu. Syntetický FT8 s lineárním driftem 9 Hz přes rámec a SNR −16 dB měl 5/6 úspěchů oproti 1/6 v R1. Postup zahrnul tři hladiny šumu, dvě hodnoty driftu pro každý režim a šest seedů na kombinaci. Na 12 samostatných šumových vstupech nebyla žádná zpráva. Stejná zpráva na dvou frekvencích a v následujících periodách zůstala rozlišitelná. Explicitní konec souboru našel úplný rámec i v krátkém klipu všech tří režimů a nezpracoval nedokončený rámec.
+- Vlastní ADC záznam `real_adc_261209_114845.wav` má 14,85 s. WSJT‑X odmítl kratší vstup na konci souboru. Po doplnění přesně 1 800 nulových vzorků na 15 s v pracovní kopii nepřečetl žádnou zprávu ani v hloubce 3. Lokální projekt má stejný nulový výsledek.
+- `verified` korpus. Ověření přehrání používá rozbalené FT8 WAV. FT8 ZIP je volitelný a při příštím ověření se kvůli manifestu neobnovuje. Ověřeno na kopii korpusu bez archivu (803 položek a všech 789 WAV) i s archivem (804 položek včetně 724 potvrzených rozbalených členů ZIP).
+- `implemented-unverified` provoz na obou přijímačích. Na přijímači zbývá změřit latenci, čas zaplněného dekodéru, rezervu zásobníků a souběh s Wi-Fi a WAV. Další opravy přímo v PCM uvnitř rámce, SIC a OSD jsou `planned`. R2 využívá FFT historii po symbolech a PCM pro zpřesnění konce platné zprávy.
+
+`verified` standardní `pio run --jobs 8` pro oba profily a `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeno ESP32‑S3 s flash 8/16 MiB, PSRAM QSPI/OPI u obou univerzálních profilů, kontrolní součty, generace OTA 130 a rozložení sloučených obrazů. Shodnou tabulku se dvěma 3MiB OTA sloty používá i STOCK. Všechny obrazy STOCK mají stejný SHA‑256 jako ověřené obrazy R1. Prošly čtyři parserové testy, dva host testy audio FFT a kontrola prek v oddělené pracovní kopii. Obrazy, výpisy sekcí, výsledky a reprodukční příkazy jsou v ignorovaném `build/r2-a6e0bce9/`.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 901 927 B | 1 948 384 B | 74 212 B | `9f57820f068b85f5923f113f573c038e5136e4681870e54bd1b7bc3f95ada820` |
+| `universal-n16r8` | 1 904 175 B | 1 950 624 B | 74 592 B | `9c51702325a774e360dd11e2247952ef7b7bd90a613eb452b3e9bbc1d9c6a227` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `fae5cb7dfef1400394c1b0e48f8eeaa816c2baf89735e045547d25e3a097b52f` |
+
+Hardware `NOT RUN`.
+
 ## R1 sdílená historie PCM
 
 - `verified` hostitelský DSP. Historie ověřila ticho, přetočení, neplatný rozsah, mezeru, přepsání, starou epochu, chybějící alokaci a 600 s průběžných 32vzorkových zápisů. Analýza koncové synchronizace reagovala na zrušení a odmítla ticho, zadaný šum a samostatnou nosnou. Na třech syntetických vstupech se známou frekvencí klesla chyba z 1,88 na 0,20 Hz (FT8), z 6,25 na 0,57 Hz (FT4) a z 12,50 na 1,42 Hz (FT2).
@@ -130,8 +276,8 @@ Provozní měření na přijímači jsou `NOT RUN`. Protokoly a výchozí kopie 
 - FT8, FT4 a FT2 používají omezenou historii magnitud. Při chybějícím UTC dávají výsledky v režimech AUTO a SIGNAL s monotónním časem signálu. DEEP může zopakovat omezený počet pokusů s odhadem frekvenčního driftu ze synchronizačních symbolů.
 - V SSTV lze zvolit automatický nebo ruční příjem bez VIS. Po ztrátě synchronizace se zkouší navázat podle poslední známé periody. Poslední dokončený nebo přerušený snímek je dostupný při příjmu dalšího.
 - Z hlavního firmwaru lze uložit až 15 s decimovaného PCM a příslušný JSON. Záznam běží souběžně s dekódováním. Odhady vzorkovací frekvence, výpadky a souběh s Wi-Fi je nutné změřit na obou variantách.
-- Z kontrol této etapy prošel `uv run prek run --all-files` v oddělené pracovní kopii a dva existující host testy audio FFT. Nové cesty dekodérů, sestavení aktuálních zdrojů a provoz na přijímači jsou `implemented-unverified`. Starší výsledky níže platí pro předchozí etapy.
-- Otevřené části zadání zahrnují nativní WSPR, nový hlavní layout, pokročilé RF skenování, druhý průchod SSTV nad historií a měření citlivosti, latence a paměti. [Matice funkcí](docs/open/FEATURE_MATRIX.md) · [Plán zkoušek](docs/open/TEST_PLAN.md)
+- Výsledky host přehrání a sestavení jednotlivých etap jsou v záznamech R1 až R6. Provoz na přijímači zůstává `implemented-unverified`.
+- Otevřené části zadání zahrnují zbývající plánované dekodéry, nový hlavní layout, pokročilé RF skenování a měření citlivosti, latence a paměti. [Matice funkcí](docs/open/FEATURE_MATRIX.md) · [Plán zkoušek](docs/open/TEST_PLAN.md)
 
 ## Historické kontroly
 

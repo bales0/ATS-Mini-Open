@@ -2,6 +2,7 @@
 
 import argparse
 import array
+import binascii
 import collections
 import concurrent.futures
 import csv
@@ -10,6 +11,7 @@ import io
 import json
 import math
 import pathlib
+import random
 import re
 import shutil
 import statistics
@@ -253,13 +255,13 @@ def audio_cases():
     for p in sorted((CORPUS / "DTMF").glob("*.wav")):
         yield p.relative_to(CORPUS).as_posix(), "dtmf", [], None
     for p in sorted((CORPUS / "NAVTEX").glob("*.wav")):
-        yield p.relative_to(CORPUS).as_posix(), "navtex", [1585, 1415], 120
+        yield p.relative_to(CORPUS).as_posix(), "navtex", [1085, 915], None
     for rate in (31, 63, 125):
         yield f"PSK{rate}/dog{rate}.wav", f"psk{rate}", [1000], None
     for p in sorted((CORPUS / "RTTY").glob("*.wav")):
         yield p.relative_to(CORPUS).as_posix(), "rtty", [2125, 2295, 45.454545, 30], 60
-    yield "RTTY_DWD/rtty_lw_50_85.wav", "rtty", [2125, 2210, 50, 30], None
-    yield "RTTY_DWD/rtty_sw_50_450.wav", "rtty", [2125, 2575, 50, 30], None
+    yield "RTTY_DWD/rtty_lw_50_85.wav", "rtty", [1315, 1400, 50, 25], None
+    yield "RTTY_DWD/rtty_sw_50_450.wav", "rtty", [1130, 1580, 50, 25], None
     for p in sorted((CORPUS / "SSTV").rglob("*.wav")):
         yield p.relative_to(CORPUS).as_posix(), "sstv", [], None
     for p in sorted((CORPUS / "WEFAX").glob("*.wav")):
@@ -271,10 +273,12 @@ def audio_run(ffmpeg, case, index):
     path = CORPUS / relative
     pcm = convert(ffmpeg, path, seconds)
     results = []
-    for profile, block in (("slot", 0), ("normal", 1500 if mode in {"sstv", "wefax"} else 3840),
-                           ("small-block", 383)):
+    profiles = (("slot", 0), ("normal", 1500 if mode in {"sstv", "wefax"} else 3840), ("small-block", 383))
+    for profile, block in profiles:
         command = ([mode, 12000] if not block else ["replay", block, "-", "normal", mode, 12000]) + args
         if not block and mode == "sstv" and len(pcm) > 2 * 12000 * SLOT_SSTV_SECONDS:
+            continue
+        if not block and mode == "navtex" and len(pcm) > 2 * 12000 * 120:
             continue
         result, elapsed = decode(BASELINE if not block else REPLAY, command, pcm)
         row = {
@@ -328,7 +332,13 @@ def fax_stop_trials():
         if result.returncode or not match:
             raise SystemExit(f"APT trial {stop_hz} Hz failed: {result.stderr!r}")
         rows, missing, partial = map(int, match.groups())
-        trials.append({"stop_hz": stop_hz, "rows": rows, "missing": missing, "partial": bool(partial)})
+        row = {"stop_hz": stop_hz, "rows": rows, "missing": missing, "partial": bool(partial)}
+        if apt := re.search(rb"apt_stop=(\d+)", result.stderr):
+            row["apt_stop"] = bool(int(apt[1]))
+            expected_stop = stop_hz in (450, 455)
+            if row["apt_stop"] != expected_stop or (expected_stop and rows != 8):
+                raise SystemExit(f"Unexpected WEFAX stop result: {row}")
+        trials.append(row)
     (OUT / "wefax-stop.json").write_text(json.dumps(trials, indent=2), encoding="utf-8")
     print(json.dumps(trials, indent=2))
 
@@ -383,13 +393,195 @@ def run_supplemental(ffmpeg):
     print(json.dumps({key: value for key, value in tail.items() if key != "ft4_rows"}, indent=2))
 
 
+def run_wspr():
+    fixture = CORPUS / "WSPR" / "150426_0918.wav"
+    rate, pcm = wav(fixture)
+    # Audio frequencies from the independent wsprd report linked in DSP_REFERENCE.md.
+    reference = {
+        "ND6P DM04 30": 1446.3, "W5BIT EL09 17": 1460.4, "G8VDQ IO91 37": 1465.2,
+        "WD4LHT EL89 30": 1489.1, "NM7J DM26 30": 1502.8, "KI7CI DM09 37": 1517.4,
+        "DJ6OL JO52 37": 1529.8, "W3HH EL89 30": 1586.8, "W3BI FN20 30": 1594.4,
+    }
+
+    def replay(audio, block=1500, gap="-"):
+        result, elapsed = decode(REPLAY, ["replay", block, gap, "normal", "wspr", rate], audio)
+        if result.returncode:
+            raise SystemExit(result.stderr.decode(errors="replace"))
+        rows = list(csv.DictReader(io.StringIO(result.stdout.decode("ascii")), delimiter="\t"))
+        for row in rows:
+            expected = reference.get(row["message"])
+            if expected is None or abs(float(row["audio_hz"]) - expected) > .6:
+                raise SystemExit(f"Unmatched WSPR result: {row}")
+        return rows, elapsed
+
+    shift = round(4.7 * rate) * 2
+    random_samples = random.Random(3107)
+    noise = pcm16le(array.array("h", (round(random_samples.gauss(0, 2100)) for _ in range(120 * rate))))
+    cases = (
+        ("original", pcm, "-", 6),
+        ("shifted_4.7s", bytes(shift) + pcm[:-shift], "-", 7),
+        ("two_slots", pcm + pcm, "-", 12),
+        ("new_epoch", pcm[:180 * rate] + pcm, 90 * rate, 6),
+        ("noise", noise, "-", 0),
+    )
+    report = {}
+    for label, audio, gap, minimum in cases:
+        rows, elapsed = replay(audio, gap=gap)
+        if len(rows) < minimum or (label == "noise" and rows):
+            raise SystemExit(f"Unexpected WSPR result count for {label}: {len(rows)}")
+        if label == "new_epoch" and any(row["epoch"] != "1" for row in rows):
+            raise SystemExit("WSPR result crossed the input gap")
+        if label == "two_slots":
+            first = sum(float(row["stream_offset_s"]) < 120 for row in rows)
+            if first < 6 or len(rows) - first < 6:
+                raise SystemExit("WSPR did not decode both continuous slots")
+        if label in ("original", "shifted_4.7s") and replay(audio, block=383)[0] != rows:
+            raise SystemExit(f"WSPR block length changed the results for {label}")
+        report[label] = {"elapsed_ms": elapsed, "results": rows}
+        print(f"WSPR {label}: {len(rows)} messages ({elapsed:.1f} ms)")
+    (OUT / "wspr-results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+def run_r7a(ffmpeg):
+    psk125 = CORPUS / "PSK125" / "dog125.wav"
+    # Double the symbol rate of the known PSK125 waveform and restore its 1 kHz carrier.
+    psk250 = subprocess.run(
+        [ffmpeg, "-nostdin", "-v", "error", "-i", psk125, "-af",
+         "pan=mono|c0=c0,aresample=12000,asetrate=24000,aresample=12000,afreqshift=shift=-1000",
+         "-acodec", "pcm_s16le", "-f", "s16le", "-"],
+        capture_output=True, check=True, timeout=30,
+    ).stdout
+    phrase = b"The Quick Brown Fox Jumped Over The Lazy Dog 1234567890 Times!"
+    tests = []
+    for block, tone in ((383, 1000), (1500, 1000), (4096, 1000), (1500, 915), (1500, 1085)):
+        result, elapsed = decode(REPLAY, ["replay", block, "-", "normal", "psk250", 12000, tone], psk250)
+        if result.returncode or result.stdout != phrase:
+            raise SystemExit(f"Unexpected PSK250 text with tone {tone} and block {block}: {result.stdout!r}")
+        tests.append(dict(block=block, tone_hz=tone, characters=len(result.stdout), elapsed_ms=elapsed))
+
+    rate = 12000
+    columns = (0, 0b0011110, 0b0100100, 0b0001000, 0b1111110, 0, 0b0110000, 0b1010100, 0b0011110, 0) * 5
+    expected = [bool(col & (1 << (row // 2))) for col in columns for row in range(14)]
+    bits = [False] * 67 + expected + [False] * 35
+    samples = array.array("h")
+    for i in range(math.ceil(len(bits) * rate / 245)):
+        key = bits[i * 245 // rate]
+        samples.append(round(7000 * math.sin(math.tau * 1000 * i / rate)) if key else 0)
+    audio = pcm16le(samples)
+    raster = None
+    for block in (383, 1500, 4096):
+        result, _ = decode(REPLAY, ["replay", block, "-", "normal", "feld-hell", rate, 1000], audio)
+        if result.returncode or (raster is not None and result.stdout != raster):
+            raise SystemExit(f"Feld Hell output changed with block {block}")
+        raster = result.stdout
+    _, dimensions, _, pixels = raster.split(b"\n", 3)
+    width, height = map(int, dimensions.split())
+    if height != 28 or len(pixels) != width * height or pixels[:14 * width] != pixels[14 * width:]:
+        raise SystemExit("Feld Hell double raster has unexpected dimensions or content")
+    received = [pixels[x + row * width] < 150 for x in range(width) for row in range(13, -1, -1)]
+    errors = min(sum(a != b for a, b in zip(expected, received[offset:])) for offset in range(64, 71))
+    if errors:
+        raise SystemExit(f"Feld Hell known raster has {errors} pixel errors")
+    (OUT / "r7a-results.json").write_text(json.dumps({
+        "psk250": tests, "feld_hell": {"pixels": len(expected), "errors": errors},
+    }, indent=2), encoding="utf-8")
+    print(f"R7a: {len(tests)} PSK250 trials and {len(expected)} Feld Hell pixels match")
+
+
+def run_packet():
+    rate = 12000
+    flag = [0, 1, 1, 1, 1, 1, 1, 0]
+
+    def reverse(value, width):
+        return int(f"{value:0{width}b}"[::-1], 2)
+
+    def fcs(data):
+        value = binascii.crc_hqx(bytes(reverse(byte, 8) for byte in data), 0xffff)
+        return (reverse(value, 16) ^ 0xffff).to_bytes(2, "little")
+
+    def address(call, flags):
+        return bytes(ord(char) << 1 for char in call.ljust(6)) + bytes((flags,))
+
+    def packet(data, preamble=12, tail=3, damaged=False):
+        check = fcs(data)
+        if damaged:
+            check = bytes((check[0] ^ 0x80, check[1]))
+        bits = flag * preamble
+        ones = 0
+        for byte in data + check:
+            for shift in range(8):
+                bit = (byte >> shift) & 1
+                bits.append(bit)
+                ones = ones + 1 if bit else 0
+                if ones == 5:
+                    bits.append(0)
+                    ones = 0
+        return bits + flag * tail
+
+    def audio(bits):
+        pcm = array.array("h", [0] * 267)
+        phase = 0.0
+        mark = True
+        for bit in bits:
+            if not bit:
+                mark = not mark
+            step = math.tau * (1200 if mark else 2200) / rate
+            for _ in range(rate // 1200):
+                phase += step
+                pcm.append(round(6500 * math.sin(phase)))
+        pcm.extend([0] * 300)
+        return pcm16le(pcm)
+
+    def replay(samples, block, gap):
+        result, elapsed = decode(REPLAY, ["replay", block, gap, "normal", "packet1200", rate], samples)
+        if result.returncode:
+            raise SystemExit(result.stderr.decode(errors="replace"))
+        rows = list(csv.DictReader(io.StringIO(result.stdout.decode("ascii")), delimiter="\t"))
+        stats = {key: int(value) for key, value in re.findall(rb"(\w+)=(\d+)", result.stderr)}
+        return rows, stats, elapsed
+
+    if fcs(b"123456789") != bytes.fromhex("6e90"):
+        raise SystemExit("AX.25 FCS fixture generator failed the check vector")
+    header = address("APRS", 0x60) + address("N0CALL", 0x6e) + address("WIDE1", 0xe3) + b"\x03\xf0"
+    first = header + b"!4903.50N/07201.75W>HELLO"
+    second = header + b">status\x09\xff\\<>\x0d"
+    a = "N0CALL-7>APRS,WIDE1-1*:!4903.50N/07201.75W>HELLO"
+    b = r"N0CALL-7>APRS,WIDE1-1*:>status\x09\xFF\\<>\x0D"
+    cases = (
+        ("shared_flag", audio(packet(first, tail=1) + packet(second, preamble=0)), "-", (a, b)),
+        ("bad_fcs_then_good", audio(packet(first, damaged=True) + packet(second)), "-", (b,)),
+        ("missing_flag", audio(packet(first, tail=0)), "-", ()),
+        ("abort_then_good", audio(packet(first, tail=0) + [1] * 9 + packet(second)), "-", (b,)),
+        ("repeated_payload", audio(packet(first) + packet(first)), "-", (a, a)),
+        ("input_gap", audio(packet(first))[:6000] + audio(packet(second)), 3000, (b,)),
+        ("silence", bytes(rate * 2), "-", ()),
+    )
+    report = {}
+    for label, samples, gap, expected in cases:
+        rows, stats, elapsed = replay(samples, 480, gap)
+        if tuple(row["frame"] for row in rows) != expected or stats[b"frames"] != len(expected):
+            raise SystemExit(f"Unexpected Packet/APRS frames for {label}: {rows}")
+        if label == "bad_fcs_then_good" and not stats[b"bad_fcs_candidates"]:
+            raise SystemExit("The damaged Packet/APRS frame did not reach the FCS check")
+        if label == "input_gap" and any(row["epoch"] != "1" for row in rows):
+            raise SystemExit("Packet/APRS decoded across the input gap")
+        for block in (1, 383, 1500, 4096):
+            if replay(samples, block, gap)[:2] != (rows, stats):
+                raise SystemExit(f"Packet/APRS result changed with block {block} for {label}")
+        report[label] = {"results": rows, "elapsed_ms": elapsed,
+                         "stats": {key.decode("ascii"): value for key, value in stats.items()}}
+    (OUT / "packet-results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"Packet/APRS: {len(cases)} cases match across five block lengths")
+
+
 def main():
     global BASELINE, REPLAY, OUT, SLOT_SSTV_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoder", required=True, type=pathlib.Path, help="path to ats-ft8-pcm from CMake")
     parser.add_argument("--slot-decoder", type=pathlib.Path, help="optional older binary for one-shot reference trials")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory for reports and rasters")
-    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental"), default="all")
+    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet"),
+                        default="all")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="FFmpeg path for native-rate audio fixtures")
     args = parser.parse_args()
     BASELINE = (args.slot_decoder or args.decoder).resolve(strict=True)
@@ -398,11 +590,12 @@ def main():
     OUT = args.out.resolve()
     if OUT == CORPUS or OUT.is_relative_to(CORPUS):
         parser.error("keep outputs outside the original WAV corpus")
-    if not args.ffmpeg and args.suite in ("all", "audio", "supplemental"):
+    needs_ffmpeg = args.suite in ("all", "audio", "supplemental", "r7a")
+    if not args.ffmpeg and needs_ffmpeg:
         parser.error("provide FFmpeg to run the audio or supplemental suites")
     OUT.mkdir(parents=True, exist_ok=True)
     metadata = {"decoder_sha256": digest(REPLAY), "slot_decoder_sha256": digest(BASELINE), "suite": args.suite}
-    if args.suite in ("all", "audio", "supplemental"):
+    if needs_ffmpeg:
         version = subprocess.run([args.ffmpeg, "-version"], capture_output=True, check=True, timeout=10)
         metadata["ffmpeg"] = version.stdout.decode(errors="replace").splitlines()[0]
     (OUT / "replay-run.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
@@ -416,6 +609,12 @@ def main():
     if args.suite in ("all", "supplemental"):
         run_supplemental(args.ffmpeg)
         fax_stop_trials()
+    if args.suite in ("all", "wspr"):
+        run_wspr()
+    if args.suite in ("all", "r7a"):
+        run_r7a(args.ffmpeg)
+    if args.suite in ("all", "packet"):
+        run_packet()
 
 
 if __name__ == "__main__":

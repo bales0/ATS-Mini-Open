@@ -38,7 +38,8 @@ struct FtDriftRetry {
 };
 
 struct FtDriftRetries {
-    std::array<FtDriftRetry, 2> jobs;
+    static constexpr std::size_t driftJobs = 2;
+    std::array<FtDriftRetry, driftJobs + 1> jobs;
     std::size_t count = 0;
 };
 
@@ -71,10 +72,12 @@ public:
     std::size_t samplesUntilSearch() const;
     std::size_t bufferedSamples() const;
     std::vector<Ft8Message> search(FtDepth depth, bool enabled, FtDriftRetries* retries = nullptr);
+    // Explicit end of a finite input, with no synthetic samples or live-state advance.
+    std::vector<Ft8Message> finish(FtDepth depth, FtDriftRetries* retries = nullptr) const;
 
 private:
     std::vector<Ft8Message> analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly,
-                                    FtDriftRetries* retries = nullptr) const;
+                                    FtDriftRetries* retries = nullptr, bool endOfInput = false) const;
     struct State;
     std::unique_ptr<State> state_;
 };

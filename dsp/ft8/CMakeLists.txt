@@ -4,7 +4,11 @@ project(ats_open_ft8 LANGUAGES C CXX)
 set(FT8_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/ft8_lib")
 add_library(ats_ft8 STATIC
     ft8_decoder.cpp
+    framed_fsk.cpp
+    keyboard_fsk.cpp
     text_decoder.cpp
+    packet_decoder.cpp
+    wspr_decoder.cpp
     image_decoder.cpp
     pcm_decimator.cpp
     "${FT8_LIB}/common/monitor.c"

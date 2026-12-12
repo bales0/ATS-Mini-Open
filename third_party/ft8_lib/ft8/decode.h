@@ -95,6 +95,9 @@ bool ftx_decode_with_drift(const ftx_waterfall_t* power, const ftx_candidate_t* 
 /// Select drift from the sync groups and retain only the normalized likelihoods for later FEC.
 bool ftx_prepare_drift(const ftx_waterfall_t* power, const ftx_candidate_t* cand, float* log174,
                        float* center_shift);
+/// Alternative soft decisions from a fitted Costas track. Offsets are in oversampling steps.
+bool ftx_prepare_refined(const ftx_waterfall_t* power, const ftx_candidate_t* cand, float* log174,
+                         float* center_shift, int* time_shift);
 bool ftx_decode_likelihood(ftx_protocol_t protocol, float* log174, int max_iterations,
                            ftx_message_t* message, ftx_decode_status_t* status,
                            bool (*cancel)(void*), void* context);

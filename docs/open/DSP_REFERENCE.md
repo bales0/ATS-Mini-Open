@@ -21,6 +21,8 @@ py -3 dsp/ft8/decode_wav.py weather.wav --mode rtty-dwd --afc 30
 py -3 dsp/ft8/decode_wav.py navtex.wav --mode navtex --station C --subject AE
 py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --output image.ppm
 py -3 dsp/ft8/decode_wav.py fax.wav --mode wefax --lpm 120 --width 1809 --phasing --output chart.pgm
+py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --replay-block 1500
+py -3 dsp/ft8/decode_wav.py packet.wav --mode packet1200 --replay-block 480
 py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --wsprd C:/WSJTX/bin/wsprd.exe --dial-mhz 14.0956
 ```
 
@@ -31,9 +33,12 @@ py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --wsprd C:/WSJTX/bin/wsp
 ```powershell
 py -3 dsp/ft8/decode_wav.py tests/fixtures/radio/real_adc_261209_114845.wav --mode ft8 --replay-block 3840 --depth normal
 py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --replay-block 1500 --sstv-vis auto --output live.ppm
+py -3 dsp/ft8/decode_wav.py sstv-12k.wav --mode sstv --replay-block 1500 --depth auto-deep --output repaired.ppm
 ```
 
-Přehrávač končí posledním vzorkem souboru. Pro samostatné měření konce rámce udržte stejnou nahrávku a přidejte dokumentované koncové ticho v odvozeném vstupu. Výsledek na PC měří DSP. Provozní fronty, skutečné ADC mezery a dobu zpracování ESP32 ověřte na přijímači.
+Přehrávač končí posledním vzorkem souboru. Volba `--replay-eof` pro FT8, FT4 a FT2 prohledá ještě kompletní rámce ve zbývající části okna. Kratší WAV tak lze zpracovat přímo, bez přidávání ticha. Výsledek na PC měří DSP. Provozní fronty, skutečné ADC mezery a dobu zpracování ESP32 ověřte na přijímači.
+
+Opravy SSTV při průběžném přehrání používají mono PCM16 o 12 kHz. Výstup uvádí vedle VIS a rozměrů počet chybějících řádků a v AUTO DEEP také počet oprav.
 
 ### Reprodukce baseline R0
 
@@ -51,7 +56,7 @@ py -3 -B tests/host/wspr_prototype.py --noise
 
 Na systémech bez přípony `.exe` zadejte cestu k `ats-ft8-pcm`. Pokud FFmpeg není v `PATH`, předejte cestu přes `--ffmpeg`. Volitelný `--slot-decoder` používá starší referenční binárku pouze pro testy po jednotlivých souborech. Průběžné přehrání vždy používá zadaný aktuální dekodér. Výstupní složka obsahuje JSON výsledky, hash použité binárky a obrazové rastry.
 
-Manifest `tests/fixtures/radio-manifest.tsv` uvádí relativní cesty v místním `tests/fixtures/radio`, SHA‑256 a údaje z hlaviček WAV. Kontrola ověří také 724 rozbalených FT WAV přímo v ZIP archivech. Velké nahrávky se uchovávají místně. Původ jednotlivých veřejných zdrojů je v [seznamu V3](../../ATS_Mini_Open_download_test_samples_v3.py). FT2 periodická sada je odvozená a vlastní ADC WAV se vedou samostatně. WSPR se srovnává s nezávislým výpisem stejné nahrávky. [Výpis WSPR](https://using.tech/posts/wspr-spread/)
+Manifest `tests/fixtures/radio-manifest.tsv` uvádí relativní cesty v místním `tests/fixtures/radio`, SHA‑256 a údaje z hlaviček WAV. Pro FT8 stačí rozbalené WAV a jejich SHA‑256 z manifestu. Pokud je přítomen i původní FT8 ZIP, kontrola ověří shodu jeho obsahu. Velké nahrávky se uchovávají místně. Původ jednotlivých veřejných zdrojů je v [seznamu V3](../../ATS_Mini_Open_download_test_samples_v3.py). FT2 periodická sada je odvozená a vlastní ADC WAV se vedou samostatně. WSPR se srovnává s nezávislým výpisem stejné nahrávky. [Výpis WSPR](https://using.tech/posts/wspr-spread/)
 
 Tabulka uvádí očekávaný výstup na revizi `5aed59bb6674bb0376aea0806f5032cd37ed528a` při dvou sekundách koncového ticha na každý soubor.
 
@@ -70,15 +75,17 @@ Od R1 používá hostitelský AUTO DEEP stejnou historii PCM a analýzu koncové
 | --- | --- |
 | FT8, FT4, FT2 | Jedno okno, minimálně 12,64 / 5,04 / 2,52 s, nejvýše 15 / 7,5 / 3,75 s. WAV 12, 24 nebo 48 kHz. Pro vyšší vstupní frekvence se použije 97koeficientový FIR a decimace na 12 kHz. FT2 označuje 3,75s variantu kompatibilní s JTDX‑VU s rámcem FT4 a 24ms symbolem. [FT2 parametry JTDX‑VU](https://github.com/vu2cpl/jtdx-vu/blob/eecb8139a762b5c0162f83376be5b7d65a1282e0/lib/ft2/ft2_params.f90) |
 | CW | Automatické hledání dominantního tónu v 300–1200 Hz a odhad rychlosti. `--tone` a `--wpm` umožňují ruční nastavení. [ITU‑R M.1677](https://www.itu.int/rec/R-REC-M.1677-1-200910-I/) |
-| RTTY, RTTY DWD | 45,45 Bd / 170 Hz a 50 Bd / 450 Hz. ITA2, přepnutí písmena/číslice, `--mark`, `--space`, `--baud`, `--reverse` a hledání frekvenčního posunu přes `--afc`. [Provozní parametry DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2) |
-| PSK31, PSK63, PSK125 | Diferenciální BPSK, ASCII Varicode, vyhledání časové fáze a korekce malého frekvenčního posunu kolem nastaveného `--tone`. [Specifikace PSK31](https://www.arrl.org/psk31-spec) |
+| RTTY, RTTY DWD | Výchozí RTTY 45,45 Bd / 170 Hz, DWD 50 Bd / 450 Hz. Pro dlouhé vlny použijte `--dwd-shift 85`. `--mark`, `--space`, `--baud`, `--reverse` a `--afc` upravují tóny a rychlost. Průběžné přehrání zachovává stav ITA2 mezi bloky. [Provozní parametry DWD](https://www.dwd.de/DE/derdwd/it/_functions/Teasergroup/sendeplan_rtty.pdf?__blob=publicationFile&v=2) |
+| PSK31, PSK63, PSK125, PSK250 | Diferenciální BPSK, ASCII Varicode a korekce odchylky kolem `--tone`. PSK250 rozšiřuje rozsah korekce odhadem nosné z druhé harmonické. [Režimy PSK ve Fldigi](https://www.w1hkj.org/FldigiHelp/mode_table_page.html) |
+| Feld Hell | `--mode feld-hell --tone 1000 --output hell.pgm` kreslí dvojitý rastr o 28 řádcích. Průběžné přehrání může vložit mezeru. Maximum je 900 s mono WAV při 8–48 kHz. [Protokol Feld Hell](https://wiki.oevsv.at/wiki/Hellschreiber) |
 | NAVTEX | 100 Bd, CCIR 476 a SITOR‑B s opakovanými kódy. Výchozí mark/space 1585/1415 Hz. `--station` a `--subject` filtrují celé zprávy. [Popis SITOR‑B a rámců NAVTEX](https://github.com/airframesio/xng/blob/master/docs/notes/NAVTEX.md) |
 | SSTV | Detekce VIS s paritou. Robot 36/72, Martin M1/M2, Scottie S1/S2, PD120/180/290. Export RGB PPM s příponou `.ppm`. Režim jednoho vstupu vyžaduje snímek od hlavičky VIS. [Specifikace časování SSTV](https://www.classicsstv.com/downloads/daytonpaper.pdf) |
-| WEFAX | PGM s příponou `.pgm`, volitelné LPM, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup. Průběžné přehrání se ukončí při rozpoznání sekvence APT 450 Hz. [Profily a tóny WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289) |
-| WSPR | Externí `wsprd` z WSJT‑X jako samostatný proces. Celý slot 12 kHz s názvem `YYMMDD_HHMM.wav` a frekvencí USB dial v MHz. Ve Windows použijte `wsprd.exe` s potřebnými DLL. [WSJT‑X v3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) |
+| WEFAX | PGM s příponou `.pgm`, volitelné LPM, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup dávkového režimu. Při průběžném přehrání 12kHz WAV zapne `--depth auto-deep` opravu z historie. Stav obsahuje počty chybějících a opravených řádků, příznak potvrzeného konce APT, ořezu a částečného výsledku. [Profily a tóny WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289) |
+| WSPR | Nativní dekodér pro 12, 24 nebo 48 kHz, až 900 s na WAV. Výstup obsahuje epochu, relativní čas, audio frekvenci, drift za rámec, skóre a text. `--wsprd` a `--dial-mhz` volí nezávislé srovnání v WSJT‑X na celém 12kHz slotu `YYMMDD_HHMM.wav`. [WSJT‑X v3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) |
+| Packet/APRS | Bell 202 při 1 200 Bd, AX.25 s kontrolou FCS. TSV obsahuje epochu, čas konce rámce od začátku přehrání, počet bajtů a čitelný rámec. Nezobrazitelné bajty se zapisují jako `\xHH`. Limit je 900 s na WAV. [AX.25 v2.2](https://tapr.org/pdf/AX25.2.2.pdf) · [Packet1200 WAV](https://bartg.org.uk/mode-samples/) |
 | DTMF | Rozpoznání dvojic tónů 4 × 4 včetně A–D. |
 
-Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 310 s pro SSTV a 900 s pro WEFAX. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
+Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 600 s pro průběžný NAVTEX, 310 s pro SSTV a 900 s pro WEFAX. Průběžné přehrání textu zpracuje i kratší koncový blok. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
 
 Výstup TSV pro FT režimy obsahuje audio frekvenci, odhad pozice synchronizace v okně, skóre synchronizace a text zprávy. Čas zahrnuje posun analýzy FFT a slouží pro relativní porovnání v témže nástroji. Skóre se uvádí v jednotkách dekodéru. UTC, kalibrované SNR a ekvivalent WSJT‑X `DT` vyžadují samostatnou časovou a úrovňovou kalibraci. Hashovaný volací znak bez známého protějšku se zobrazí jako `<...>`.
 

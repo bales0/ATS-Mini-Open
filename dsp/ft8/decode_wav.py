@@ -59,19 +59,23 @@ def main():
     parser.add_argument("--decoder", type=Path, default=project / "build" / "ft8" / executable)
     parser.add_argument("--replay-block", type=int, help="use streaming DSP in blocks of this many input samples")
     parser.add_argument("--replay-gap", type=int, help="reset streaming DSP before this input sample, relative to the start")
+    parser.add_argument("--replay-eof", action="store_true", help="search remaining complete FT frames at file end")
     parser.add_argument("--depth", choices=("fast", "normal", "auto-deep", "deep"),
-                        help="depth for FT streaming replay, default: normal")
+                        help="depth for FT, SSTV or WEFAX streaming replay, default: normal")
     parser.add_argument("--sstv-vis", help="streaming SSTV mid-frame mode: off, auto or a supported numeric VIS code")
     parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
-                                           "dtmf", "navtex", "sstv", "wefax", "wspr"), default="ft8")
-    parser.add_argument("--tone", type=float, help="CW or PSK31 audio tone (Hz), CW default is auto")
+                                           "psk250", "dtmf", "navtex", "sstv", "wefax", "wspr", "feld-hell",
+                                           "packet1200", "js8", "jt9", "jt65a", "jt65b", "fst4", "fst4w",
+                                           "mfsk16", "olivia", "domino11", "domino16", "jtty"), default="ft8")
+    parser.add_argument("--tone", type=float, help="CW, BPSK or Feld Hell audio tone (Hz), CW default is auto")
     parser.add_argument("--wpm", type=float, default=0, help="CW speed, zero for auto")
     parser.add_argument("--mark", type=float, help="RTTY or NAVTEX mark tone (Hz)")
     parser.add_argument("--space", type=float, help="RTTY space tone (Hz)")
     parser.add_argument("--baud", type=float, help="RTTY symbol rate")
+    parser.add_argument("--dwd-shift", type=int, choices=(85, 450), help="DWD shift in Hz, default: 450")
     parser.add_argument("--afc", type=float, default=0, help="RTTY frequency search radius (Hz)")
     parser.add_argument("--reverse", action="store_true", help="swap FSK tones or invert the WEFAX grayscale")
-    parser.add_argument("--output", type=Path, help="new output file, required for SSTV (PPM) and WEFAX (PGM)")
+    parser.add_argument("--output", type=Path, help="new output file, required for SSTV (PPM), WEFAX and Feld Hell (PGM)")
     parser.add_argument("--lpm", type=float, default=120, help="WEFAX lines per minute")
     parser.add_argument("--width", type=int, default=576, help="WEFAX output width in pixels")
     parser.add_argument("--slant", type=float, default=0, help="WEFAX horizontal correction in pixels per row")
@@ -85,15 +89,21 @@ def main():
 
     try:
         replay = args.replay_block is not None
+        if args.dwd_shift is not None and (args.mode != "rtty-dwd" or args.space is not None):
+            raise ValueError("--dwd-shift requires rtty-dwd and derives the space tone from mark")
         if replay and not 1 <= args.replay_block <= 65536:
             raise ValueError("replay block length must be within 1 to 65536 samples")
         if args.replay_gap is not None and (not replay or args.replay_gap <= 0):
             raise ValueError("replay gap requires --replay-block and a positive sample index")
         if args.sstv_vis is not None and (not replay or args.mode != "sstv"):
             raise ValueError("--sstv-vis requires SSTV streaming replay")
-        if args.depth is not None and (not replay or args.mode not in ("ft8", "ft4", "ft2")):
-            raise ValueError("--depth requires FT streaming replay")
-        if args.mode == "wspr":
+        if args.depth is not None and (not replay or
+                (args.mode not in ("ft8", "ft4", "ft2") and
+                 not (args.mode in ("sstv", "wefax") and args.depth in ("normal", "auto-deep")))):
+            raise ValueError("--depth requires FT streaming replay or SSTV/WEFAX in normal/auto-deep")
+        if args.replay_eof and (not replay or args.mode not in ("ft8", "ft4", "ft2")):
+            raise ValueError("--replay-eof requires FT streaming replay")
+        if args.mode == "wspr" and (args.wsprd is not None or args.dial_mhz is not None):
             if args.dial_mhz is None or args.start_sample or replay:
                 raise ValueError("WSPR requires --dial-mhz and an intact UTC-aligned recording")
             return deliver(wspr(args.wav, args.wsprd, args.dial_mhz), args.output)
@@ -113,6 +123,27 @@ def main():
                 if not replay:
                     frames = min(frames, {"ft8": 180000, "ft4": 90000, "ft2": 45000}[args.mode] * (rate // 12000))
                 native.append(str(rate))
+                if args.replay_eof:
+                    native.append("eof")
+            elif args.mode == "wspr":
+                if rate not in (12000, 24000, 48000) or frames > 900 * rate:
+                    raise ValueError("native WSPR accepts up to 900 seconds at 12000, 24000 or 48000 Hz")
+                native.append(str(rate))
+            elif args.mode == "feld-hell":
+                if args.output is None:
+                    raise ValueError("Feld Hell requires --output for the PGM raster")
+                if not 8000 <= rate <= 48000 or frames > 900 * rate:
+                    raise ValueError("Feld Hell accepts up to 900 seconds at 8000 to 48000 Hz")
+                native += [str(rate), str(args.tone if args.tone is not None else 1000)]
+            elif args.mode in ("js8", "jt9", "jt65a", "jt65b", "fst4", "fst4w", "jtty",
+                               "mfsk16", "olivia", "domino11", "domino16"):
+                if rate != 12000 or frames > 900 * rate:
+                    raise ValueError("framed FSK accepts up to 900 seconds at 12000 Hz")
+                native += [str(rate), str(args.tone if args.tone is not None else 1500)]
+            elif args.mode == "packet1200":
+                if not 8000 <= rate <= 48000 or frames > 900 * rate:
+                    raise ValueError("Packet 1200 accepts up to 900 seconds at 8000 to 48000 Hz")
+                native.append(str(rate))
             elif args.mode in ("sstv", "wefax"):
                 if args.output is None:
                     raise ValueError("image modes require --output")
@@ -130,8 +161,9 @@ def main():
                     native += [str(args.lpm), str(args.width), str(args.slant), str(int(args.reverse)),
                                str(int(args.phasing)), str(args.lines)]
             else:
-                if not 8000 <= rate <= 48000 or frames > 120 * rate:
-                    raise ValueError("text modes accept up to 120 seconds at 8000 to 48000 Hz")
+                limit = 600 if replay and args.mode == "navtex" else 120
+                if not 8000 <= rate <= 48000 or frames > limit * rate:
+                    raise ValueError(f"{args.mode} accepts up to {limit} seconds at 8000 to 48000 Hz")
                 native.append(str(rate))
                 if args.mode == "cw":
                     native += [str(args.tone if args.tone is not None else 0), str(args.wpm)]
@@ -142,7 +174,8 @@ def main():
                     navtex = args.mode == "navtex"
                     native[1] = "navtex" if navtex else "rtty"
                     mark = args.mark if args.mark is not None else (1585 if navtex else 2125)
-                    space = args.space if args.space is not None else mark + (-170 if navtex else (450 if dwd else 170))
+                    shift = -170 if navtex else ((args.dwd_shift or 450) if dwd else 170)
+                    space = args.space if args.space is not None else mark + shift
                     tones = [mark, space]
                     if args.reverse:
                         tones.reverse()
@@ -160,11 +193,18 @@ def main():
         filters = args.mode == "navtex" and (args.station or args.subject)
         result = subprocess.run(native, input=pcm, capture_output=bool(args.output or filters), check=False)
         if filters and result.returncode == 0:
-            text = result.stdout.decode("ascii", errors="replace").replace("\r", "")
-            pattern = r"(?ms)^ZCZC +([A-Z])([A-Z])\d{2}\s+.*?^NNNN(?=\s|$)"
-            frames = (m.group(0) for m in re.finditer(pattern, text)
-                      if (not args.station or m.group(1) in args.station.upper()) and
-                         (not args.subject or m.group(2) in args.subject.upper()))
+            text = re.sub(r"\r\n|\n\r|\r", "\n", result.stdout.decode("ascii", errors="replace"))
+            headers = list(re.finditer(r"(?m)(?:^|(?<=\*))ZCZC +([A-Z])([A-Z])\d{2}(?=\s|$)", text))
+            frames = []
+            for i, header in enumerate(headers):
+                if ((args.station and header.group(1) not in args.station.upper()) or
+                        (args.subject and header.group(2) not in args.subject.upper())):
+                    continue
+                limit = headers[i + 1].start() if i + 1 < len(headers) else len(text)
+                frame = text[header.start():limit]
+                end = re.search(r"(?m)^NNNN(?=\s|$)", frame)
+                if end:
+                    frames.append(frame[:end.end()])
             result.stdout = "\n".join(frames).encode("ascii")
         return deliver(result, args.output) if args.output or filters else result.returncode
     except (OSError, EOFError, ValueError, wave.Error, subprocess.TimeoutExpired) as error:

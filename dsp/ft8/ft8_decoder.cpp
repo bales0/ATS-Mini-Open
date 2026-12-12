@@ -15,6 +15,13 @@
 
 namespace ats {
 
+struct FtSyncTrack {
+    int startTick = -1;
+    int frequencyTick = 0;
+    int driftTick = 0;
+    int score = 0;
+};
+
 namespace {
 
 constexpr int maxCandidates = 200;
@@ -45,7 +52,7 @@ float syncTailTonePower(const std::int16_t* samples, std::size_t count, float hz
     return std::max(0.0f, previous * previous + older * older - coefficient * previous * older);
 }
 
-std::optional<float> latestSync(const monitor_t& monitor) {
+std::optional<float> latestSync(const monitor_t& monitor, FtSyncTrack& track) {
     const auto& wf = monitor.wf;
     const bool ft8 = wf.protocol == FTX_PROTOCOL_FT8;
     const int tones = ft8 ? 8 : 4;
@@ -54,6 +61,7 @@ std::optional<float> latestSync(const monitor_t& monitor) {
     if (first < 1) return {};
     int best = 0;
     float hz = 0;
+    int bestPhase = 0, bestBin = 0, bestGroup = 0;
     const auto groupScore = [&](const WF_ELEM_T* start, const std::uint8_t* pattern, int allowedMisses) {
         int score = 0;
         for (int i = 0; i < length; ++i) {
@@ -84,11 +92,39 @@ std::optional<float> latestSync(const monitor_t& monitor) {
                 if (!ft8 && groupScore(start + bin - FT4_SYNC_OFFSET * wf.block_stride,
                                        kFT4_Costas_pattern[group - 1], 1) < length * 10) continue;
                 best = score;
+                bestPhase = phase;
+                bestBin = bin;
+                bestGroup = group;
                 hz = (monitor.min_bin + bin + float(phase % wf.freq_osr) / wf.freq_osr) / monitor.symbol_period;
             }
         }
     }
-    return best ? std::optional<float>(hz) : std::nullopt;
+    if (!best) return {};
+    const int timeSub = bestPhase / wf.freq_osr;
+    const int freqTick = bestBin * wf.freq_osr + bestPhase % wf.freq_osr;
+    if (!ft8) {
+        track = {(first - 1 - bestGroup * FT4_SYNC_OFFSET) * wf.time_osr + timeSub, freqTick, 0, best};
+        return hz;
+    }
+    // A single strong group gives an immediate indication. Verify its earlier
+    // counterpart before using it as a timing and frequency hint for AUTO DEEP.
+    for (int groupsBack = 2; groupsBack >= 1; --groupsBack) {
+        const int earlier = first - groupsBack * FT8_SYNC_OFFSET;
+        if (earlier < 0) continue;
+        int bestEarlier = length * 7;
+        for (int shift = -2; shift <= 2; ++shift) {
+            const int tick = freqTick + shift;
+            if (tick < 0 || tick / wf.freq_osr + tones > wf.num_bins) continue;
+            const auto* row = wf.mag + earlier * wf.block_stride +
+                              (timeSub * wf.freq_osr + tick % wf.freq_osr) * wf.num_bins + tick / wf.freq_osr;
+            const int score = groupScore(row, kFT8_Costas_pattern, 2);
+            if (score <= bestEarlier) continue;
+            bestEarlier = score;
+            track = {earlier * wf.time_osr + timeSub, tick, (freqTick - tick) / groupsBack, best + score};
+        }
+        if (track.startTick >= 0) break;
+    }
+    return hz;
 }
 
 float snrIn2500Hz(const monitor_t& monitor, const ftx_candidate_t& candidate) {
@@ -170,6 +206,7 @@ struct Ft8Decoder::State {
     std::array<float, symbolSamples> symbol{};
     std::size_t samples = 0;
     std::optional<float> syncHz;
+    std::array<FtSyncTrack, 4> syncTracks{};
     const std::size_t windowSamples;
     const std::size_t requiredSamples;
 
@@ -196,6 +233,7 @@ void Ft8Decoder::reset() {
     monitor_reset(&state_->monitor);
     state_->samples = 0;
     state_->syncHz.reset();
+    state_->syncTracks = {};
 }
 
 void Ft8Decoder::append(const std::int16_t* samples, std::size_t count, bool observeSync) {
@@ -211,7 +249,18 @@ void Ft8Decoder::append(const std::int16_t* samples, std::size_t count, bool obs
             monitor_process(&state.monitor, state.symbol.data());
             if (observeSync) {
                 // Scan at most one new symbol at a time, keeping the FFT history shared with LIVE.
-                if (auto hz = latestSync(state.monitor)) state.syncHz = hz;
+                FtSyncTrack track;
+                if (auto hz = latestSync(state.monitor, track)) state.syncHz = hz;
+                if (track.startTick >= 0) {
+                    auto existing = std::find_if(state.syncTracks.begin(), state.syncTracks.end(), [&](const auto& other) {
+                        return other.startTick >= 0 && std::abs(other.startTick - track.startTick) <= 1 &&
+                               std::abs(other.frequencyTick - track.frequencyTick) <= 2;
+                    });
+                    if (existing == state.syncTracks.end())
+                        existing = std::min_element(state.syncTracks.begin(), state.syncTracks.end(),
+                            [](const auto& a, const auto& b) { return a.score < b.score; });
+                    if (track.score > existing->score) *existing = track;
+                }
             }
             offset = 0;
         }
@@ -266,19 +315,32 @@ std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled, FtDriftR
     std::memmove(wf.mag, wf.mag + advance * wf.block_stride,
                  retained * wf.block_stride * sizeof(wf.mag[0]));
     wf.num_blocks = retained;
+    for (auto& track : state_->syncTracks) {
+        track.startTick -= advance * wf.time_osr;
+        if (track.startTick < 0) track = {};
+    }
     state_->samples = static_cast<std::size_t>(retained) * monitor.block_size;
     return messages;
 }
 
+std::vector<Ft8Message> Ft8Decoder::finish(FtDepth depth, FtDriftRetries* retries) const {
+    if (retries) retries->count = 0;
+    return analyze(true, depth, true, retries, true);
+}
+
 std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, bool completeFramesOnly,
-                                           FtDriftRetries* retries) const {
+                                           FtDriftRetries* retries, bool endOfInput) const {
     const auto& monitor = state_->monitor;
     const auto& waterfall = monitor.wf;
     const int candidateLimit = depth == FtDepth::Fast ? 64 : depth == FtDepth::Deep ? maxCandidates : 140;
     const int iterations = depth == FtDepth::Fast ? 15 : depth == FtDepth::Deep ? 40 : 25;
     const int score = depth == FtDepth::Deep ? 8 : minSyncScore;
     std::array<ftx_candidate_t, maxCandidates> candidates;
-    const int lastComplete = waterfall.num_blocks - static_cast<int>(state_->requiredSamples / monitor.block_size) - 2;
+    // At EOF there is no next live window. Search the remaining starts for
+    // which all frame rows exist, using only magnitudes made from real input.
+    const int lastComplete = waterfall.num_blocks - static_cast<int>(state_->requiredSamples / monitor.block_size) -
+        (endOfInput ? 0 : 2);
+    if (completeFramesOnly && lastComplete < 0) return {};
     const int count = completeFramesOnly ?
         ftx_find_candidates_range(&waterfall, candidateLimit, candidates.data(), score, 0, lastComplete) :
         ftx_find_candidates(&waterfall, candidateLimit, candidates.data(), score);
@@ -288,6 +350,23 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
     std::vector<Ft8Message> messages;
     int driftRetries = depth == FtDepth::Deep ? 8 : 0;
     int preparationBudget = retries ? 4 : 0;
+    std::array<int, 5> refineCandidates;
+    std::size_t refineCount = 0;
+    int trackedCandidate = -1;
+    int trackedScore = 0;
+    const float identityHz = monitor.symbol_period < 0.035f ? ftRetryFrequencyTolerance(FtProtocol::Ft2) :
+                             waterfall.protocol == FTX_PROTOCOL_FT4 ? ftRetryFrequencyTolerance(FtProtocol::Ft4) :
+                             ftRetryFrequencyTolerance(FtProtocol::Ft8);
+    const auto prepareJob = [&](FtDriftRetry& job, const ftx_candidate_t& candidate, float freqShift, int timeShift) {
+        const int time = candidate.time_offset * waterfall.time_osr + candidate.time_sub + timeShift;
+        job.endSample = state_->requiredSamples + time * monitor.block_size / waterfall.time_osr;
+        job.audioHz = (monitor.min_bin + candidate.freq_offset +
+                       (candidate.freq_sub + freqShift) / waterfall.freq_osr) / monitor.symbol_period;
+        job.offsetSeconds = static_cast<float>(time) / waterfall.time_osr * monitor.symbol_period;
+        job.syncScore = candidate.score;
+        job.snrDb = snrIn2500Hz(monitor, candidate);
+        job.ft8 = waterfall.protocol == FTX_PROTOCOL_FT8;
+    };
     for (int i = 0; i < count; ++i) {
 #ifdef ARDUINO_ARCH_ESP32
         if (i % 8 == 0) vTaskDelay(1);
@@ -300,20 +379,25 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
         ftx_message_t payload{};
         ftx_decode_status_t status{};
         if (!ftx_decode_candidate(&waterfall, &candidate, iterations, &payload, &status)) {
-            if (preparationBudget && retries->count < retries->jobs.size() &&
+            if (retries && candidate.score >= minSyncScore && status.ldpc_errors > 0 && status.ldpc_errors <= 32) {
+                if (refineCount < refineCandidates.size()) refineCandidates[refineCount++] = i;
+                const int start = candidate.time_offset * waterfall.time_osr + candidate.time_sub;
+                const int frequency = candidate.freq_offset * waterfall.freq_osr + candidate.freq_sub;
+                for (const auto& track : state_->syncTracks) {
+                    if (track.startTick >= 0 && std::abs(start - track.startTick) <= 1 &&
+                        std::abs(frequency - (track.frequencyTick + track.driftTick)) <= 2 && track.score > trackedScore) {
+                        trackedCandidate = i;
+                        trackedScore = track.score;
+                    }
+                }
+            }
+            if (preparationBudget && retries->count < FtDriftRetries::driftJobs &&
                 candidate.score >= minSyncScore + 2 && status.ldpc_errors <= 24) {
                 --preparationBudget;
                 auto& job = retries->jobs[retries->count];
                 float centerShift = 0;
                 if (ftx_prepare_drift(&waterfall, &candidate, job.likelihood.data(), &centerShift)) {
-                    job.endSample = state_->requiredSamples +
-                        candidate.time_offset * monitor.block_size +
-                        candidate.time_sub * monitor.block_size / waterfall.time_osr;
-                    job.audioHz = hz + centerShift / (waterfall.freq_osr * monitor.symbol_period);
-                    job.offsetSeconds = seconds;
-                    job.syncScore = candidate.score;
-                    job.snrDb = snrIn2500Hz(monitor, candidate);
-                    job.ft8 = waterfall.protocol == FTX_PROTOCOL_FT8;
+                    prepareJob(job, candidate, centerShift, 0);
                     ++retries->count;
                 }
             }
@@ -321,8 +405,11 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
             --driftRetries;
             if (!ftx_decode_with_drift(&waterfall, &candidate, iterations, &payload, &status)) continue;
         }
-        const auto samePayload = [&payload](const ftx_message_t& other) {
-            return std::memcmp(payload.payload, other.payload, sizeof(payload.payload)) == 0;
+        const auto samePayload = [&](const ftx_message_t& other) {
+            const auto& previous = messages[&other - decoded.data()];
+            return std::memcmp(payload.payload, other.payload, sizeof(payload.payload)) == 0 &&
+                   std::abs(previous.offsetSeconds - seconds) < 0.4f &&
+                   std::abs(previous.audioHz - hz) < identityHz;
         };
         if (std::any_of(decoded.begin(), decodedEnd, samePayload)) {
             continue;
@@ -336,6 +423,27 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
         *decodedEnd++ = payload;
         const float snr = estimateSnr ? snrIn2500Hz(monitor, candidate) : std::numeric_limits<float>::quiet_NaN();
         messages.push_back({hz, seconds, candidate.score, text, snr});
+    }
+    if (retries) {
+        auto& job = retries->jobs[retries->count];
+        const auto tryRefined = [&](int index) {
+            const auto& candidate = candidates[index];
+            float centerShift;
+            int timeShift;
+            if (ftx_prepare_refined(&waterfall, &candidate, job.likelihood.data(), &centerShift, &timeShift)) {
+                prepareJob(job, candidate, centerShift, timeShift);
+                return true;
+            }
+            return false;
+        };
+        bool prepared = false;
+        for (std::size_t i = 0; !prepared && i < refineCount; ++i) {
+            prepared = tryRefined(refineCandidates[i]);
+        }
+        const auto end = refineCandidates.begin() + refineCount;
+        if (!prepared && trackedCandidate >= 0 && std::find(refineCandidates.begin(), end, trackedCandidate) == end)
+            prepared = tryRefined(trackedCandidate);
+        if (prepared) ++retries->count;
     }
     return messages;
 }

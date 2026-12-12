@@ -8,4 +8,16 @@ FT8, FT4 a FT2 mají volbu AUTO DEEP. Při volné kapacitě zkouší znovu pře�
 
 AUTO DEEP může u dodatečně přečtené zprávy zpřesnit audio frekvenci. Pokusy o přečtení pokračují i při nedostupné zvukové historii. Webová diagnostika ukazuje, jestli byl k dispozici potřebný úsek zvuku.
 
-Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX rozpozná koncovou sekvenci APT a umožní stáhnout přerušený fax.
+AUTO DEEP může přečíst další zprávy FT8, FT4 a FT2 při frekvenčním driftu nebo nepřesném časování. Shodný text ze dvou různých frekvencí může být zobrazen samostatně.
+
+SSTV spolehlivěji zachytí začátek obrazu Robot a Scottie. Volitelný AUTO DEEP může obnovit řádky po krátkém výpadku synchronizace a export BMP uvádí počet oprav.
+
+Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX ukazuje start APT a fázování, umožňuje obnovit dostupné chybějící řádky v AUTO DEEP a při stažení přerušeného faxu označuje částečný nebo oříznutý obraz.
+
+RTTY a PSK zobrazují text dřív. RTTY DWD umožňuje zvolit zdvih 85 nebo 450 Hz a NAVTEX umí potlačit příjem nedávno dokončené zprávy. Export textových dekodérů přidává čas analyzovaného bloku a odhad kvality.
+
+Digitální panel přijímá WSPR přímo na rádiu i bez nastavených hodin. Zobrazuje průběh a synchronizaci příjmu, export TSV uvádí také odhad frekvenčního driftu.
+
+Digitální panel přijímá PSK250 a Feld Hell. Feld Hell zobrazuje přicházející text jako dvojitý rastr a umožňuje stáhnout poslední část jako BMP.
+
+Digitální panel přijímá Packet/APRS při 1 200 Bd. Ukazuje rozpoznanou synchronizaci během příjmu a umožňuje stáhnout poslední platné rámce jako TSV.

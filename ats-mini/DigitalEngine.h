@@ -4,15 +4,22 @@
 #include <cstdlib>
 #include <memory>
 
+class String;
+
 namespace digital {
 
-enum class Mode : uint8_t { Spectrum, Ft8, Ft4, Ft2, Cw, Rtty, RttyDwd, Navtex, Psk31, Psk63, Psk125, Dtmf, Sstv, Wefax, Back };
+enum class Mode : uint8_t {
+  Spectrum, Ft8, Ft4, Ft2, Cw, Rtty, RttyDwd, Navtex, Psk31, Psk63, Psk125, Psk250, Dtmf, Sstv, Wefax, Wspr, FeldHell,
+  Packet1200, Js8, Fst4, Fst4w, Back
+};
 inline constexpr bool isFt(Mode mode) {
   return mode == Mode::Ft8 || mode == Mode::Ft4 || mode == Mode::Ft2;
 }
 inline constexpr bool isImage(Mode mode) { return mode == Mode::Sstv || mode == Mode::Wefax; }
+inline constexpr bool isFramedFsk(Mode mode) { return mode == Mode::Js8 || mode == Mode::Fst4 || mode == Mode::Fst4w; }
+inline constexpr bool usesTimeSync(Mode mode) { return isFt(mode) || mode == Mode::Wspr; }
 enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
-enum class Signal : uint8_t { None, Tone, Carrier, Fsk, Data, Sync, Vis, Phasing, Video };
+enum class Signal : uint8_t { None, Tone, Carrier, Fsk, WsprSync, PacketSync, FramedSync, Data, Sync, Vis, Apt, Phasing, Video, HellTiming };
 enum class TimeSync : uint8_t { Auto, Signal, Utc };
 enum class Depth : uint8_t { Fast, Normal, Deep, AutoDeep };
 struct Config {
@@ -22,8 +29,11 @@ struct Config {
   uint16_t cwTone = 0;
   uint8_t cwWpm = 0;
   uint16_t pskTone = 1000;
+  uint16_t hellTone = 1000;
+  uint16_t framedTone = 1500;
   uint16_t mark = 2125;
   uint16_t shift = 170;
+  uint16_t dwdShift = 450;
   uint16_t navtexMark = 1585;
   char navtexStation = '\0';
   char navtexSubject = '\0';
@@ -34,8 +44,10 @@ struct Config {
   int8_t faxSlant = 0; // Tenths of a pixel per line.
   bool faxReverse = false;
   bool faxAutoPhase = true;
+  bool faxRepair = false;
   int16_t sstvMidFrameVis = -1;
   bool sstvAfc = true;
+  bool sstvRepair = false;
   uint8_t waterfallRate = 12;
   uint8_t waterfallRange = 90;
   bool reverse = false;
@@ -54,6 +66,8 @@ struct Result {
   float metric;
   char text[96];
   int64_t signalUs;
+  float quality;
+  float driftHz;
 };
 
 struct Snapshot {
@@ -80,6 +94,9 @@ struct Snapshot {
   uint32_t pcmCancelled;
   uint32_t pcmInconclusive;
   uint32_t pcmMaxUs;
+  uint32_t wsprExpiredStarts;
+  uint32_t wsprWorkMaxUs;
+  uint32_t packetFrames, packetBadFcs, packetMalformed;
   float adcRateHz;
   float adcRateSpreadHz;
   uint32_t maxDecodeUs;
@@ -94,16 +111,19 @@ struct Snapshot {
   uint16_t rail;
   uint8_t head;
   uint8_t count;
+  uint8_t wsprSeconds;
   uint8_t waterfallRange;
   bool spectrumValid;
   bool deepAvailable;
   bool pcmHistoryAvailable;
+  bool wsprSearching;
   State state;
   Signal signal;
   Mode mode;
 };
 
 constexpr unsigned ImagePreviewWidth = 160;
+constexpr unsigned HellWidth = 304;
 
 struct ImageInfo {
   uint32_t serial;
@@ -111,18 +131,25 @@ struct ImageInfo {
   bool interrupted, complete;
   bool partial;
   unsigned missing;
+  unsigned repaired;
+  bool cropped;
 };
 
 struct ReceivedImage {
   std::unique_ptr<uint16_t, decltype(&std::free)> color{nullptr, &std::free};
   std::unique_ptr<uint8_t, decltype(&std::free)> gray{nullptr, &std::free};
   unsigned width = 0, height = 0;
+  unsigned repaired = 0;
+  bool cropped = false;
   bool partial = false;
 };
 
 ImageInfo imageInfo(Mode mode);
 bool imagePreviewRow(Mode mode, uint32_t serial, unsigned row, uint16_t *pixels);
-std::shared_ptr<const ReceivedImage> exportImage(Mode mode);
+std::shared_ptr<const ReceivedImage> exportImage(Mode mode, bool &busy);
+unsigned hellPreview(uint8_t *columns, unsigned capacity);
+std::shared_ptr<const ReceivedImage> exportHell(bool &busy);
+String exportPackets();
 void finishWefax();
 
 constexpr unsigned RecordingRate = 12000;

@@ -49,6 +49,8 @@ static void heapify_up(ftx_candidate_t heap[], int heap_size);
 
 static void ft4_extract_symbol(const WF_ELEM_T* wf, float* logl);
 static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl);
+static void ft4_soft_bits(const float* magnitudes, float* logl);
+static void ft8_soft_bits(const float* magnitudes, float* logl);
 static void ft8_decode_multi_symbols(const WF_ELEM_T* wf, int num_bins, int n_syms, int bit_idx, float* log174);
 
 static const WF_ELEM_T* get_cand_mag(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate, int block)
@@ -502,6 +504,132 @@ bool ftx_decode_with_drift(const ftx_waterfall_t* wf, const ftx_candidate_t* can
            ftx_decode_likelihood(wf->protocol, log174, max_iterations, message, status, NULL, NULL);
 }
 
+// Scores are normalized per group. The observations are separated by a fixed
+// number of symbols, so their group indices can be used to fit a linear drift.
+static bool fit_sync_track(const ftx_waterfall_t* wf, const ftx_candidate_t* candidate,
+                           ftx_drift_t* drift, float* quality)
+{
+    const bool ft4 = wf->protocol == FTX_PROTOCOL_FT4;
+    const int tones = ft4 ? 4 : 8;
+    const int length = ft4 ? FT4_LENGTH_SYNC : FT8_LENGTH_SYNC;
+    const int groups = ft4 ? FT4_NUM_SYNC : FT8_NUM_SYNC;
+    const int spacing = ft4 ? FT4_SYNC_OFFSET : FT8_SYNC_OFFSET;
+    const int first = ft4 ? 1 : 0;
+    float offsets[FT4_NUM_SYNC];
+    float sum = 0, slope = 0, weight = 0;
+    *quality = 0;
+    for (int group = 0; group < groups; ++group)
+    {
+        const int start = candidate->time_offset + first + group * spacing;
+        if (start < 0 || start + length > wf->num_blocks)
+            return false;
+        const uint8_t* pattern = ft4 ? kFT4_Costas_pattern[group] : kFT8_Costas_pattern;
+        float scores[7];
+        int best = 3;
+        for (int i = 0; i < 7; ++i)
+        {
+            ftx_candidate_t shifted;
+            scores[i] = -1000;
+            if (!shift_frequency(wf, candidate, i - 3, tones, &shifted))
+                continue;
+            int total = 0;
+            for (int symbol = 0; symbol < length; ++symbol)
+            {
+                const WF_ELEM_T* mags = get_cand_mag(wf, &shifted, start + symbol);
+                const int mag = WF_ELEM_MAG_INT(mags[pattern[symbol]]);
+                for (int tone = 0; tone < tones; ++tone)
+                    if (tone != pattern[symbol])
+                        total += mag - WF_ELEM_MAG_INT(mags[tone]);
+            }
+            scores[i] = (float)total / (length * (tones - 1));
+        }
+        for (int i = 0; i < 7; ++i)
+            if (scores[i] > scores[best])
+                best = i;
+        if (scores[best] < 5)
+            return false;
+        float fractional = 0;
+        if (best > 0 && best < 6 && scores[best - 1] > -1000 && scores[best + 1] > -1000)
+        {
+            const float curve = 2 * scores[best] - scores[best - 1] - scores[best + 1];
+            if (curve > 1)
+                fractional = (scores[best + 1] - scores[best - 1]) / (2 * curve);
+        }
+        offsets[group] = best - 3 + fractional;
+        const float x = group - (groups - 1) * 0.5f;
+        sum += offsets[group];
+        slope += x * offsets[group];
+        weight += x * x;
+        *quality += scores[best];
+    }
+    const float mean = sum / groups;
+    const float per_group = slope / weight;
+    for (int group = 0; group < groups; ++group)
+        if (fabsf(offsets[group] - (mean + (group - (groups - 1) * 0.5f) * per_group)) > 1.15f)
+            return false;
+    drift->slope = per_group / spacing;
+    drift->intercept = mean - drift->slope * (first + (length - 1 + (groups - 1) * spacing) * 0.5f);
+    return true;
+}
+
+bool ftx_prepare_refined(const ftx_waterfall_t* wf, const ftx_candidate_t* cand, float* log174,
+                         float* center_shift, int* time_shift)
+{
+    ftx_drift_t drift = {0};
+    ftx_candidate_t chosen = *cand;
+    float best = 0;
+    // Test the neighboring time phases using only known sync tones.
+    for (int step = -1; step <= 1; ++step)
+    {
+        const int tick = cand->time_offset * wf->time_osr + cand->time_sub + step;
+        if (tick < 0)
+            continue;
+        ftx_candidate_t shifted = *cand;
+        shifted.time_offset = tick / wf->time_osr;
+        shifted.time_sub = tick % wf->time_osr;
+        ftx_drift_t proposed;
+        float quality;
+        if (fit_sync_track(wf, &shifted, &proposed, &quality) && quality > best)
+        {
+            chosen = shifted;
+            drift = proposed;
+            best = quality;
+            *time_shift = step;
+        }
+    }
+    if (best == 0)
+        return false;
+    const bool ft4 = wf->protocol == FTX_PROTOCOL_FT4;
+    const int tones = ft4 ? 4 : 8;
+    const int symbols = ft4 ? FT4_ND : FT8_ND;
+    const int bits = ft4 ? 2 : 3;
+    const uint8_t* gray = ft4 ? kFT4_Gray_map : kFT8_Gray_map;
+    *center_shift = drift.intercept + drift.slope * ((ft4 ? FT4_NN : FT8_NN) - 1) * 0.5f;
+    for (int i = 0; i < symbols; ++i)
+    {
+        const int symbol = i + (ft4 ? (i < 29 ? 5 : i < 58 ? 9 : 13) : (i < 29 ? 7 : 14));
+        const int block = chosen.time_offset + symbol;
+        const float offset = drift.intercept + drift.slope * symbol;
+        const int bin = (int)floorf(offset);
+        const float fraction = offset - bin;
+        ftx_candidate_t lo, hi;
+        if (block < 0 || block >= wf->num_blocks
+            || !shift_frequency(wf, &chosen, bin, tones, &lo)
+            || !shift_frequency(wf, &chosen, bin + 1, tones, &hi))
+            return false;
+        const WF_ELEM_T* a = get_cand_mag(wf, &lo, block);
+        const WF_ELEM_T* b = get_cand_mag(wf, &hi, block);
+        float magnitudes[8];
+        for (int tone = 0; tone < tones; ++tone)
+            magnitudes[tone] = (1 - fraction) * WF_ELEM_MAG(a[gray[tone]]) + fraction * WF_ELEM_MAG(b[gray[tone]]);
+        if (ft4)
+            ft4_soft_bits(magnitudes, log174 + bits * i);
+        else
+            ft8_soft_bits(magnitudes, log174 + bits * i);
+    }
+    return ftx_normalize_logl(log174);
+}
+
 static float max2(float a, float b)
 {
     return (a >= b) ? a : b;
@@ -576,6 +704,11 @@ static void ft4_extract_symbol(const WF_ELEM_T* wf, float* logl)
         s2[j] = WF_ELEM_MAG(wf[kFT4_Gray_map[j]]);
     }
 
+    ft4_soft_bits(s2, logl);
+}
+
+static void ft4_soft_bits(const float* s2, float* logl)
+{
     logl[0] = max2(s2[2], s2[3]) - max2(s2[0], s2[1]);
     logl[1] = max2(s2[1], s2[3]) - max2(s2[0], s2[2]);
 }
@@ -592,9 +725,7 @@ static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl)
         s2[j] = WF_ELEM_MAG(wf[kFT8_Gray_map[j]]);
     }
 
-    logl[0] = max4(s2[4], s2[5], s2[6], s2[7]) - max4(s2[0], s2[1], s2[2], s2[3]);
-    logl[1] = max4(s2[2], s2[3], s2[6], s2[7]) - max4(s2[0], s2[1], s2[4], s2[5]);
-    logl[2] = max4(s2[1], s2[3], s2[5], s2[7]) - max4(s2[0], s2[2], s2[4], s2[6]);
+    ft8_soft_bits(s2, logl);
 #else
     float a[7] = {
         // (float)wf[7] - (float)wf[0], // 0: p(111) / p(000)
@@ -623,6 +754,13 @@ static void ft8_extract_symbol(const WF_ELEM_T* wf, float* logl)
 }
 
 // Compute unnormalized log likelihood log(p(1) / p(0)) of bits corresponding to several FSK symbols at once
+static void ft8_soft_bits(const float* s2, float* logl)
+{
+    logl[0] = max4(s2[4], s2[5], s2[6], s2[7]) - max4(s2[0], s2[1], s2[2], s2[3]);
+    logl[1] = max4(s2[2], s2[3], s2[6], s2[7]) - max4(s2[0], s2[1], s2[4], s2[5]);
+    logl[2] = max4(s2[1], s2[3], s2[5], s2[7]) - max4(s2[0], s2[2], s2[4], s2[6]);
+}
+
 static void ft8_decode_multi_symbols(const WF_ELEM_T* wf, int num_bins, int n_syms, int bit_idx, float* log174)
 {
     const int n_bits = 3 * n_syms;
