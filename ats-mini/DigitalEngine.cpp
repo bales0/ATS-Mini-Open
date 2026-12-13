@@ -1878,6 +1878,9 @@ void stop() {
 }
 
 bool running() { return session.requested; }
+#ifdef ATS_LOCAL_FM_LAB
+bool idle() { return !session.requested && !session.capturing && !session.decoding; }
+#endif
 
 void poll(bool validUtc) {
   session.haveClock = validUtc;

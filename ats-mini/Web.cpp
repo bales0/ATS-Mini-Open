@@ -1,6 +1,7 @@
 #include "Web.h"
 #include "Common.h"
 #include "Digital.h"
+#include "InternetRadio.h"
 #ifdef ATS_ADC1_MOD
 #include "DigitalEngine.h"
 #include <AtsOpenDsp.h>
@@ -122,6 +123,9 @@ static void webRecordingDownload(AsyncWebServerRequest *request, bool wav) {
 
 static void webStartRecording(AsyncWebServerRequest *request) {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) return request->send(409, "text/plain", "Local FM is active.");
+#endif
   if(!usesAdc1Audio()) return request->send(404);
   unsigned seconds = digital::MaxRecordingSeconds;
   if(request->hasParam("seconds", true)) {
@@ -457,6 +461,34 @@ void webInit()
   });
   server.on("/wifi", HTTP_POST, webSetWiFi);
 
+#ifdef ATS_UNIVERSAL
+  server.on("/internet-radio", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    request->send(200, "text/html; charset=utf-8",
+      "<!doctype html><meta charset=utf-8><title>Internet radio | Internetové rádio</title>"
+      "<h1>Internet radio | Internetové rádio</h1><form method=post>"
+      "<label>Station / Stanice <select name=slot><option>1</option><option>2</option><option>3</option></select></label> "
+      "<label>MP3 stream URL <input name=url type=url maxlength=512 required></label> "
+      "<button>Save URL / Uložit URL</button></form>"
+      "<p>Start the PCM test on the receiver. Test PCM spusťte na přijímači.</p>");
+  });
+  server.on("/internet-radio", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    const auto* param = request->getParam("url", true);
+    const auto* slot = request->getParam("slot", true);
+    if(!param || !slot || slot->value().length() != 1)
+      return request->send(400, "text/plain", "Invalid HTTP(S) URL.");
+    const auto result = internetRadio::setUrl(slot->value()[0] - '1', {param->value().c_str(), param->value().length()});
+    switch(result)
+    {
+      case internetRadio::Save::Busy: return request->send(409, "text/plain", "Stop the PCM test first.");
+      case internetRadio::Save::Invalid: return request->send(400, "text/plain", "Invalid URL or station.");
+      case internetRadio::Save::StorageError: return request->send(503, "text/plain", "Unable to save the URL.");
+      case internetRadio::Save::Ok: return request->redirect("/internet-radio");
+    }
+  });
+#endif
+
   server.on("/screenshot.bmp", HTTP_GET, [] (AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     if(const char *error = webScreenshotAcquire())
@@ -724,6 +756,9 @@ static bool webConfigPower(AsyncWebServerRequest *request, const char *name, int
 void webSetConfig(AsyncWebServerRequest *request)
 {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) return request->send(409, "text/plain", "Local FM is active.");
+#endif
 
   int layout, region, stereo, brightness, sleepTimer, sleepMode, offTimer;
   int usbMode, tcpMode, bleMode, rds, wifiPowerDbm, blePowerDbm;

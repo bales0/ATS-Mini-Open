@@ -5,6 +5,7 @@
 #include "ParserAdhoc.h"
 #include "ParserKenwood.h"
 #include "ParserFmDx.h"
+#include "InternetRadio.h"
 
 static constexpr uint32_t REMOTE_INPUT_TIMEOUT_MS = 30000;
 
@@ -44,7 +45,11 @@ static bool remotePoll(Stream* output, RemoteState& state, RemoteReadInput readI
       return scanning;
     }
     // Observe connection changes before timeout or periodic output.
-    if(output && i == 0) remoteTickSession(*output, state, protocol);
+    if(output && i == 0
+#ifdef ATS_LOCAL_FM_LAB
+       && !internetRadio::ownsRadio()
+#endif
+      ) remoteTickSession(*output, state, protocol);
     if(input == InputEvent::NoData) return false;
 
     if(!output)
@@ -70,6 +75,14 @@ static bool remotePoll(Stream* output, RemoteState& state, RemoteReadInput readI
     {
       case FrameEvent::None: continue;
       case FrameEvent::Ready:
+#ifdef ATS_LOCAL_FM_LAB
+        if(internetRadio::ownsRadio())
+        {
+          if(protocol == RemoteProtocol::Kenwood) remoteKenwoodError(*output);
+          else output->println("Busy: Local FM");
+          return false;
+        }
+#endif
         if(protocol == RemoteProtocol::Kenwood) return remoteKenwoodFrame(*output, state.kenwood, frame);
         if(protocol == RemoteProtocol::FmDx) return remoteFmDxFrame(*output, state.fmdx, frame);
         return remoteAdhocFrame(*output, state.adhoc, frame);

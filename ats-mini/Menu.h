@@ -57,6 +57,7 @@
 #define CMD_AMP_CLASS  0x3900 //-+
 #ifdef ATS_UNIVERSAL
 #define CMD_HW_WIRING  0x3A00 //-+
+#define CMD_STREAM_DIAG 0x3B00
 #endif
 
 // UI Layouts
@@ -177,6 +178,10 @@ void doFmStereo(int16_t enc);
 void doRDSMode(int16_t enc);
 void doBandwidth(int16_t enc);
 void doVolume(int16_t enc);
+#ifdef ATS_LOCAL_FM_LAB
+bool internetRadioPhysical(bool shortPress);
+void internetRadioDisarm();
+#endif
 void doSquelch(int16_t enc);
 void doBrt(int16_t enc);
 void doCal(int16_t enc);

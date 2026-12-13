@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include "Common.h"
 #include "Digital.h"
+#include "InternetRadio.h"
 #include <Wire.h>
 #include "Rotary.h"
 #include "Button.h"
@@ -847,6 +848,14 @@ void loop()
   }
   else if(!rotatedDuringPress && (button.wasClicked || button.wasShortPressed))
   {
+#ifdef ATS_LOCAL_FM_LAB
+    if(internetRadioPhysical(button.wasShortPressed))
+    {
+      needRedraw = true;
+      elapsedSleep = elapsedCommand = millis();
+    }
+    else
+#endif
 #ifdef ATS_ADC1_MOD
     if(button.wasShortPressed && !sleepOn() && digitalPhysicalShortPress())
     {
@@ -859,10 +868,31 @@ void loop()
   }
 
   // Each source executes independently, so simultaneous inputs are not lost.
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::tickLab();
+#endif
   needRedraw |= usbLoop(usbModeIdx);
   needRedraw |= bleLoop(bleModeIdx);
   needRedraw |= tcpLoop(tcpModeIdx);
   uint32_t currentTime = millis();
+#ifdef ATS_UNIVERSAL
+  if(currentCmd != CMD_STREAM_DIAG || sleepOn())
+  {
+    internetRadio::stop();
+#ifdef ATS_LOCAL_FM_LAB
+    internetRadioDisarm();
+#endif
+  }
+  else
+  {
+    static uint32_t lastStreamRefresh = 0;
+    if(currentTime - lastStreamRefresh >= 250)
+    {
+      lastStreamRefresh = currentTime;
+      needRedraw = true;
+    }
+  }
+#endif
   const bool heldRotation = physicalPushAndRotate || blePushAndRotate();
   needRedraw |= heldRotation != pushAndRotate;
   pushAndRotate = heldRotation;
@@ -874,6 +904,9 @@ void loop()
     if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY
 #ifdef ATS_ADC1_MOD
        && currentCmd != CMD_DIGITAL
+#endif
+#ifdef ATS_UNIVERSAL
+       && currentCmd != CMD_STREAM_DIAG
 #endif
       )
     {
@@ -892,14 +925,22 @@ void loop()
     elapsedSleep = elapsedCommand = currentTime = millis();
   }
 
-  if((currentTime - elapsedRSSI) > MIN_ELAPSED_RSSI_TIME)
+  if((currentTime - elapsedRSSI) > MIN_ELAPSED_RSSI_TIME
+#ifdef ATS_LOCAL_FM_LAB
+     && !internetRadio::ownsRadio()
+#endif
+    )
   {
     needRedraw |= processRssiSnr();
     elapsedRSSI = currentTime;
   }
 
   // Periodically check received RDS information
-  if((currentTime - lastRDSCheck) > RDS_CHECK_TIME)
+  if((currentTime - lastRDSCheck) > RDS_CHECK_TIME
+#ifdef ATS_LOCAL_FM_LAB
+     && !internetRadio::ownsRadio()
+#endif
+    )
   {
     needRedraw |= (currentMode == FM) && checkRds();
     lastRDSCheck = currentTime;
@@ -917,7 +958,10 @@ void loop()
   prefsTickTime();
 
   // Apply queued web operations, then advance WiFi and time synchronization.
-  needRedraw |= webTick();
+#ifdef ATS_LOCAL_FM_LAB
+  if(!internetRadio::ownsRadio())
+#endif
+    needRedraw |= webTick();
   needRedraw |= netTickTime();
 
   // Update clock display

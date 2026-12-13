@@ -9,3 +9,5 @@ The host and ADC1_MOD FT decoders use the same receive-side subset of Karlis Gob
 The optional WSPR command runs the user's external [WSJT-X wsprd](https://github.com/WSJTX/wsjtx/tree/v3.0.2/lib/wsprd) executable in a separate process. The repository includes the command adapter and links to the upstream WSPR and FT2 reference recordings.
 
 The Diamond Radio and Extended Edition repositories served as documented feature references. This project carries their links and attribution.
+
+The internet radio diagnostic uses only the core `minimp3.h` from [minimp3 at a01e51e](https://github.com/lieff/minimp3/tree/a01e51e230b58a27f234b60ceece2e76f501f517) under [CC0-1.0](third_party/minimp3/LICENSE). Its source SHA-256 is `d7a8c371adca8bd4000b08b5b99767747739a49a4431d0f36f7cdb6f04652a43`.

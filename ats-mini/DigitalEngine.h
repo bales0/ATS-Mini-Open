@@ -174,6 +174,9 @@ std::shared_ptr<const Recording> lastRecording();
 bool start(const Config &config);
 void stop();
 bool running();
+#ifdef ATS_LOCAL_FM_LAB
+bool idle();
+#endif
 void poll(bool validUtc);
 void invalidate();
 void setRfBusy(bool busy);

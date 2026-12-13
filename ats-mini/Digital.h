@@ -10,6 +10,7 @@
 #include <WString.h>
 
 bool digitalRunning();
+bool digitalCzech();
 bool digitalTick();
 void digitalStop();
 void digitalDiscontinuity();

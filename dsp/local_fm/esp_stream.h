@@ -1,0 +1,57 @@
+#pragma once
+
+#include "stream_headers.h"
+
+#include <atomic>
+#include <esp_http_client.h>
+#include <mutex>
+
+namespace ats::localfm {
+
+class EspStreamStop {
+public:
+    void reset() { canceled_ = false; }
+    void request();
+    bool requested() const { return canceled_.load(); }
+
+private:
+    friend class EspStream;
+    void setSocket(int socket);
+    std::mutex mutex_;
+    std::atomic<bool> canceled_{false};
+    int socket_ = -1;
+};
+
+// Keep the HTTP handle on the worker. Stop can signal its connected socket.
+class EspStream {
+public:
+    enum class Error { None, InvalidUrl, OutOfMemory, Canceled, Connection, Headers, Status, Content, Playlist };
+    enum class Read { Data, Waiting, End, Failed, Canceled };
+
+    explicit EspStream(EspStreamStop& cancel) : cancel_(cancel) {}
+    ~EspStream() { close(); }
+    EspStream(const EspStream&) = delete;
+    EspStream& operator=(const EspStream&) = delete;
+
+    Error open(std::string_view url);
+    Read read(std::uint8_t* data, std::size_t capacity, std::size_t& size);
+    void close();
+    const StreamHeaders& headers() const { return headers_; }
+    int status() const { return status_; }
+    esp_err_t lastError() const { return failure_; }
+
+private:
+    static esp_err_t event(esp_http_client_event_t* event);
+    Error connect(bool secure);
+    Error readPlaylist(StreamUrl& url);
+
+    EspStreamStop& cancel_;
+    esp_http_client_handle_t client_ = nullptr;
+    StreamUrl url_{};
+    StreamHeaders headers_{};
+    int status_ = 0;
+    esp_err_t failure_ = ESP_OK;
+    bool invalidHeaders_ = false;
+};
+
+} // namespace ats::localfm

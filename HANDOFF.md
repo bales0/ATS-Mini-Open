@@ -14,6 +14,27 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 | PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
 | Digitální příjem v ADC1_MOD | `implemented-unverified`. FT8/4/2 průběžně, volba AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP, PSK63/125, DTMF, záznam WAV+JSON při příjmu a rozšířené SSTV včetně částečného BMP. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
 
+## R8a a R8b Local FM a diagnostika internetového streamu
+
+- `verified` na PC. PCM transport převádí mono a stereo na 48 kHz, nabízí preemfázi a limiter, řídí předplnění i výpadek fronty. Prošlo 50 cyklů startu, výpadku a zastavení. Z místní stereo WAV vzniklo 425 038 výstupních mono vzorků.
+- `verified` v softwarovém modelu. Plnění po částech dalo stejných 50 000 slov jako zpracování 1 920 PCM vzorků najednou. Tabulka pro 40Mbit/s proud zabírá 135 168 B. Numerický výpočet a protokol jsou v `build/r8-pcm/local-fm-packed.*`.
+- `verified` na PC. MP3 používá schválenou revizi minimp3 `a01e51e230b58a27f234b60ceece2e76f501f517` pod CC0-1.0. CBR stereo 44,1 kHz a VBR mono 32 kHz se proti FFmpeg lišily nejvýš o jednu jednotku PCM16. Bloky 1, 383 a 8 192 B daly stejné výsledky. Prošlo dělení dat s ICY metadaty, změna formátu v jednom vstupu a odmítnutí useknutého rámce i metadat. Místní HTTP testovací server s přesměrováním a 29B chunky předal do hostitelského dekodéru bitově shodné PCM s přímým vstupem.
+- `verified` hostitelský běh 60 minut a 5,94 s zdrojového audia. Dekodér a převod vydaly 173 085 257 vzorků při 48 kHz bez ztraceného vzorku nebo výpadku fronty. Omezený PCM sink vyvolal 526 472 zpomalení vstupu. Výsledky jsou v `build/r8-pcm/host-60min.log`.
+- `implemented-unverified` na V4/V4B. **Settings → Internet radio** spouští diagnostiku podle jedné ze tří stanic uložených na webové stránce `/internet-radio`. Měří dekódování po PCM bez aktivace výstupu. Knihovna se překládá z místních zdrojů běžným PlatformIO.
+- `implemented-unverified` výstup Local FM v profilech `local-fm-lab-n8r2` a `local-fm-lab-n16r8`. Místní tón 1 kHz i dekódovaný MP3 vstup používají stejný časovaný I²S/DMA výstup na GPIO38. Výstup se spustí po místním potvrzení uživatele, předplnění a opakované kontrole ručně naladěného kanálu. Po Stop, výpadku nebo chybě následuje vypnutí výstupu a návrat PWM a ztlumení. `blocked` zůstává laboratorní přejímka, měření emisí, běh na V4/V4B a ověření reproduktoru i sluchátek. Hardware `NOT RUN`. [Local FM](docs/open/LOCAL_FM.md)
+
+R8 je součástí hlavního projektu. Všechny čtyři profily jsou dostupné v **PlatformIO → Project Tasks** z jednoho pracovního adresáře. Standardní profily slouží pro přijímač a PCM diagnostiku. [Sestavení](docs/open/BUILD.md#platformio)
+
+Před přenosem prošly oba běžné i oba laboratorní profily PlatformIO. Arduino STOCK prošlo s varováními stávající knihovny PU2CLR. Kontrola ověřila hlavičky ESP32-S3, metadata formátu OTA, kontrolní součty a rozložení obrazů. U obou laboratorních profilů je obsluha výpadku DMA v IRAM. Oba běžné profily mají pouze diagnostiku PCM. Záloha, obrazy a úplné kontrolní součty jsou v `build/r8-pcm/` kořene projektu.
+
+| Profil | Aplikační obraz | Rezerva v 3MiB OTA slotu | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 3 070 704 B | 75 024 B | 77 900 B | `474639cbe067e684e3894787218a22000174db7503afe66c1877ccfb0853b2ae` |
+| `universal-n16r8` | 3 072 960 B | 72 768 B | 78 296 B | `8d16a91c1749890b769c1d7e029eb829a7d8f999110e5b64849c99c21f1717e1` |
+| `local-fm-lab-n8r2` | 3 094 336 B | 51 392 B | 78 012 B | `a9f88e925e9e2773a80d61d7e0d7d8a656d456239ea5ffdd9e5c1664b506273b` |
+| `local-fm-lab-n16r8` | 3 096 608 B | 49 120 B | 78 408 B | `fae91b00cd2723c247f9282a5ba0cd3e316e824b3190d0b1688b0b7a92e4c34b` |
+| STOCK `esp32s3-ospi` | 1 830 576 B | 1 315 152 B | 63 120 B | `812005c8fec54b457f231ce8b1509a824abf20edfc86ad48cc349ae6f4d46b13` |
+
 ## Etapa A zadání AUTO DEEP
 
 Výchozí revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16`. Rozšířený host CLI používá stejné DSP jako firmware a umí zadat délku PCM bloku i hranici epochy. Běh na PC neověřuje FreeRTOS, ADC ani chování při souběhu s Wi-Fi. V korpusu `tests/fixtures/radio` bylo 789 WAV. Všech 724 rozbalených WAV ze sad FT souhlasilo s archivy. Vlastní ADC záznam měl 178 200 vzorků při 12 kHz a CRC32 `4f166fd6`. [Přehrání na PC](docs/open/DSP_REFERENCE.md#průběžné-přehrání)

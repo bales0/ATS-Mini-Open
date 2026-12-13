@@ -439,6 +439,7 @@ void openSetup() {
 } // namespace
 
 bool digitalRunning() { return digital::running(); }
+bool digitalCzech() { return czech; }
 void digitalDiscontinuity() { digital::invalidate(); }
 void digitalSetRfBusy(bool busy) {
   if(busy) ++rfDepth;

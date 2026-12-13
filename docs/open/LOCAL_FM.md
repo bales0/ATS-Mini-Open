@@ -1,5 +1,64 @@
 # Local FM
 
-Stav `planned`, priorita P2. Extended Edition 1.18 popisuje přehrávání internetového streamu přes místní FM signál, demodulovaný stejným Si4732. Diamond má internetové rádio jako samostatný doplněk. Obě řešení slouží jako funkční reference. [Extended Edition 1.18](https://github.com/eldontyrellcorp/ats-mini-extended-edition/tree/31fa29c152b23fe9e4369e49bafe2964c0076d2b) · [Diamond Add-ons](https://github.com/khanfar/diamond-radio-ats-mini-addons)
+PCM transport R8a a dekódování MP3 z R8b jsou `verified` na PC. Diagnostika internetového streamu a laboratorní výstup přes Si4732 jsou `implemented-unverified` na V4/V4B. Aktivní přejímka je `blocked` do zajištění měřicího pracoviště a samostatného schválení. [Extended Edition 1.18](https://github.com/eldontyrellcorp/ats-mini-extended-edition/tree/31fa29c152b23fe9e4369e49bafe2964c0076d2b)
 
-Úvodní návrh zmiňuje DDS přes rychlý I²S výstup na GPIO38 a využití spektrálního obrazu. GPIO38 vlastní LCD podsvit. Případná laboratorní proveditelnost vyžaduje nezávisle ověřit RF spektrum a řízení periferií, včetně obnovy PWM, zvolené frekvence a stavu přijímače. Před provozem mimo laboratoř se musí posoudit nežádoucí emise a použitelné předpisy. Tato větev nemá implementaci Local FM.
+## PCM transport
+
+`dsp/local_fm/` převádí PCM16 s jedním nebo dvěma kanály a vstupním taktem 8–48 kHz na mono PCM16 48 kHz. Volitelná preemfáze je 50 nebo 75 µs. Výchozí volba je 50 µs. Omezovač drží špičku na 90 % plného rozsahu.
+
+Volající vlastní kruhový buffer a serializuje přístup. `push()` vrací počet přijatých vstupních rámců a volající může zopakovat zbytek. Výstup začíná po předplnění. Při živém výpadku vrací `read()` nulu a stav `Underrun`. Výstupní ovladač při tomto stavu ukončí přenos. `finish()` dokončí konečný vstup a umožní vyprázdnit frontu. Telemetrie uvádí přijaté, vydané a zahozené vzorky, omezení, přeplnění, výpadky a maximum zaplnění.
+
+Host zkouška použila mono a stereo vstupy 16, 32, 44,1 a 48 kHz, různé velikosti bloků a omezenou frontu. Preemfáze 50 µs dala proti stejnému vstupu bez preemfáze +0,41 dB při 1 kHz a +8,38 dB při 8 kHz. Prošlo 50 opakování startu, výpadku a zastavení i vyprázdnění konečného vstupu. Hardware `NOT RUN`.
+
+Přehrání místní 44,1kHz stereo ukázky `DTMF/not-perfect-example.wav` přijalo 390 504 vstupních rámců a vydalo 425 038 mono vzorků při 48 kHz. Fronta měla 900 míst. Po 1 387 případech zpomalení vstupu se doručily všechny očekávané vzorky. Výstupní WAV a měření jsou v `build/r8-pcm/` hlavního pracovního adresáře.
+
+## Vlastnictví prostředků V4/V4B
+
+| Prostředek | Současné použití | Podmínka před připojením laboratorního výstupu |
+| --- | --- | --- |
+| GPIO38 | Boot, spánek a nabídka jasu zapisují do LEDC podsvitu. `setup()` připojuje 16 kHz a 8 bitů. | Jeden vlastník přepnutí GPIO. Zablokovat další zápisy jasu během výstupu a obnovit původní PWM i hodnotu po ukončení. |
+| Si4732 a audio | `muteOn()`, `receiverAudioRefresh()` a `receiverCaptureAudio()` rozlišují STOCK a ADC1_MOD. | Použít aktuální ruční naladění. Během relace odmítnout CAT a konfigurační požadavky webu. Obnovit stav squelche a dočasného ztlumení. |
+| GPIO4 a ADC1 | Digitální panel používá průběžný ADC. Ukončení požádá o zastavení a úloha později ukončí DMA. | Před změnou audio cesty počkat na dokončení ADC i dekodéru. Zachovat dokončené záznamy. |
+| GPIO12, GPIO3 a GPIO10 | Měření baterie, audio clamp a povolení zesilovače podle profilu. | Zachovat jejich vlastnictví ve stávající politice a ověřit měření baterie při souběhu s Wi-Fi. |
+
+Laboratorní režim nejprve ověří ukončení digitálního příjmu včetně ADC a DSP, dočasně ztlumí zvuk a vyhradí přijímač. Po předplnění PCM se znovu pasivně zkontroluje kanál. Výstup převezme GPIO38 až po té kontrole a vrátí původní PWM, jas a buzení pinu při ukončení. Firmware používá stávající naladění, hlasitost a šířku pásma FM.
+
+Sdílený GPIO38 obsluhuje PWM podsvitu nebo laboratorní datový výstup podle vlastníka. Interní FM vazbu přes spektrální obraz je třeba ověřit na desce v uspořádání s omezením úniku. Minimální buzení GPIO je pouze nastavení ovladače. Výkon, nežádoucí produkty a splnění podmínek se ověřují měřením. [I²S ESP-IDF 5.5](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/i2s.html) · [ČTÚ, pásmo 87,5–108 MHz](https://spektrum.ctu.gov.cz/kmitocty/87%2C5-108-mhz)
+
+Veřejný strom referenční revize Extended Edition obsahuje README a snímky obrazovky. README popisuje 40Mbit/s proud a spektrální obraz v pásmu FM. Hostitelský model v `dsp/local_fm/model/` balí 48kHz PCM do 32bitových slov s tabulkou 132 KiB. Z 1 920 PCM vzorků vytvořil 50 000 shodných slov v jednom bloku i při omezeném výstupu. První dvě dvojice postranních pásem u 1kHz testovací modulace mají odchylku do 0,04 dB od ideálního výpočtu s držením hodnoty mezi bity. Skutečné spektrum desky, úroveň vazby a schopnost ESP32-S3 udržet produkci 5 MB/s přes DMA zůstávají otevřené. [Popis referenčního Local FM](https://github.com/eldontyrellcorp/ats-mini-extended-edition/blob/31fa29c152b23fe9e4369e49bafe2964c0076d2b/README.md#internet-radio-through-the-receiver-a-pcm5102-dac-or-the-pdm-output)
+
+Laboratorní ovladač používá pro 40 MHz dva 32bitové sloty při 625 kHz, osm DMA bloků po 4 000 B a frontu 32 KiB PCM v PSRAM. Datový proud spotřebuje 1,25 milionu slov za sekundu. Při CPU 80 MHz připadá teoreticky 64 cyklů na slovo před započtením Wi-Fi, dekódování, obsluhy DMA a výpadků cache. DMA maže odvysílané bloky. Při výpadku fronty nebo chybě běh končí a další pokus vyžaduje ruční volbu. [Hodiny a DMA v ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/i2s.html#i2s-clock)
+
+## Laboratorní profil
+
+Ve VS Code jsou v PlatformIO k dispozici `local-fm-lab-n8r2` a `local-fm-lab-n16r8`. Ve standardních univerzálních profilech je k dispozici PCM diagnostika.
+
+Po samostatném schválení zkoušky a přípravě pracoviště využije firmware aktuální ručně naladěný volný FM kanál. Laboratorní ovladač používá rozsah 87,5–99,9 MHz na rastru 200 kHz. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
+
+## Diagnostika internetového streamu
+
+Při připojené Wi-Fi otevřete stránku `/internet-radio` na adrese přijímače. Vyberte jednu ze tří pamětí a uložte URL stanice. Na přijímači otevřete **Settings → Internet radio**. Otočením vyberte paměť a kliknutím spusťte PCM test. Další kliknutí test zastaví. Podržením ovladače od 0,5 do 2 sekund se vrátíte do nastavení. Pro HTTPS musí mít přijímač nastavený čas.
+
+Test potvrzuje dekódování až deseti sekund audia a ukazuje přijatý datový tok. Výstup PCM končí v diagnostickém čítači. Při ztrátě spojení následují nejvýše tři pokusy s čekáním 0,5, 1 a 2 sekundy. Síť běží mimo úlohu displeje. Stop přeruší navázané spojení. Během DNS a TLS před navázáním spojení se uplatní timeout klienta. Odezva a maximální spotřeba paměti s TLS čekají na ověření na desce. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
+
+Diagnostika si vyžádá 24 KiB stacku. Ve výsledném objektu pro ESP32-S3 má samotné volání dekodéru MP3 stackový rámec 16 624 B. K tomu je potřeba přičíst volající funkce a změřit nejmenší rezervu stacku za běhu. Fronty PCM a komprimovaných dat jsou v PSRAM.
+
+Podporovaný vstup je HTTP nebo HTTPS s MP3. Klient používá systémový svazek důvěryhodných certifikátů. Neklesá z HTTPS na HTTP při přesměrování nebo přes playlist. Umí jednoduché M3U/PLS, pokud je server označí příslušným typem obsahu. Limit URL je 512 znaků, playlistu 4 KiB a zpracovaných hlaviček 8 KiB. HLS a další zvukové kodeky jsou `unsupported`. Zpracování odpovědí se stavovým řádkem `ICY 200 OK` nebylo ověřeno. ICY metadata v běžném HTTP streamu jsou ověřená na PC.
+
+Na PC lze přehrát stažené MP3 nebo tělo HTTP odpovědi s ICY metadaty. Výstup je surové mono PCM16 little endian při 48 kHz. Volitelný poslední argument je hodnota hlavičky `icy-metaint`.
+
+```sh
+cmake -S dsp/local_fm -B build/local-fm
+cmake --build build/local-fm --config Release
+build/local-fm/ats-local-fm-replay stream.mp3 stream.pcm
+```
+
+U generátorů s více konfiguracemi je program v podadresáři `Release`. Na Windows má příponu `.exe`.
+
+MP3 používá schválenou revizi `a01e51e230b58a27f234b60ceece2e76f501f517` z minimp3 (CC0-1.0). Sestavení používá zdrojový soubor z repozitáře. CBR stereo 44,1 kHz a VBR mono 32 kHz se proti nezávislému FFmpeg lišily nejvýš o jednu jednotku PCM16. Výsledek souhlasil pro vstupní bloky 1, 383 a 8 192 B a s výstupem omezeným na 37 rámců v jednom kroku. Po vložení ICY metadat zůstal výstup bitově shodný. Ověřen je také přechod mezi oběma formáty v jednom vstupu a odmítnutí useknutého rámce či metadat. [minimp3](https://github.com/lieff/minimp3/tree/a01e51e230b58a27f234b60ceece2e76f501f517)
+
+## Podmínky přejímky na desce
+
+- Nejprve ověřit PCM diagnostiku na V4/V4B proti místnímu HTTP serveru. Zaznamenat CBR/VBR, chunked, přesměrování, korektní a neplatné HTTPS, výpadek Wi-Fi, Stop při DNS/TLS i dekódování a interní heap, PSRAM, stack a zátěž CPU.
+- R8a vyžaduje samostatný souhlas s aktivní RF zkouškou. Nejdřív se deterministickým tónem ověřit modulaci, stabilitu interní vazby, harmonické a ostatní obrazy. Dále ověřit zvuk ze sluchátek i reproduktoru a návrat ke stejnému naladění a jasu po Stop a chybě.
+- R8b vyžaduje po ověření Local FM kompletní přehrání stanice včetně nejméně hodinové zkoušky na každé dostupné variantě. Katalog stanic je samostatné rozšíření.

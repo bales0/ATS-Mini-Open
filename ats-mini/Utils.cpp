@@ -10,6 +10,7 @@
 #include "Menu.h"
 #include "Draw.h"
 #include "Digital.h"
+#include "InternetRadio.h"
 
 #include <sys/time.h>
 #include <time.h>
@@ -49,6 +50,12 @@ static void holdOutput(int pin, int level)
 
 void receiverShutdown()
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(!internetRadio::stopForPower()) return;
+#endif
+#ifdef ATS_UNIVERSAL
+  internetRadio::stop();
+#endif
   muteOn(MUTE_FORCE, true, true);
 #ifdef ATS_ADC1_MOD
   digitalStop();
@@ -321,6 +328,12 @@ bool muteOn(uint8_t mode, int x, bool muteAmp) {
 //
 bool sleepOn(int x)
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(x == 1 && !internetRadio::stopForPower()) return sleep_on;
+#endif
+#ifdef ATS_UNIVERSAL
+  if(x == 1) internetRadio::stop();
+#endif
   if((x==1) && !sleep_on)
   {
 #ifdef ATS_ADC1_MOD

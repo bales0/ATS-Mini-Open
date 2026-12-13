@@ -57,7 +57,8 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | PSK250 | `verified` hostitelský DSP, `implemented-unverified` na zařízení, P1 | BPSK při 250 Bd, Varicode, korekce nosné a výstup TSV. | Obě s ADC1_MOD |
 | Feld Hell | `verified` rastr na WAV, `implemented-unverified` na zařízení, P1 | Průběžný dvojitý rastr, indikace časování a export BMP. | Obě s ADC1_MOD |
 | Pokročilé audio DSP, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
-| Internetové rádio, Local FM, další audio výstupy | `planned`, P2 | Volitelné. Test kodeků, runtime paměti, emisí a obnovy. | Podmíněně |
+| Diagnostika internetového streamu | `verified` hostitelský MP3 a PCM, `implemented-unverified` na zařízení | HTTP(S), tři uložené stanice a test MP3 až po PCM. [Local FM](LOCAL_FM.md) | Obě univerzální sestavení |
+| Local FM přes Si4732 | `implemented-unverified` | Laboratorní přehrání MP3. Ověřit modulaci, emise, stabilitu DMA a obnovu na V4/V4B. | Laboratorní sestavení N8R2 a N16R8 |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
 
 ## Host přehrání po etapě B

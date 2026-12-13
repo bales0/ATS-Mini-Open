@@ -6,6 +6,7 @@
 #include "Storage.h"
 #include "BleHidCentral.h"
 #include "BleMode.h"
+#include "InternetRadio.h"
 #include <host/ble_store.h>
 
 const BlePowerOption blePowerOptions[] = {
@@ -159,6 +160,14 @@ bool bleLoop(uint8_t bleMode)
 
   if (bleMode != BLE_HID)
     return false;
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio())
+  {
+    hidPushAndRotate = false;
+    BLEHid.consumeAbortPending();
+    return false;
+  }
+#endif
 
   // BLEHid.loop() below connects synchronously, so the status stays up for
   // the whole connection attempt
