@@ -729,6 +729,9 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
     {
 #ifdef ATS_UNIVERSAL
       case CMD_STREAM_DIAG:
+#ifdef ATS_LOCAL_FM_LAB
+      case CMD_LOCAL_FM_LAB:
+#endif
         changed = rotateInternetRadioHeld(enc);
         break;
 #endif
@@ -881,7 +884,11 @@ void loop()
   needRedraw |= tcpLoop(tcpModeIdx);
   uint32_t currentTime = millis();
 #ifdef ATS_UNIVERSAL
-  if(currentCmd != CMD_STREAM_DIAG || sleepOn())
+  if((currentCmd != CMD_STREAM_DIAG
+#ifdef ATS_LOCAL_FM_LAB
+      && currentCmd != CMD_LOCAL_FM_LAB
+#endif
+     ) || sleepOn())
   {
     internetRadio::stop();
 #ifdef ATS_LOCAL_FM_LAB
@@ -917,6 +924,9 @@ void loop()
 #endif
 #ifdef ATS_UNIVERSAL
        && currentCmd != CMD_STREAM_DIAG
+#endif
+#ifdef ATS_LOCAL_FM_LAB
+       && currentCmd != CMD_LOCAL_FM_LAB
 #endif
       )
     {

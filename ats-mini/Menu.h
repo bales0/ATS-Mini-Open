@@ -59,6 +59,9 @@
 #define CMD_HW_WIRING  0x3A00 //-+
 #define CMD_STREAM_DIAG 0x3B00
 #endif
+#ifdef ATS_LOCAL_FM_LAB
+#define CMD_LOCAL_FM_LAB 0x3C00
+#endif
 
 // UI Layouts
 #define UI_DEFAULT  0

@@ -59,7 +59,7 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | JS8, JT9A, JT65A/B, FST4-60 a FST4W-120 | `implemented-unverified` na zařízení, P2 | Synchronizace a nativní příjem ve zvoleném profilu. JS8 přepíná čitelný text a kód komprimovaných rámců. | Obě s ADC1_MOD |
 | MFSK16, Olivia 32/1000, DominoEX 11/16, MT63-1000S/L a JTTY 3.2 RC1 | `implemented-unverified` na zařízení, P2 | Příjem textu a indikace synchronizace. [Rozsah profilů](AUDIO_ADC.md#další-digitální-režimy) | Obě s ADC1_MOD |
 | Diagnostika internetového streamu | `verified` hostitelský MP3 a PCM, `implemented-unverified` na zařízení | HTTP(S), tři uložené stanice a test MP3 až po PCM. [Local FM](LOCAL_FM.md) | Obě univerzální sestavení |
-| Local FM přes Si4732 | `implemented-unverified` | Laboratorní přehrání MP3. Ověřit modulaci, emise, stabilitu DMA a obnovu na V4/V4B. | Ovladač pro schválenou laboratorní zkoušku |
+| Local FM přes Si4732 | `implemented-unverified` | **Settings → Local FM LAB**. Laboratorní přehrání MP3. Ověřit modulaci, emise, stabilitu DMA a obnovu na V4/V4B. | Obě univerzální sestavení |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
 
 ## Host přehrání po etapě B

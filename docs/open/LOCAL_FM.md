@@ -31,25 +31,15 @@ Laboratorní ovladač používá pro 40 MHz dva 32bitové sloty při 625 kHz, os
 
 ## Laboratorní ovladač
 
-PlatformIO nabízí dva univerzální profily s PCM diagnostikou. Zdroj laboratorního ovladače je podmíněný příznakem `ATS_LOCAL_FM_LAB` pro samostatně schválenou hardwarovou zkoušku.
+Oba univerzální profily PlatformIO obsahují položku **Settings → Local FM LAB** pro samostatně schválenou hardwarovou zkoušku. Ve VS Code použijte standardní úlohy **Build** a **Upload** u profilu pro váš modul. Výstup je po startu vypnutý a zapíná se fyzickým ovladačem přijímače.
 
-Testovací obraz sestavte ze stávajícího profilu pro správnou paměť. V terminálu PlatformIO v PowerShellu přidejte příznak jen pro tento build.
-
-```powershell
-$env:PLATFORMIO_BUILD_FLAGS = '-DATS_LOCAL_FM_LAB'
-pio run -e universal-n8r2
-Remove-Item Env:PLATFORMIO_BUILD_FLAGS
-```
-
-U modulu N16R8 použijte `universal-n16r8`.
-
-Po samostatném schválení zkoušky a přípravě pracoviště přepněte přijímač do FM. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Panel ukáže aktuální frekvenci. Stiskem a otočením nalaďte volný kanál v rozsahu 87,5–99,9 MHz na rastru 200 kHz. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením bez stisku lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
+Na připraveném měřicím pracovišti přepněte přijímač do FM a otevřete **Settings → Local FM LAB**. Panel ukáže aktuální frekvenci. Stiskem a otočením nalaďte volný kanál v rozsahu 87,5–99,9 MHz na rastru 200 kHz. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením bez stisku lze zvolit MP3 z paměti vybrané v **Internet radio**. Podržte ovladač od 0,5 do 2 sekund a pusťte ho. Po zobrazení **Klik: FM start** spusťte výstup krátkým kliknutím během 15 sekund. Další klik výstup zastaví.
 
 ## Diagnostika internetového streamu
 
 1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete hlavní stránku přijímače a v nabídce zvolte **Internet radio / Internetové rádio**.
 2. Vyberte jednu ze tří pamětí, vložte přímou adresu HTTP(S) MP3 streamu a klikněte na **Uložit URL**. Pro HTTPS musí mít přijímač nastavený čas.
-3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť. Stisknutím a otočením vyberte délku testu (10 sekund, 1 minuta nebo 60 minut). Kliknutím test spusťte nebo zastavte. V běžném profilu se středně dlouhým podržením vrátíte do nastavení.
+3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť. Stisknutím a otočením vyberte délku testu (10 sekund, 1 minuta nebo 60 minut). Kliknutím test spusťte nebo zastavte. Středně dlouhým podržením se vrátíte do nastavení.
 4. Na webové stránce klikněte na **Obnovit stav**. Uvidíte délku dekódovaného audia, bitový tok, nejvyšší zaplnění PCM fronty, počet pokusů o obnovu a dostupné údaje o stanici a skladbě.
 
 Po dosažení zvolené délky se zobrazí **PCM decoded** / **PCM ověřeno**. Předčasný konec zdroje zobrazí **Stream ended** / **Stream skončil**.
