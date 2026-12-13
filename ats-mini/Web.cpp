@@ -626,6 +626,7 @@ void webInit()
              "\"deep_skipped\":%lu,\"deep_max_us\":%lu,\"deep_wait_max_us\":%lu,"
              "\"pcm_history_available\":%s,\"pcm_refined\":%lu,\"pcm_unavailable\":%lu,\"pcm_gap\":%lu,"
              "\"pcm_overwritten\":%lu,\"pcm_cancelled\":%lu,\"pcm_inconclusive\":%lu,\"pcm_max_us\":%lu,"
+             "\"cw_deep_completed\":%lu,\"cw_deep_expired\":%lu,\"cw_deep_overloaded\":%lu,\"cw_deep_samples\":%lu,\"cw_deep_merged\":%lu,"
              "\"wspr_pcm_seconds\":%u,\"wspr_searching\":%s,\"wspr_expired_starts\":%lu,\"wspr_work_max_us\":%lu,"
              "\"packet_frames\":%lu,\"packet_bad_fcs_candidates\":%lu,\"packet_malformed_candidates\":%lu}\n",
              (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
@@ -639,6 +640,8 @@ void webInit()
              data->pcmHistoryAvailable ? "true" : "false", (unsigned long)data->pcmRefined,
              (unsigned long)data->pcmUnavailable, (unsigned long)data->pcmGaps, (unsigned long)data->pcmOverwritten,
              (unsigned long)data->pcmCancelled, (unsigned long)data->pcmInconclusive, (unsigned long)data->pcmMaxUs,
+             (unsigned long)data->cwDeepCompleted, (unsigned long)data->cwDeepExpired,
+             (unsigned long)data->cwDeepOverloaded, (unsigned long)data->cwDeepSamples, (unsigned long)data->cwDeepMerged,
              data->wsprSeconds, data->wsprSearching ? "true" : "false",
              (unsigned long)data->wsprExpiredStarts, (unsigned long)data->wsprWorkMaxUs,
              (unsigned long)data->packetFrames, (unsigned long)data->packetBadFcs, (unsigned long)data->packetMalformed);

@@ -25,3 +25,5 @@ Digitální panel přijímá Packet/APRS při 1 200 Bd. Ukazuje rozpoznanou sync
 Digitální panel přijímá JS8, JT9, JT65, FST4, FST4W, MFSK16, Olivia, DominoEX, MT63 a JTTY ve vybraných profilech. Ukazuje rozpoznanou synchronizaci a při příjmu zobrazuje text.
 
 U komprimovaných zpráv JS8 lze zvolit čitelný text nebo kód přijatého rámce.
+CW dekóduje průběžně přes hranice bloků, zobrazuje stav naladění a rychlost a umožňuje ruční volbu 5 WPM.
+Volitelný CW AUTO DEEP znovu prověří nejisté znaky. Když opravu nestihne, zobrazí původní znak v pořadí textu.

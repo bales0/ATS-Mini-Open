@@ -3,10 +3,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <array>
+#include <complex>
 #include <limits>
 #include <memory>
 #include <string>
 #include <vector>
+#include "pcm_history.h"
 
 namespace ats {
 
@@ -43,6 +45,89 @@ constexpr TextWindowPlan textWindowPlan(std::size_t rate, bool psk) {
 }
 
 TextDecode decodeCw(AudioView audio, double toneHz, double wpm, TextRange range = {});
+enum class CwSync : std::uint8_t { Searching, Acquiring, Locked, Holdover };
+
+struct CwStatus {
+    float toneHz = 0, wpm = 0, quality = 0;
+    CwSync sync = CwSync::Searching;
+    bool keyDown = false;
+};
+
+struct CwEvent {
+    std::uint64_t begin, end, ready;
+    float toneHz, wpm, quality;
+    char character;
+    bool uncertain;
+    bool repaired = false;
+};
+
+class CwStream {
+public:
+    using Sink = void (*)(void*, const CwEvent&);
+    CwStream(int rate, float toneHz, float wpm);
+    ~CwStream();
+    void reset(std::uint64_t firstSample = 0);
+    void push(AudioView audio, Sink sink, void* context);
+    void finish(Sink sink, void* context);
+    CwStatus status() const;
+    std::size_t workspaceBytes() const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+struct CwRepairWorkspace {
+    static constexpr unsigned frameSamples = 60;
+    static constexpr unsigned maxFrames = 960;
+    std::array<std::int16_t, 960> pcm;
+    std::array<std::array<std::uint16_t, maxFrames>, 3> envelope;
+};
+
+struct CwRepairStats {
+    unsigned queued = 0, attempts = 0, completed = 0, accepted = 0, rejected = 0;
+    unsigned expired = 0, overloaded = 0, unavailable = 0, gaps = 0, overwritten = 0, cancelled = 0;
+    unsigned samplesRead = 0, merged = 0;
+    std::uint32_t peakHoldSamples = 0;
+};
+
+// One decoder-task slice per work() call. The reader validates the full interval
+// and copies only the requested part. A zero count revalidates without copying.
+class CwRepair {
+public:
+    using Reader = PcmRangeStatus (*)(void*, std::uint64_t begin, std::uint64_t end, std::uint32_t epoch,
+                                    std::uint64_t offset, std::size_t count, std::int16_t*);
+    explicit CwRepair(CwRepairWorkspace& workspace, bool manualTone = false);
+    void reset(std::uint32_t epoch, std::uint64_t firstSample);
+    void submit(const CwEvent&, CwStream::Sink, void* context);
+    bool expire(std::uint64_t now, CwStream::Sink, void* context);
+    bool work(std::uint64_t now, Reader, void* input, CwStream::Sink, void* output);
+    void finish(std::uint64_t now, CwStream::Sink, void* context);
+    bool pending() const { return count_ != 0; }
+    const CwRepairStats& stats() const { return stats_; }
+
+private:
+    struct Job { CwEvent event{}; bool repair = false; };
+    struct Hypothesis { char letter = 0; float score = 0; };
+    void emit(std::uint64_t now, CwStream::Sink, void* context);
+    void drain(std::uint64_t now, CwStream::Sink, void* context);
+    Hypothesis inspect(unsigned freq, bool wide) const;
+    bool failed(PcmRangeStatus);
+
+    CwRepairWorkspace& workspace_;
+    const bool manualTone_;
+    std::array<Job, 8> jobs_{};
+    std::array<Hypothesis, 6> hypotheses_{};
+    std::array<std::complex<float>, 3> phase_{}, rotation_{};
+    std::array<std::array<std::complex<float>, 5>, 3> recent_{};
+    CwRepairStats stats_{};
+    std::uint64_t firstSample_ = 0, begin_ = 0, end_ = 0, next_ = 0;
+    std::uint32_t epoch_ = 0;
+    unsigned count_ = 0, frames_ = 0, variant_ = 0, filterFrames_ = 0;
+    float analysedTone_ = 0;
+    bool active_ = false, reusable_ = false;
+};
+
 TextDecode decodeRtty(AudioView audio, double markHz, double spaceHz, double baud, double afcHz,
                       TextRange range = {}, bool* inFigures = nullptr);
 class RttyStream {

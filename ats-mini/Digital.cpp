@@ -37,7 +37,8 @@ constexpr int FramedToneField = 28;
 constexpr int Js8RateField = 29;
 constexpr int KeyboardPolarityField = 30;
 constexpr int Js8CompressionField = 31;
-constexpr int LastField = Js8CompressionField;
+constexpr int CwRepairField = 32;
+constexpr int LastField = CwRepairField;
 constexpr const char *js8Rates[] = {"Normal", "Slow", "Fast", "JS8 40"};
 constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
 constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 12, 44, 40, 60, 56, 95, 96, 94};
@@ -112,7 +113,8 @@ void drawSignal(digital::Signal signal, int x, int y) {
     case Signal::Carrier: label = tr("PSK carrier", "Nosna PSK"); break;
     case Signal::Fsk: label = tr("FSK tones", "Tony FSK"); break;
     case Signal::Data: label = tr("Data decoded", "Data prijata"); break;
-    case Signal::Sync: label = tr("FT sync", "FT synchronizace"); break;
+    case Signal::Sync: label = settings.mode == Mode::Cw ? tr("CW lock", "CW zamek")
+                                                        : tr("FT sync", "FT synchronizace"); break;
     case Signal::Vis: label = tr("VIS received", "VIS prijat"); break;
     case Signal::Phasing: label = tr("Fax phasing", "Fazovani faxu"); break;
     case Signal::Apt: label = tr("Fax APT start", "Start APT faxu"); break;
@@ -153,6 +155,7 @@ const char *fieldName(int index) {
     case 19: return tr("WEFAX slant", "WEFAX sklon");
     case TimeSyncField: return tr("Time sync", "Synchronizace casu");
     case DepthField: return tr("FT decode depth", "FT hloubka analyzy");
+    case CwRepairField: return tr("CW decode depth", "CW hloubka analyzy");
     case SstvFormatField: return tr("SSTV without VIS", "SSTV bez VIS");
     case SstvAfcField: return "SSTV AFC";
     case SstvRepairField: return tr("SSTV row repair", "SSTV oprava radku");
@@ -201,6 +204,7 @@ void fieldValue(int index, char *out, size_t size) {
     case 19: snprintf(out, size, "%+.1f px", settings.faxSlant * 0.1); break;
     case TimeSyncField: snprintf(out, size, "%s", syncModes[unsigned(settings.timeSync)]); break;
     case DepthField: snprintf(out, size, "%s", depths[unsigned(settings.depth)]); break;
+    case CwRepairField: snprintf(out, size, "%s", settings.cwRepair ? "AUTO DEEP" : "NORMAL"); break;
     case SstvFormatField:
       snprintf(out, size, "%s", settings.sstvMidFrameVis == ats::SstvNoMidFrame ? tr("Off", "Vyp") :
                settings.sstvMidFrameVis == ats::SstvAutoMidFrame ? "AUTO" :
@@ -230,9 +234,9 @@ void adjust(int amount) {
       break;
     }
     case 2: {
-      const int selection = settings.cwWpm ? settings.cwWpm - 5 : 0;
-      const int next = std::clamp(selection + amount, 0, 55);
-      settings.cwWpm = next ? next + 5 : 0;
+      const int selection = settings.cwWpm ? settings.cwWpm - 4 : 0;
+      const int next = std::clamp(selection + amount, 0, 56);
+      settings.cwWpm = next ? next + 4 : 0;
       break;
     }
     case 3: settings.pskTone = std::clamp(settings.pskTone + 10 * amount, 300, 2900); break;
@@ -278,6 +282,7 @@ void adjust(int amount) {
     }
     case SstvAfcField: settings.sstvAfc = !settings.sstvAfc; break;
     case SstvRepairField: settings.sstvRepair = !settings.sstvRepair; break;
+    case CwRepairField: settings.cwRepair = amount > 0; break;
     case FaxRepairField: settings.faxRepair = !settings.faxRepair; break;
     case DwdShiftField: settings.dwdShift = settings.dwdShift == 450 ? 85 : 450; break;
     case HellToneField: settings.hellTone = std::clamp(settings.hellTone + 10 * amount, 300, 2900); break;
@@ -300,7 +305,23 @@ const digital::Result &historyAt(const digital::Snapshot &snapshot, int position
 }
 
 void drawResults(const digital::Snapshot &data) {
-  if(!data.count || settings.mode != data.mode) return;
+  if(settings.mode != data.mode) return;
+  const bool cw = data.mode == Mode::Cw;
+  if(cw) {
+    const char *state = data.cwSync == ats::CwSync::Acquiring ? tr("Tone", "Ton") :
+                        data.cwSync == ats::CwSync::Locked ? tr("CW lock", "CW zamek") :
+                        data.cwSync == ats::CwSync::Holdover ? tr("CW gap", "CW mezera") : tr("Search", "Hledani");
+    char rate[14] = "-- WPM";
+    if(data.cwWpm > 0) snprintf(rate, sizeof(rate), "%.0f WPM", data.cwWpm);
+    char meta[54];
+    if(data.cwToneHz > 0) {
+      snprintf(meta, sizeof(meta), "%s %.0f Hz %s Q %.2f", state, data.cwToneHz, rate, data.cwQuality);
+      const int marker = ChartX + lroundf(data.cwToneHz * 2 / digital::SpectrumBinHz);
+      spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
+    } else snprintf(meta, sizeof(meta), "%s %s", state, rate);
+    drawText(meta, ChartX, 107, FONT_DEFAULT);
+  }
+  if(!data.count) return;
   const bool ft = digital::isFt(data.mode);
   const int selected = std::min(row, int(data.count) - 1);
   const auto &active = historyAt(data, selected);
@@ -332,17 +353,17 @@ void drawResults(const digital::Snapshot &data) {
     snprintf(meta, sizeof(meta), "%s  %.1f Hz", modeName(data.mode), active.hz);
   } else if(data.mode == Mode::Dtmf) {
     snprintf(meta, sizeof(meta), "%s", tr("Detected keys", "Rozpoznane klavesy"));
-  } else {
-    snprintf(meta, sizeof(meta), "%.0f Hz  %.2f %s", active.hz, active.metric, data.mode == Mode::Cw ? "WPM" : "Bd");
+  } else if(!cw) {
+    snprintf(meta, sizeof(meta), "%.0f Hz  %.2f Bd", active.hz, active.metric);
   }
-  drawText(meta, ChartX, 107, FONT_DEFAULT);
+  if(!cw) drawText(meta, ChartX, 107, FONT_DEFAULT);
   for(int i = 0; i < 3 && selected + i < data.count; ++i) {
     const auto &entry = historyAt(data, selected + i);
     char line[51];
     snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
     drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
   }
-  if(active.hz >= 0 && active.hz < 3000) {
+  if(!cw && active.hz >= 0 && active.hz < 3000) {
     const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
     spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
   }
@@ -458,6 +479,7 @@ void openSetup() {
   setupMenu = true;
   editing = false;
   option = digital::usesTimeSync(settings.mode) ? TimeSyncField :
+           settings.mode == Mode::Cw ? CwRepairField :
            settings.mode == Mode::Js8 ? Js8RateField : digital::isTunedDecoder(settings.mode) ? FramedToneField :
            settings.mode == Mode::FeldHell ? HellToneField :
            settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? 16 : 0;
@@ -561,8 +583,10 @@ void digitalDraw() {
   const bool timed = settings.timeSync != digital::TimeSync::Signal && clockAvailable();
   const char *clockLabel = !(ft || wspr) ? "" : timed ? (ntpIsAvailable() ? "NTP" : "UTC~") :
                            settings.timeSync == digital::TimeSync::Utc ? "" : "SIGNAL";
-  const char *depthLabel = ft && settings.depth == digital::Depth::AutoDeep ?
-                           (data.deepAvailable ? "AUTO DEEP" : "NORMAL") : "";
+  const bool cwDeep = settings.mode == Mode::Cw && settings.cwRepair;
+  const bool autoDeep = cwDeep || (ft && settings.depth == digital::Depth::AutoDeep);
+  const char *depthLabel = !autoDeep ? "" : data.deepAvailable ? "AUTO DEEP" :
+                           cwDeep ? tr("NORMAL (no DEEP)", "NORMAL (bez DEEP)") : "NORMAL";
   char wsprLabel[24] = "";
   if(wspr) {
     if(data.wsprSeconds < ats::WsprStream::frameSeconds)

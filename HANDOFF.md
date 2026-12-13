@@ -14,6 +14,53 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 | PlatformIO v běžném VS Code | `verified` na úrovni sestavení obou profilů. Rozšíření PlatformIO IDE spouští standardní build z `platformio.ini`. [Postup sestavení](docs/open/BUILD.md#platformio) |
 | Digitální příjem v ADC1_MOD | `implemented-unverified`. FT8/4/2 průběžně, volba AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP, PSK63/125, DTMF, záznam WAV+JSON při příjmu a rozšířené SSTV včetně částečného BMP. [Obsluha](docs/open/AUDIO_ADC.md#digitální-příjem-v-hlavním-firmwaru) |
 
+## CW krok 1 LIVE/NORMAL
+
+Výchozí SHA je `ed10d8646bf0ede475adbde2741952bd11460ed6`. Host i firmware používají `CwStream` z `dsp/ft8/text_decoder.{h,cpp}`. `dsp/ft8/pcm_main.cpp` poskytuje referenční režim `cw-window` a vzorkové události `cw-events`. `ats-mini/Digital{,Engine}.cpp` a `DigitalEngine.h` připojují krátké bloky, stav akvizice a ruční volbu 5–60 WPM. `tests/host/radio_replay.py` obsahuje párovou sadu CW. [Reprodukce zkoušky](docs/open/TEST_PLAN.md#host-přejímka-cw)
+
+| Zkouška na shodném PCM | Výchozí | LIVE/NORMAL |
+| --- | ---: | ---: |
+| CW PCM fronta v PSRAM | 336 000 B | 19 200 B |
+| Čisté klipy 5–60 WPM ručně i AUTO | 2 editace | 0 editací |
+| Sousední nosná ±100 Hz, +6 dB, dva klipy | 38 editací | 0 editací |
+| AWGN 0 / −5 / −10 / −15 dB, po deseti seedech | 0 / 73 / 189 / 190 editací | 3 / 55 / 140 / 187 editací |
+| Fading s AWGN 0 dB, deset seedů | 135 editací | 132 editací |
+| W1AW 5 / 20 / 40 WPM, porovnání referenčního prefixu | 3 / 3 / 0 editací | 0 / 3 / 0 editací |
+| Přibližně 605 s opakovaného klipu, host čas běhu | 1 742 ms, 0 editací | 102 ms, 0 editací |
+
+- `verified-host` 162 párů, shodné události při osmi velikostech bloku, správné mezery v připravených Farnsworth případech a nulový výstup na kontrolách ticha, DC, bílého a barevného šumu, nosné, impulsů a nahrávky RTTY DWD. Při čistém AUTO 20 WPM byla latence od konce značky p50 152,5 ms a p95 i maximum 155 ms. Latence výchozího dekodéru nemá vzorkovou stopu pro stejné měření. Host DSP pracovní paměť je 10 016 B s ručním tónem a 15 424 B v AUTO, bez zásobníku. Fronta CW v NORMAL nepoužívá společnou osmivteřinovou historii.
+- Krátký výpadek 0,25 tečky snížil chyby ze 4 na 0. Při výpadku 0,5 tečky vzrostly chyby ze 4 na 6. Výřez `last_500khz_cw.wav` má čitelné části a chyby v obou dekodérech. Přepis výřezu ani úplný CER nejsou doložené. Per fixture výstupy, hashe PCM a zbývající odchylky jsou v `build/cw-live/results/cw-results.json`.
+- `verified-host` proběhly existující sady FT, AUTO DEEP, audio, supplemental, WSPR, R7a, Packet a R7, čtyři parserové testy a dva testy audio FFT. Sada audio hlásí u `SSTV/sstv_sample.wav` nulový počet rozpoznaných řádků. Kontroly změněných souborů, YAML a konců řádků proběhly v `main`.
+- `verified-build` STOCK přes Arduino CLI 1.6.0 a ESP32 3.3.13. Obraz má 1 830 560 B a 63 120 B statické RAM. Překlad vypsal dvě varování ze stávající knihovny PU2CLR. Protokol je v `build/cw-live/arduino-stock.log`.
+- `verified-build` PlatformIO Core 6.2.1 s pioarduino 55.03.313. N8R2 má 3 101 968 B, 78 204 B statické RAM a rezervu 43 760 B v OTA oddílu. N16R8 má 3 104 208 B, 78 600 B statické RAM a rezervu 41 520 B. Aplikace se zvětšily o 4 160 B a statická RAM o 32 B proti výchozím oběma profilům. Ověřeny obě varianty paměti, oddíly, integrita a SHA‑256 obrazů. Protokol je v `build/cw-live/platformio-final.log`, hashe v `build/cw-live/firmware-images.json`.
+- `NOT RUN` měření RF citlivosti, latence displeje, souběhu WAV a Wi‑Fi, času DSP a heap/stack za běhu na obou přijímačích. Řeč a hudba nebyly součástí negativních kontrol.
+
+Vratný diff kroku 1 je v `build/cw-live/step1.patch`. Jeho obrácené použití lze před případnou obnovou zkontrolovat pomocí `git apply --reverse --check build/cw-live/step1.patch`.
+
+## CW krok 2 AUTO DEEP
+
+Výchozím stavem byl krok 1 nad `ed10d864`. Je zachovaný v `build/cw-live/start-step2.patch` a ve zmrazeném hostitelském dekodéru `build/cw-live/step1/ats-ft8-pcm.exe`. AUTO DEEP před zveřejněním nejistého znaku znovu čte společnou osmivteřinovou historii a porovnává úzkopásmovou obálku, alternativní prahy a časování. Pracuje v krátkých dávkách při prázdné LIVE frontě. Nejvýše čtyři opravy a fronta osmi výsledků zachovávají pořadí textu. Při překročení limitu se vydá původní výsledek. Příjemce může v nastavení CW zvolit AUTO DEEP. Výchozí režim je NORMAL. Společný DSP je v `dsp/ft8/text_decoder.{h,cpp}`, zapojení v `ats-mini/DigitalEngine.{h,cpp}`, nabídka v `Digital.cpp` a export počitadel v `Web.cpp`.
+
+| Párové host zkoušky | NORMAL | AUTO DEEP |
+| --- | ---: | ---: |
+| Editace s mezerami, 50 známých případů | 381 | 379 |
+| Editace bez mezer | 319 | 317 |
+| Užitečné / škodlivé náhrady | 0 / 0 | 2 / 0 |
+| Čtení historie na pěti čistých signálech 5–60 WPM | 0 | 0 |
+
+- `verified-host` 51 párových případů, z toho jeden rozhlasový CW výřez bez ověřeného přepisu, a sedm závad historie. Dokončeno 61 pokusů, 59 zamítnuto, skutečně znovu přečteno 407 792 vzorků. Ověřen je přechod přes konec kruhového bufferu, reset epochy, nedostupná historie, mezera, přepis, vypršení, zrušení mezi dávkami a přetížení. Výstup NORMAL souhlasí s krokem 1 v 162 případech. Stopa událostí NORMAL souhlasí také ve všech 51 případech kroku 2.
+- Přidaná latence v host simulaci je pro jisté události p50/p95/max **0 / 0 / 65 ms**, pro nejisté **60 / 95 / 130 ms**. U tří výřezů W1AW 5, 20 a 40 WPM je výstup NORMAL a AUTO DEEP shodný. Na `last_500khz_cw.wav` se zamítlo všech pět pokusů. Přínos zůstává malý. [Testovací postup](docs/open/TEST_PLAN.md#host-přejímka-cw)
+- PSRAM vyhrazená pro PCM frontu, společnou historii a pracovní prostor je **218 880 B**. Stav oprav na PC má dalších **736 B**. Sousední úlohy se stejným tónem a překrývajícím se intervalem mohou využít společné přečtení, což potvrzuje zátěžová zkouška při 60 WPM. Při nedostupné historii nebo jejím odebrání rekordérem se pokračuje v NORMAL. Společný správce historie ani nastavení ADC se neměnily.
+- `verified-host` proběhly FT, AUTO DEEP, audio, supplemental, WSPR, R7a, Packet a R7, čtyři parserové testy, dva FFT testy a kontrola manifestu 803 předloh. Rozbalené FT8 WAV souhlasily přímo s manifestem.
+- `verified-build` oba profily PlatformIO z `main`. N8R2 má 3 108 528 B, 78 236 B statické RAM a rezervu 37 200 B v OTA oddílu. N16R8 má 3 110 768 B, 78 632 B statické RAM a rezervu 34 960 B. Proti kroku 1 přibylo u obou obrazů 6 560 B a 32 B statické RAM. Integrita, paměťové varianty i rozložení obrazů prošly kontrolou. Protokol a SHA‑256 jsou v `build/cw-live/platformio-step2-final.log` a `build/cw-live/firmware-images-step2.json`.
+- `blocked` nové sestavení Arduino CLI STOCK. První běh zůstal při hledání knihoven, opakování s explicitními cestami se zastavilo při řešení `Wire.h` a běh mimo sandbox nedodal výstup kompilátoru. Poslední dokončený STOCK build je z kroku 1. Protokoly pokusů jsou `build/cw-live/arduino-stock-step2.log` a `build/cw-live/arduino-stock-step2-retry.log`.
+- `NOT RUN` měření na N8R2 a N16R8, včetně času dávky, největšího volného bloku a souběhu WAV s Wi‑Fi. Výsledky po jednotlivých vstupech jsou v `build/cw-live/step2-results/cw-deep-results.json`. Vratný diff kroku 2 je v `build/cw-live/step2.patch` a diff obou kroků v `build/cw-live/step2-combined.patch`.
+
+- `verified` hostitelské opakování CW po doplnění kontroly časového limitu i při zpracování LIVE bloků. Prošlo 162 párových případů NORMAL, 51 párových případů AUTO DEEP, 7 závad historie, 4 parserové a 2 FFT testy. Výstupy CW jsou v `build/cw-live/final-cw-normal` a `build/cw-live/final-cw-deep`. Zátěžová zkouška časování při souvislé frontě na přijímači je `NOT RUN`.
+- `verified` hostitelský běh všech sad `radio_replay.py` a kontrola manifestu 803 předloh. FT8 replay použil rozbalené WAV. Výstupy jsou v `build/cw-live/final-regression`. Nahrávka `SSTV/sstv_sample.wav` stále neposkytla rozpoznaný obraz.
+- `verified` sestavení obou standardních profilů PlatformIO s posledními změnami CW a Local FM. N8R2 má 3 109 824 B, 78 276 B statické RAM a rezervu 35 904 B v OTA oddílu. N16R8 má 3 112 064 B, 78 672 B statické RAM a rezervu 33 664 B. Kontrola ověřila integritu, velikost flash, varianty PSRAM a oddíly. Log a hashe jsou v `build/cw-live/platformio-local-fm-cw.log` a `build/cw-live/firmware-images-local-fm-cw.json`.
+- `blocked` doplňkový pokus o sestavení STOCK v Arduino CLI skončil ručním ukončením po více než 13 minutách při zjišťování knihoven. Poslední dokončený STOCK build je z kroku 1. [Protokol](build/cw-live/arduino-stock-final.log)
+
 ## R8a a R8b Local FM a diagnostika internetového streamu
 
 - `verified` na PC. PCM transport převádí mono a stereo na 48 kHz, nabízí preemfázi a limiter, řídí předplnění i výpadek fronty. Prošlo 50 cyklů startu, výpadku a zastavení. Z místní stereo WAV vzniklo 425 038 výstupních mono vzorků.
@@ -29,6 +76,9 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 - `implemented-unverified` ruční ladění Si4732 přímo v nabídce **Local FM LAB** stiskem a otočením ovladače před startem. Výchozích 103,9 MHz leží mimo rozsah zkoušky. Ladění vybírá kanály 87,5–99,9 MHz po 200 kHz. Nové sestavení a zkouška na desce jsou `NOT RUN`.
 
 R8 je součástí hlavního projektu. Profily `universal-n8r2` a `universal-n16r8` zahrnují PCM diagnostiku pod **Settings → Internet radio** a samostatnou položku **Settings → Local FM LAB**. Výstup Local FM se spouští dvoukrokovým fyzickým potvrzením. [Sestavení](docs/open/BUILD.md#platformio)
+
+- `verified` základní funkční zkouška podle hlášení obsluhy z 13. 12. 2026. Na N16R8 byl přes Local FM při 99,10 MHz slyšet testovací tón 1 kHz i zvuk internetového rádia. Přesná revize nahraného firmwaru a použitý zvukový výstup nebyly zaznamenány. Měření spektra, hodinový běh, chování při výpadku Wi-Fi a zkouška N8R2 jsou `NOT RUN`.
+- `implemented-unverified` Local FM používá vlastní uložený kanál s výchozí hodnotou 99,10 MHz. Po potvrzení v režimu FM přijímač přeladí, před povolením výstupu dvakrát zkontroluje obsazenost a po skončení obnoví předchozí naladění. Výsledek se zobrazuje na panelu a při vypnutém ovládání přes USB i na sériovém monitoru. Automatické přeladění, návrat a odmítnutí obsazeného kanálu na přijímači jsou `NOT RUN`.
 
 - `verified` sestavení obou standardních profilů přímo z `main` přes `pio run --jobs 8`. N8R2 má 3 097 808 B a rezervu 47 920 B v OTA oddílu. N16R8 má 3 100 048 B a rezervu 45 680 B. Oba obrazy obsahují nabídku a ovladač Local FM. Kontrola ověřila integritu, rozložení obrazů a varianty paměti. Záznam je v `build/platformio/local-fm-main.log`. Kontroly změněných souborů a YAML prošly na `main`. Plošnou kontrolu `prek` omezil přístup k `.agents`. Nahrání a přehrávání na přijímači jsou `NOT RUN`.
 

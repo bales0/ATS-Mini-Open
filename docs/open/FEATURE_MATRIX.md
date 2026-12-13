@@ -32,7 +32,8 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | ADC2 STOCK audio | `planned`, P0 | ESP-IDF oneshot. Měřit časy a dropout, nejprve bez Wi‑Fi. | Obě, volitelný GPIO11 |
 | FT8 a FT4 | `implemented-unverified`, P0 | Průběžný příjem, AUTO/SIGNAL/UTC a FAST/NORMAL/DEEP. Zopakovat starší host regresi a změřit citlivost, CPU a mezery při příjmu bez času. | Obě s ADC1_MOD |
 | WAV a JSON z hlavního firmwaru | `implemented-unverified`, P0 | Volitelný záznam 1 až 15 s z běžícího dekodéru. Ověřit CRC, skutečný vzorkovací kmitočet, přerušení a souběh s Wi-Fi. | Obě s ADC1_MOD |
-| CW | `verified` na PC, `implemented-unverified` na zařízení, P0 | Automatický a ruční tón a WPM. Syntetické klipy 5–40 WPM a výřezy W1AW s přepisy. | Obě s ADC1_MOD |
+| CW LIVE/NORMAL | `implemented-unverified` na zařízení, P0 | Stavový dekodér, ruční a automatický tón a 5–60 WPM. Výsledky host přejímky jsou v [HANDOFF](../../HANDOFF.md). | Obě s ADC1_MOD |
+| CW AUTO DEEP | `implemented-unverified` na zařízení | Volitelná segmentová kontrola nejistých znaků před zveřejněním. Výchozí režim je NORMAL. | Obě s ADC1_MOD |
 | RTTY | `verified` na PC, `implemented-unverified` na zařízení, P0 | Průběžný FSK/ITA2, mark, shift, rychlost, inverze, AFC a stav číslic mezi bloky. | Obě s ADC1_MOD |
 | PSK31 | `verified` na PC, `implemented-unverified` na zařízení, P0 | DBPSK/Varicode s časováním a průběžnou korekcí malého posunu nosné. | Obě s ADC1_MOD |
 | Audio FFT a digitální waterfall na displeji | `implemented-unverified` na zařízení, P0 | Živá úroveň dBFS, nastavitelná historie, značka výsledku, počty chyb a export spektra CSV. Porovnat s host FFT. | Obě s ADC1_MOD |
@@ -59,7 +60,7 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | JS8, JT9A, JT65A/B, FST4-60 a FST4W-120 | `implemented-unverified` na zařízení, P2 | Synchronizace a nativní příjem ve zvoleném profilu. JS8 přepíná čitelný text a kód komprimovaných rámců. | Obě s ADC1_MOD |
 | MFSK16, Olivia 32/1000, DominoEX 11/16, MT63-1000S/L a JTTY 3.2 RC1 | `implemented-unverified` na zařízení, P2 | Příjem textu a indikace synchronizace. [Rozsah profilů](AUDIO_ADC.md#další-digitální-režimy) | Obě s ADC1_MOD |
 | Diagnostika internetového streamu | `verified` hostitelský MP3 a PCM, `implemented-unverified` na zařízení | HTTP(S), tři uložené stanice a test MP3 až po PCM. [Local FM](LOCAL_FM.md) | Obě univerzální sestavení |
-| Local FM přes Si4732 | `implemented-unverified` | **Settings → Local FM LAB**. Laboratorní přehrání MP3. Ověřit modulaci, emise, stabilitu DMA a obnovu na V4/V4B. | Obě univerzální sestavení |
+| Local FM přes Si4732 | `verified` základní přehrání na N16R8, `implemented-unverified` na N8R2 | **Settings → Local FM LAB**. Na 99,10 MHz zazněl testovací tón i internetové rádio. Zbývá měření spektra, dlouhodobý běh a zkouška obnovy po výpadku. | Obě univerzální sestavení |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
 
 ## Host přehrání po etapě B

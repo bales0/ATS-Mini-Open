@@ -7,7 +7,7 @@
 3. Sestavit host dekodéry. Porovnat FT8, FT4, FT2 a WSPR s referenčními daty. U textových režimů ověřit přesný text, ticho a chybný WAV. U obrazů zkontrolovat rozměry, vzorové pixely, VIS nebo phasing a neúplný signál. [Výsledky](DSP_REFERENCE.md#dekódování-na-pc)
 4. U budoucích dekodérů porovnat s referenčním SW. V tabulce uložit počet správných/chybných výsledků, frekvenční chybu, DT, čas, peak CPU/paměti a reprodukovatelné vstupy.
 5. Přehrát syntetický přenos `PCM1` s referenčním CW do host zapisovače. Ověřit shodu WAV po vzorcích a očekávaný text v existujícím dekodéru. Při chybné délce, CRC, hlavičce nebo chybě ADC nesmí vzniknout výstupní WAV. U FT plánovače ověřit hranice všech tří period a odmítnutí časového skoku před příkazem.
-6. Sestavit pro oba typy paměti univerzální firmware a pevné profily ADC1_MOD a STOCK. Porovnat jejich velikost, tabulky oddílů a oddělené generace OTA. V host DSP posunout CW a PSK přes hranici překryvných oken. U stavového RTTY změnit velikost bloků a přidat hranici epochy. Ověřit čistý text, zdvihy DWD 85 a 450 Hz a prázdný výstup na šumu. U FT4 ověřit pokles odhadu SNR při přidávání referenčního šumu.
+6. Sestavit pro oba typy paměti univerzální firmware a pevné profily ADC1_MOD a STOCK. Porovnat jejich velikost, tabulky oddílů a oddělené generace OTA. V host DSP posunout PSK přes hranici překryvných oken. U stavového CW a RTTY změnit velikost bloků a přidat hranici epochy. Ověřit čistý text, zdvihy DWD 85 a 450 Hz a prázdný výstup na šumu. U FT4 ověřit pokles odhadu SNR při přidávání referenčního šumu.
 
 ## Fyzický hardware
 
@@ -42,3 +42,25 @@ Všechny níže uvedené zkoušky jsou `NOT RUN – hardware required`. Evidujte
 | MUTE‑1 | Změřit signál před vazebním C, na jacku a reproduktoru při clampu, AMP_EN a mute čipu. | Zaznamenané řízení obou poslechových větví a ověřená možnost samostatného odběru. |
 | STRESS‑1 | 24 h reprezentativního provozu, opakovaný start/stop, přepínání Wi‑Fi a přeladění. | Bez watchdog resetu, zhoršení citlivosti, růstu spotřeby paměti či nehlášených výpadků. |
 | REC‑1 | V laboratorním cyklu zkontrolovat zálohu, boot režim a obnovu původního obrazu i HW. | Obnovený boot, zachovaná data a původní funkce po návratu. |
+
+## Host přejímka CW
+
+`tests/host/radio_replay.py --suite cw` porovnává spojitý dekodér s oknovým. Parametr `--slot-decoder` přijímá uložený výchozí dekodér. Parametr `--cw-reference` ukazuje na složku s W1AW PCM a přepisy. Připravené výřezy lze předat přes `--cw-radio-pcm` a `--cw-rtty-pcm`.
+
+```powershell
+ffmpeg -v error -i tests/fixtures/radio/CW/last_500khz_cw.wav -t 60 -ac 1 -ar 12000 -f s16le build/cw-live/last_500khz_cw-60s.pcm
+ffmpeg -v error -i tests/fixtures/radio/RTTY_DWD/rtty_lw_50_85.wav -t 20 -ac 1 -ar 12000 -f s16le build/cw-live/rtty-negative-20s.pcm
+python tests/host/radio_replay.py --suite cw --decoder build/cw-live/current/ats-ft8-pcm.exe --slot-decoder build/cw-live/baseline/ats-ft8-pcm.exe --cw-reference build/r5-a6e0bce9/reference --cw-radio-pcm build/cw-live/last_500khz_cw-60s.pcm --cw-rtty-pcm build/cw-live/rtty-negative-20s.pcm --out build/cw-live/results
+```
+
+V `cw-results.json` je SHA-256 každého společného PCM vstupu, výsledek obou dekodérů, počet editací a u shodného syntetického textu latence vůči skutečnému konci značky. `last_500khz_cw.wav` vyhodnocujte podle čitelnosti, dokud není k dispozici ověřený přepis konkrétního výřezu.
+
+Pro porovnání **NORMAL / AUTO DEEP** spusťte `tests/host/radio_replay.py --suite cw-deep`. Parametr `--cw-step1` přijímá uložený dekodér z kroku 1. Soubor `cw-deep-results.json` uvádí užitečné, škodlivé a neutrální náhrady, dotčené PCM vzorky, latenci a zkoušky nedostupné historie.
+
+Při zkoušce AUTO DEEP na přijímači sledujte i vytížený průběžný příjem. Po vypršení času na opravu má přijímač zobrazit původní znak a zachovat pořadí následujícího textu. Počet vypršených oprav je v diagnostice dekodéru.
+
+```powershell
+python tests/host/radio_replay.py --suite cw-deep --decoder build/cw-live/current/ats-ft8-pcm.exe --cw-step1 build/cw-live/step1/ats-ft8-pcm.exe --cw-radio-pcm build/cw-live/last_500khz_cw-60s.pcm --out build/cw-live/step2-results
+```
+
+Na V4/V4B přehrajte stejnou CW předlohu na N8R2 a N16R8 v zapojení ADC1_MOD při 80 MHz. Ověřte ruční i automatický tón, sousední nosnou, přeladění uprostřed znaku a souběh s Wi‑Fi a 15sekundovým záznamem WAV. Zapište ztráty bloků, nejvyšší zaplnění fronty, maximální čas dekódování, rezervu zásobníku a největší volný blok interní paměti a PSRAM. Po odchodu z panelu ověřte obnovu běžného poslechu.

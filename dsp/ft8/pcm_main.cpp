@@ -366,11 +366,15 @@ void decodeImage(int argc, char** argv) {
 }
 
 void decodeText(int argc, char** argv, const Replay* replay) {
-    const std::string_view mode = argv[1];
+    std::string_view mode = argv[1];
+    const bool cwEvents = mode == "cw-events";
+    const bool cwStream = mode == "cw" || mode == "cw-events";
+    const bool historyTrial = cwEvents && replay && replay->autoDeep && argc == 6;
+    if (mode == "cw-events" || mode == "cw-window") mode = "cw";
     const double pskBaud = mode == "psk31" ? 31.25 : mode == "psk63" ? 62.5 :
                            mode == "psk125" ? 125 : mode == "psk250" ? 250 : 0;
     const bool psk = pskBaud != 0;
-    if ((mode == "cw" && argc != 5) || (psk && argc != 4) || (mode == "dtmf" && argc != 3) ||
+    if ((mode == "cw" && argc != 5 && !historyTrial) || (psk && argc != 4) || (mode == "dtmf" && argc != 3) ||
         (mode == "rtty" && argc != 7) || (mode == "navtex" && argc != 5) ||
         (mode != "cw" && !psk && mode != "rtty" && mode != "navtex" && mode != "dtmf")) {
         throw std::invalid_argument("unknown decoder mode or invalid arguments");
@@ -390,6 +394,113 @@ void decodeText(int argc, char** argv, const Replay* replay) {
         return;
     }
     const double tone = std::stod(argv[3]);
+    if (cwStream) {
+        const bool events = std::string_view(argv[1]) == "cw-events";
+        const bool deep = replay && replay->autoDeep;
+        if (deep && rate != 12000) throw std::invalid_argument("CW AUTO DEEP requires 12 kHz PCM");
+        ats::CwStream decoder(rate, tone, std::stod(argv[4]));
+        struct Format { bool events, deep; } format{events, deep};
+        const auto output = [](void* context, const ats::CwEvent& event) {
+            const auto& format = *static_cast<const Format*>(context);
+            if (format.events) {
+                std::cout << event.begin << '\t' << event.end << '\t' << event.ready << '\t'
+                          << int(event.character) << '\t' << event.toneHz << '\t' << event.wpm
+                          << '\t' << event.quality << '\t' << event.uncertain;
+                if (format.deep) std::cout << '\t' << event.repaired;
+                std::cout << '\n';
+            } else std::cout << event.character;
+        };
+        const auto blocks = replay ? *replay : Replay{1200, std::nullopt, ats::FtDepth::Normal};
+        if (!deep) {
+            replayPcm(blocks, [&](const auto* pcm, auto size, auto index, bool gap) {
+                if (gap) decoder.reset(index);
+                decoder.push({pcm, size, rate}, output, &format);
+            });
+            decoder.finish(output, &format);
+        } else {
+            const std::string_view trial = historyTrial ? argv[5] : "";
+            if (historyTrial && trial != "missing" && trial != "gap" && trial != "stale" &&
+                trial != "deadline" && trial != "overwrite" && trial != "cancel" && trial != "backlog")
+                throw std::invalid_argument("invalid CW history trial");
+            std::vector<std::int16_t> pcmHistory(trial == "missing" ? 0 : 8 * rate);
+            ats::PcmHistory history(pcmHistory.data(), pcmHistory.size());
+            auto scratch = std::make_unique<ats::CwRepairWorkspace>();
+            ats::CwRepair repair(*scratch, tone != 0);
+            struct Output {
+                ats::CwRepair& repair;
+                ats::CwStream::Sink sink;
+                Format& format;
+            } dispatch{repair, output, format};
+            const auto sink = [](void* context, const ats::CwEvent& event) {
+                auto& d = *static_cast<Output*>(context);
+                d.repair.submit(event, d.sink, &d.format);
+            };
+            struct Input { ats::PcmHistory& history; bool cancel; } input{history, trial == "cancel"};
+            const auto read = [](void* context, std::uint64_t begin, std::uint64_t end, std::uint32_t epoch,
+                                 std::uint64_t pos, std::size_t count, std::int16_t* out) {
+                auto& source = *static_cast<Input*>(context);
+                if (source.cancel && count && pos > begin) return ats::PcmRangeStatus::Cancelled;
+                auto& ring = source.history;
+                const auto status = ring.status(begin, end, epoch);
+                return status == ats::PcmRangeStatus::Ready && count ? ring.copy(pos, count, epoch, out) : status;
+            };
+            std::uint32_t epoch = 0;
+            std::uint64_t position = 0;
+            std::size_t filled = 0;
+            bool overwritten = false;
+            const auto work = [&] {
+                if (trial == "backlog") return;
+                if (trial == "overwrite" && repair.pending() && !overwritten) {
+                    std::array<std::int16_t, 60> zeros{};
+                    history.append(position + 8 * rate, epoch, zeros.data(), zeros.size());
+                    overwritten = true;
+                }
+                const auto now = position + (trial == "deadline" ? 3601 : 0);
+                for (unsigned i = 0; i < 24 && repair.pending(); ++i)
+                    if (!repair.work(now, read, &input, output, &format)) break;
+            };
+            replayPcm(blocks, [&](const auto* pcm, auto size, auto index, bool gap) {
+                if (gap) {
+                    repair.reset(++epoch, index);
+                    decoder.reset(index);
+                    filled = 0;
+                }
+                while (size) {
+                    const auto count = std::min<std::size_t>(size, 1200 - filled);
+                    if (trial != "gap" || index / 1200 % 2 == 0)
+                        history.append(index, epoch + (trial == "stale"), pcm, count);
+                    decoder.push({pcm, count, rate}, sink, &dispatch);
+                    index += count;
+                    pcm += count;
+                    size -= count;
+                    position = index;
+                    if ((filled += count) == 1200) {
+                        filled = 0;
+                        work();
+                    }
+                }
+            });
+            decoder.finish(sink, &dispatch);
+            work();
+            repair.finish(position, output, &format);
+            const auto& stats = repair.stats();
+            std::cerr << "cw_deep queued=" << stats.queued << " attempts=" << stats.attempts
+                      << " completed=" << stats.completed << " accepted=" << stats.accepted
+                      << " rejected=" << stats.rejected << " expired=" << stats.expired
+                      << " overloaded=" << stats.overloaded << " unavailable=" << stats.unavailable
+                      << " gaps=" << stats.gaps << " overwritten=" << stats.overwritten
+                      << " cancelled=" << stats.cancelled << " samples_read=" << stats.samplesRead
+                      << " merged=" << stats.merged
+                      << " peak_hold_samples=" << stats.peakHoldSamples
+                      << " history_bytes=" << pcmHistory.size() * sizeof(std::int16_t)
+                      << " scratch_bytes=" << sizeof(ats::CwRepairWorkspace)
+                      << " repair_state_bytes=" << sizeof(ats::CwRepair) << '\n';
+        }
+        const auto status = decoder.status();
+        std::cerr << "tone_hz=" << status.toneHz << " wpm=" << status.wpm
+                  << " workspace_bytes=" << decoder.workspaceBytes() << '\n';
+        return;
+    }
     if (replay) {
         if (rate < 8000 || rate > 48000) throw std::invalid_argument("unsupported sample rate");
         if (mode == "rtty") {

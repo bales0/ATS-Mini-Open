@@ -39,6 +39,7 @@ constexpr int FftSize = 512;
 constexpr int WindowBuffers = 2;
 constexpr int StreamBuffers = 8;
 constexpr size_t StreamSamples = 3840;
+constexpr size_t CwSamples = Rate / 10;
 constexpr size_t ImageWindowSamples = Rate / 8;
 constexpr size_t PacketWindowSamples = Rate / 25;
 static_assert(ats::SstvWidth == 2 * ImagePreviewWidth);
@@ -484,10 +485,11 @@ bool isPsk(Mode mode) {
 }
 
 bool isTextWindow(Mode mode) {
-  return mode == Mode::Cw || mode == Mode::Navtex || isPsk(mode);
+  return mode == Mode::Navtex || isPsk(mode);
 }
 
 size_t windowSize(Mode mode) {
+  if(mode == Mode::Cw) return CwSamples;
   if(usesTimeSync(mode) || mode == Mode::Dtmf) return StreamSamples;
   if(isRtty(mode)) return Rate / 2;
   if(mode == Mode::Packet1200) return PacketWindowSamples;
@@ -515,6 +517,8 @@ void reportInputGap(InputGap reason) {
     output.spectrumValid = false;
     output.signal = Signal::None;
     output.signalUntilUs = 0;
+    output.cwToneHz = output.cwWpm = output.cwQuality = 0;
+    output.cwSync = ats::CwSync::Searching;
     memset(output.waterfall, 0, sizeof(output.waterfall));
   }
   portEXIT_CRITICAL(&snapshotLock);
@@ -602,11 +606,10 @@ struct Spectrum {
     const auto mode = cfg.mode;
     const bool psk = isPsk(mode);
     const bool fsk = isRtty(mode) || mode == Mode::Navtex;
-    if(!psk && !fsk && mode != Mode::Cw) return Signal::None;
+    if(!psk && !fsk) return Signal::None;
     const float mark = mode == Mode::Navtex ? cfg.navtexMark : cfg.mark;
     const float space = mode == Mode::Navtex ? mark - 170 : mark + (mode == Mode::RttyDwd ? cfg.dwdShift : cfg.shift);
     const float fskWidth = std::min<float>(std::abs(space - mark) / 3, 32 + cfg.afc);
-    int peak = 0;
     float total = 0, markPower = 0, spacePower = 0;
     const auto powerAt = [&](int i) { return bins[i].r * bins[i].r + bins[i].i * bins[i].i; };
     for(int i = 9; i < SpectrumBins; ++i) {
@@ -616,8 +619,6 @@ struct Spectrum {
       if(fsk) {
         if(std::abs(hz - mark) <= fskWidth) markPower += power;
         if(std::abs(hz - space) <= fskWidth) spacePower += power;
-      } else if(mode == Mode::Cw && hz >= 300 && hz <= 1200 && (!peak || power > powerAt(peak))) {
-        peak = i;
       }
     }
     if(fsk) {
@@ -626,7 +627,7 @@ struct Spectrum {
       return lastMarkUs && lastSpaceUs && centerUs - std::min(lastMarkUs, lastSpaceUs) < 400000 ?
              Signal::Fsk : Signal::None;
     }
-    const float target = psk ? cfg.pskTone : cfg.cwTone ? cfg.cwTone : peak * SpectrumBinHz;
+    const float target = cfg.pskTone;
     const float halfWidth = mode == Mode::Psk250 ? 180 : mode == Mode::Psk125 ? 97 : mode == Mode::Psk63 ? 65 : 45;
     float narrow = 0;
     for(int i = std::max(9, int((target - halfWidth) / SpectrumBinHz)); i < SpectrumBins; ++i) {
@@ -635,7 +636,7 @@ struct Spectrum {
     }
     if(total > .002f && narrow > .55f * total) toneFrames = std::min(3U, toneFrames + 1);
     else toneFrames = 0;
-    return toneFrames >= 3 ? (psk ? Signal::Carrier : Signal::Tone) : Signal::None;
+    return toneFrames >= 3 ? Signal::Carrier : Signal::None;
   }
 
   void push(int16_t value, uint64_t sampleIndex, int64_t sampleUs, int64_t utcUs, uint32_t generation) {
@@ -1012,7 +1013,7 @@ void captureTask(void *) {
 
 void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
              int64_t signalUs = 0, float duplicateHz = 18, bool requireCurrentClock = false,
-             float duplicateCenterHz = NAN, float quality = NAN, float driftHz = NAN) {
+             float duplicateCenterHz = NAN, float quality = NAN, float driftHz = NAN, bool appendText = false) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
@@ -1046,6 +1047,19 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
           }
         }
       }
+      if(appendText && output.count) {
+        auto &previous = output.history[(historyWrite + HistoryRows - 1) % HistoryRows];
+        const auto size = std::strlen(previous.text);
+        if(size + written <= width) {
+          std::memcpy(previous.text + size, result.text, written + 1);
+          previous.hz = result.hz;
+          previous.metric = result.metric;
+          previous.quality = result.quality;
+          previous.signalUs = result.signalUs;
+          duplicate = true;
+        }
+      }
+      appendText = false;
       if(!duplicate) {
         output.history[historyWrite] = result;
         historyWrite = (historyWrite + 1) % HistoryRows;
@@ -1299,15 +1313,105 @@ void publishText(const Window &window, const ats::TextDecode &message) {
   publish(window, message.toneHz, 0.0f, NAN, message.speed, message.text, end, 18, false, NAN, message.quality);
 }
 
+struct CwFollowUp {
+  std::unique_ptr<ats::CwRepairWorkspace, decltype(&std::free)> scratch;
+  ats::CwRepair repair;
+  bool &newLine;
+  Window latest{};
+  uint32_t revision = 0;
+
+  CwFollowUp(ats::CwRepairWorkspace *storage, bool manualTone, bool &line)
+    : scratch(storage, &std::free), repair(*storage, manualTone), newLine(line) {
+    portENTER_CRITICAL(&history.lock);
+    revision = history.revision;
+    portEXIT_CRITICAL(&history.lock);
+  }
+
+  static void publishEvent(void *context, const ats::CwEvent &event) {
+    auto &job = *static_cast<CwFollowUp *>(context);
+    const auto &window = job.latest;
+    const auto time = window.sampleUs + (int64_t(event.end) - int64_t(window.sampleIndex)) * Microseconds / Rate;
+    const auto ready = window.sampleUs + (int64_t(event.ready) - int64_t(window.sampleIndex)) * Microseconds / Rate;
+    reportSignal(window.generation, Signal::Data, ready, 450000);
+    publish(window, event.toneHz, 0, NAN, event.wpm, std::string(1, event.character), time,
+            18, false, NAN, event.quality, NAN, !job.newLine);
+    job.newLine = false;
+  }
+
+  static void accept(void *context, const ats::CwEvent &event) {
+    auto &job = *static_cast<CwFollowUp *>(context);
+    job.repair.submit(event, publishEvent, context);
+  }
+
+  static bool cancelled(void *context) {
+    const auto &job = *static_cast<const CwFollowUp *>(context);
+    return !session.requested || job.latest.generation != session.generation ||
+           uxQueueMessagesWaiting(session.windows) != 0;
+  }
+
+  static ats::PcmRangeStatus read(void *context, uint64_t begin, uint64_t end, uint32_t epoch,
+                                  uint64_t offset, size_t count, int16_t *out) {
+    auto &job = *static_cast<CwFollowUp *>(context);
+    if(!session.requested || epoch != session.generation) return ats::PcmRangeStatus::Cancelled;
+    if(cancelled(context)) return ats::PcmRangeStatus::Pending;
+    portENTER_CRITICAL(&history.lock);
+    const auto status = history.revision == job.revision ? history.ring.status(begin, end, epoch)
+                                                         : ats::PcmRangeStatus::NoMemory;
+    portEXIT_CRITICAL(&history.lock);
+    if(status != ats::PcmRangeStatus::Ready || !count) return status;
+    const auto copied = history.copySegment(offset, count, epoch, out, cancelled, context);
+    if(copied == ats::PcmRangeStatus::Cancelled && session.requested && epoch == session.generation)
+      return ats::PcmRangeStatus::Pending;
+    return copied;
+  }
+
+  void update(uint32_t elapsed, bool available) const {
+    const auto &stats = repair.stats();
+    portENTER_CRITICAL(&snapshotLock);
+    output.deepAvailable = available;
+    output.deepAttempts = stats.attempts;
+    output.deepDecoded = stats.accepted;
+    output.deepSkipped = stats.expired + stats.overloaded;
+    output.deepMaxUs = std::max(output.deepMaxUs, elapsed);
+    output.deepWaitMaxUs = uint64_t(stats.peakHoldSamples) * Microseconds / Rate;
+    output.pcmRefined = stats.accepted;
+    output.pcmUnavailable = stats.unavailable + !available;
+    output.pcmGaps = stats.gaps;
+    output.pcmOverwritten = stats.overwritten;
+    output.pcmCancelled = stats.cancelled;
+    output.pcmInconclusive = stats.rejected;
+    output.cwDeepCompleted = stats.completed;
+    output.cwDeepExpired = stats.expired;
+    output.cwDeepOverloaded = stats.overloaded;
+    output.cwDeepSamples = stats.samplesRead;
+    output.cwDeepMerged = stats.merged;
+    portEXIT_CRITICAL(&snapshotLock);
+  }
+
+  uint64_t sampleClock(int64_t nowUs) const {
+    const auto elapsedSamples = std::max<int64_t>(0, nowUs - latest.sampleUs) * Rate / Microseconds;
+    return latest.sampleIndex + std::max<uint64_t>(latest.size, elapsedSamples);
+  }
+
+  void run() {
+    if(!session.requested || latest.generation != session.generation) {
+      repair.reset(session.generation, latest.sampleIndex + latest.size);
+      update(0, history.enabled);
+      return;
+    }
+    if(uxQueueMessagesWaiting(session.windows)) return;
+    const int64_t started = esp_timer_get_time();
+    repair.work(sampleClock(started), read, this, publishEvent, this);
+    update(esp_timer_get_time() - started, history.enabled);
+  }
+};
+
 void decodeWindow(const Window &window, NavtexFramer &navtex) {
   const Config &cfg = session.config;
   const ats::AudioView view{session.buffers[window.index], window.size, Rate};
   ats::TextDecode message;
   const ats::TextRange textRange{window.textBegin, window.textBegin + ats::textWindowPlan(Rate, isPsk(cfg.mode)).step};
   switch(cfg.mode) {
-    case Mode::Cw:
-      message = ats::decodeCw(view, cfg.cwTone, cfg.cwWpm, textRange);
-      break;
     case Mode::Navtex: {
       if(!window.textBegin) navtex = {};
       const float mark = cfg.navtexMark;
@@ -1474,6 +1578,8 @@ void decoderTask(void *) {
   KeyboardReception keyboardReception;
   FtFollowUp followUp;
   std::unique_ptr<ats::DtmfDecoder> dtmf;
+  std::unique_ptr<ats::CwStream> cw;
+  std::unique_ptr<CwFollowUp> cwFollowUp;
   std::unique_ptr<ats::RttyStream> rtty;
   NavtexFramer navtex;
   std::unique_ptr<ats::SstvStream> sstvDecoder;
@@ -1485,6 +1591,7 @@ void decoderTask(void *) {
   uint64_t expectedIndex = 0;
   uint32_t previousGeneration = 0;
   bool havePrevious = false;
+  bool cwNewLine = true;
   const auto overlap = isTextWindow(cfg.mode) ? ats::textWindowPlan(Rate, isPsk(cfg.mode)).overlap() : 0;
   try {
     if(isFt(cfg.mode)) {
@@ -1518,6 +1625,26 @@ void decoderTask(void *) {
     } else if(isMt63(cfg.mode)) {
       mt63 = std::make_unique<ats::Mt63Stream>(std::max(600U, unsigned(cfg.framedTone)), cfg.mode == Mode::Mt63Long,
                                             KeyboardReception::report, &keyboardReception);
+    } else if(cfg.mode == Mode::Cw) {
+      cw = std::make_unique<ats::CwStream>(Rate, cfg.cwTone, cfg.cwWpm);
+      if(cfg.cwRepair) {
+        const std::lock_guard<std::mutex> guard(recordingMutex);
+        constexpr auto bytes = sizeof(ats::CwRepairWorkspace);
+        if(session.requested && !activeRecording && history.allocate(bytes / sizeof(int16_t))) {
+          auto *scratch = static_cast<ats::CwRepairWorkspace *>(
+            heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+          if(scratch) {
+            new(scratch) ats::CwRepairWorkspace;
+            cwFollowUp.reset(new(std::nothrow) CwFollowUp(scratch, cfg.cwTone != 0, cwNewLine));
+            if(!cwFollowUp) std::free(scratch);
+          }
+          if(!cwFollowUp) history.release();
+        }
+        portENTER_CRITICAL(&snapshotLock);
+        output.deepAvailable = bool(cwFollowUp);
+        if(!cwFollowUp) ++output.pcmUnavailable;
+        portEXIT_CRITICAL(&snapshotLock);
+      }
     } else if(cfg.mode == Mode::Dtmf) {
       dtmf = std::make_unique<ats::DtmfDecoder>(Rate);
     } else if(isRtty(cfg.mode)) {
@@ -1550,8 +1677,10 @@ void decoderTask(void *) {
   }
   while(session.requested) {
     Window window{};
-    const auto wait = wspr && wspr->searching() ? TickType_t(1) : pdMS_TO_TICKS(40);
+    const auto wait = ((wspr && wspr->searching()) || (cwFollowUp && cwFollowUp->repair.pending()))
+                    ? TickType_t(1) : pdMS_TO_TICKS(40);
     if(xQueueReceive(session.windows, &window, wait) != pdTRUE) {
+      if(cwFollowUp && cwFollowUp->repair.pending()) cwFollowUp->run();
       if(ft) followUp.run();
       if(wspr && havePrevious && previousGeneration == session.generation && wspr->searching()) {
         const auto started = esp_timer_get_time();
@@ -1664,6 +1793,62 @@ void decoderTask(void *) {
           output.packetBadFcs = stats.badFcs;
           output.packetMalformed = stats.malformed;
           portEXIT_CRITICAL(&snapshotLock);
+        } else if(cw) {
+          if(!continuous) {
+            cw->reset(window.sampleIndex);
+            if(cwFollowUp) {
+              if(cwFollowUp->latest.generation == window.generation)
+                cwFollowUp->repair.finish(window.sampleIndex, CwFollowUp::publishEvent, cwFollowUp.get());
+              cwFollowUp->repair.reset(window.generation, window.sampleIndex);
+            }
+            cwNewLine = true;
+            reportSignal(window.generation, Signal::None, 0, 0);
+          }
+          struct CwOutput {
+            std::string text;
+            uint64_t end = 0;
+          } result;
+          const ats::AudioView audio{session.buffers[window.index], window.size, Rate};
+          if(cwFollowUp && !history.enabled) {
+            cwFollowUp->latest = window;
+            cwFollowUp->repair.finish(window.sampleIndex, CwFollowUp::publishEvent, cwFollowUp.get());
+            cwFollowUp->update(0, false);
+            cwFollowUp.reset();
+          }
+          if(cwFollowUp) {
+            cwFollowUp->latest = window;
+            // Keep the hold deadline even when LIVE blocks keep the task busy.
+            if(cwFollowUp->repair.expire(cwFollowUp->sampleClock(started), CwFollowUp::publishEvent,
+                                         cwFollowUp.get())) cwFollowUp->update(0, true);
+            cw->push(audio, CwFollowUp::accept, cwFollowUp.get());
+          } else {
+            cw->push(audio, [](void *context, const ats::CwEvent &event) {
+              auto &received = *static_cast<CwOutput *>(context);
+              received.text += event.character;
+              received.end = event.end;
+            }, &result);
+          }
+          const auto status = cw->status();
+          const int64_t end = window.sampleUs + int64_t(window.size) * Microseconds / Rate;
+          if(status.sync == ats::CwSync::Acquiring)
+            reportSignal(window.generation, Signal::Tone, end, 450000);
+          else if(status.sync == ats::CwSync::Locked)
+            reportSignal(window.generation, Signal::Sync, end, 450000);
+          if(!result.text.empty()) {
+            const auto time = window.sampleUs + (int64_t(result.end) - int64_t(window.sampleIndex)) * Microseconds / Rate;
+            reportSignal(window.generation, Signal::Data, end, 450000);
+            publish(window, status.toneHz, 0, NAN, status.wpm, result.text, time, 18, false, NAN,
+                    status.quality, NAN, !cwNewLine);
+            cwNewLine = false;
+          }
+          portENTER_CRITICAL(&snapshotLock);
+          if(session.requested && window.generation == session.generation) {
+            output.cwToneHz = status.toneHz;
+            output.cwWpm = status.wpm;
+            output.cwQuality = status.quality;
+            output.cwSync = status.sync;
+          }
+          portEXIT_CRITICAL(&snapshotLock);
         } else if(rtty) {
           if(!continuous) rtty->reset();
           publishText(window, rtty->push({session.buffers[window.index], window.size, Rate}));
@@ -1704,6 +1889,8 @@ void decoderTask(void *) {
   faxDecoder.reset();
   sstvDecoder.reset();
   dtmf.reset();
+  cwFollowUp.reset();
+  cw.reset();
   rtty.reset();
   wspr.reset();
   hellDecoder.reset();
@@ -1876,7 +2063,7 @@ bool start(const Config &config) {
   takeOverflow();
   session.stamps = xQueueCreate(32, sizeof(int64_t));
   const size_t samples = windowSize(config.mode);
-  session.bufferCount = usesTimeSync(config.mode) || isStreamingDecoder(config.mode) ||
+  session.bufferCount = usesTimeSync(config.mode) || isStreamingDecoder(config.mode) || config.mode == Mode::Cw ||
                         config.mode == Mode::Dtmf || config.mode == Mode::Packet1200 ?
                         StreamBuffers : WindowBuffers;
   bool buffersReady = true;

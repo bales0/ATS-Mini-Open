@@ -61,7 +61,7 @@ def main():
     parser.add_argument("--replay-gap", type=int, help="reset streaming DSP before this input sample, relative to the start")
     parser.add_argument("--replay-eof", action="store_true", help="search remaining complete FT frames at file end")
     parser.add_argument("--depth", choices=("fast", "normal", "auto-deep", "deep"),
-                        help="depth for FT, SSTV or WEFAX streaming replay, default: normal")
+                        help="depth for FT, CW, SSTV or WEFAX streaming replay, default: normal")
     parser.add_argument("--sstv-vis", help="streaming SSTV mid-frame mode: off, auto or a supported numeric VIS code")
     parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
                                            "psk250", "dtmf", "navtex", "sstv", "wefax", "wspr", "feld-hell",
@@ -101,8 +101,8 @@ def main():
             raise ValueError("--sstv-vis requires SSTV streaming replay")
         if args.depth is not None and (not replay or
                 (args.mode not in ("ft8", "ft4", "ft2") and
-                 not (args.mode in ("sstv", "wefax") and args.depth in ("normal", "auto-deep")))):
-            raise ValueError("--depth requires FT streaming replay or SSTV/WEFAX in normal/auto-deep")
+                 not (args.mode in ("cw", "sstv", "wefax") and args.depth in ("normal", "auto-deep")))):
+            raise ValueError("--depth requires FT streaming replay or CW/SSTV/WEFAX in normal/auto-deep")
         if args.replay_eof and (not replay or args.mode not in ("ft8", "ft4", "ft2")):
             raise ValueError("--replay-eof requires FT streaming replay")
         if args.mode == "wspr" and (args.wsprd is not None or args.dial_mhz is not None):

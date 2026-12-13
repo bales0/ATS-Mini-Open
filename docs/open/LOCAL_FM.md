@@ -33,7 +33,11 @@ Laboratorní ovladač používá pro 40 MHz dva 32bitové sloty při 625 kHz, os
 
 Oba univerzální profily PlatformIO obsahují položku **Settings → Local FM LAB** pro samostatně schválenou hardwarovou zkoušku. Ve VS Code použijte standardní úlohy **Build** a **Upload** u profilu pro váš modul. Výstup je po startu vypnutý a zapíná se fyzickým ovladačem přijímače.
 
-Na připraveném měřicím pracovišti přepněte přijímač do FM a otevřete **Settings → Local FM LAB**. Panel ukáže aktuální frekvenci. Stiskem a otočením nalaďte volný kanál v rozsahu 87,5–99,9 MHz na rastru 200 kHz. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením bez stisku lze zvolit MP3 z paměti vybrané v **Internet radio**. Podržte ovladač od 0,5 do 2 sekund a pusťte ho. Po zobrazení **Klik: FM start** spusťte výstup krátkým kliknutím během 15 sekund. Další klik výstup zastaví.
+Na připraveném měřicím pracovišti přepněte přijímač do FM a otevřete **Settings → Local FM LAB**. Panel ukáže uloženou frekvenci Local FM. Výchozí kanál je 99,10 MHz. Stiskem a otočením lze zvolit jiný kanál v rozsahu 87,5–99,9 MHz na rastru 200 kHz. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením bez stisku lze zvolit MP3 z paměti vybrané v **Internet radio**. Podržte ovladač od 0,5 do 2 sekund a pusťte ho. Po zobrazení **Klik: FM start** spusťte výstup krátkým kliknutím během 15 sekund. Další klik výstup zastaví.
+
+Výsledek pokusu zůstane na panelu a při **Settings → USB Port → Off** se zobrazí také v sériovém monitoru na 115200 baud. Volba **EU/JP/AU** nastavuje deemfázi. Obsazenost kanálu závisí na místě zkoušky. [Rozhlasová pásma ITU](https://www.itu.int/en/ITU-R/terrestrial/broadcast/Pages/Bands.aspx)
+
+Při startu firmware automaticky přeladí Si4732 na kanál Local FM, pokud je přijímač naladěn jinde. Zvuk zůstane během ladění ztlumený. Výstup se povolí po potvrzení naladění a dvou kontrolách volného kanálu. Po skončení nebo při odmítnutí startu se obnoví předchozí naladění. Při přehrávání panel ukazuje čas, hodnoty **R** (RSSI) a **S** (SNR) přijímače a **MUTE**, pokud je podle audio nastavení zvuk ztlumený nebo hlasitost nulová. [Stav ladění Si47xx](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/application-notes/AN332.pdf#page=23)
 
 ## Diagnostika internetového streamu
 
@@ -69,3 +73,5 @@ MP3 používá schválenou revizi `a01e51e230b58a27f234b60ceece2e76f501f517` z m
 - R8b vyžaduje po ověření Local FM kompletní přehrání stanice včetně nejméně hodinové zkoušky na každé dostupné variantě. Katalog stanic je samostatné rozšíření.
 
 Do protokolu zapište revizi firmwaru, typ modulu, naladěnou frekvenci, naměřené spektrum a výsledek pro reproduktor i sluchátka. Po zkoušce tónu ověřte Stop a obnovu jasu za běhu streamu i při výpadku Wi-Fi. Před hodinovým během vypněte automatický spánek displeje a vypínací časovač. Zaznamenejte délku přehrávání na přijímači a případné výpadky nebo návrat do FM. Označte každý neprovedený bod jako `NOT RUN`.
+
+Automatické přeladění ověřte z jiné FM frekvence, než je uložený kanál Local FM. Nechte tón dohrát a ověřte návrat k původnímu příjmu. Zopakujte se zastavením streamu a kontrolovaným odmítnutím obsazeného kanálu v měřicím zapojení.

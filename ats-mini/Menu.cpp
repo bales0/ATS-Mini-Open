@@ -1504,6 +1504,7 @@ bool internetRadioPhysical(bool shortPress)
       internetLabArmed = false;
       return false;
     }
+    if(currentMode != FM) return true;
     internetLabArmed = true;
     internetLabArmedAt = millis();
     return true;
@@ -1526,19 +1527,13 @@ bool rotateInternetRadioHeld(int16_t enc)
 #ifdef ATS_LOCAL_FM_LAB
   if(currentCmd == CMD_LOCAL_FM_LAB)
   {
-    if(currentMode != FM) return false;
     using ats::localfm::FmOutput;
     constexpr int lastChannel = (FmOutput::maximumHz - FmOutput::minimumHz) / FmOutput::stepHz;
-    const int direction = scrollDirection * enc;
-    int channel = direction > 0 ? 0 : lastChannel;
-    if(currentFrequency >= FmOutput::minimumHz && currentFrequency <= FmOutput::maximumHz)
-    {
-      const auto offset = currentFrequency - FmOutput::minimumHz;
-      const int currentChannel = offset / FmOutput::stepHz;
-      const int rounding = direction < 0 && offset % FmOutput::stepHz ? 1 : 0;
-      channel = wrap_range(currentChannel + rounding, direction, 0, lastChannel);
-    }
-    if(!updateFrequency(FmOutput::minimumHz + channel * FmOutput::stepHz, false)) return false;
+    const int selected = (internetRadio::labChannel() - FmOutput::minimumHz) / FmOutput::stepHz;
+    const int channel = wrap_range(selected, scrollDirection * enc, 0, lastChannel);
+    if(!internetRadio::setLabChannel(FmOutput::minimumHz + channel * FmOutput::stepHz)) return false;
+    prefsRequestSave(SAVE_SETTINGS);
+    internetLabAttempted = false;
     if(labArmed()) internetLabArmedAt = millis();
     return true;
   }
@@ -1931,23 +1926,23 @@ static void drawLocalFmLab(int x, int y)
   const bool czech = digitalCzech();
   drawCommon("Local FM LAB", x, y);
   const int center = x + MENU_WIDTH / 2;
-  char line[24];
+  char line[32];
   const bool busy = internetRadio::busy();
-  if(currentMode == FM)
-  {
-    const auto khz = (internetRadio::ownsRadio() ? internetRadio::labChannel() : currentFrequency) / 1000;
-    snprintf(line, sizeof(line), "%lu.%lu MHz", static_cast<unsigned long>(khz / 1000),
-             static_cast<unsigned long>((khz % 1000) / 100));
-  }
-  else snprintf(line, sizeof(line), czech ? "Prepnete do FM" : "Switch to FM");
+  const auto khz = internetRadio::labChannel() / 1000;
+  snprintf(line, sizeof(line), "%lu.%02lu MHz", static_cast<unsigned long>(khz / 1000),
+           static_cast<unsigned long>((khz % 1000) / 10));
   drawMenuText(line, center, y + 27, FONT_DEFAULT);
 
   if(busy || (internetLabAttempted && !labArmed()))
     drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
   else
-    drawMenuText(czech ? "Stisk+otoc: FM" : "Hold+turn: FM", center, y + 49, FONT_DEFAULT);
+    drawMenuText(czech ? "Stisk+otoc: kanal" : "Hold+turn: channel", center, y + 49, FONT_DEFAULT);
 
-  if(busy)
+  const auto audio = internetRadio::labAudioStatus();
+  if(audio.measured && (busy || (internetLabAttempted && !labArmed())))
+    snprintf(line, sizeof(line), "%lu s R%u S%u%s", static_cast<unsigned long>(internetRadio::secondsDecoded()),
+             audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
+  else if(busy)
     snprintf(line, sizeof(line), "%lu s", static_cast<unsigned long>(internetRadio::secondsDecoded()));
   else if(internetLabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
   else snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
@@ -1955,6 +1950,7 @@ static void drawLocalFmLab(int x, int y)
   drawMenuText(line, center, y + 68, FONT_DEFAULT);
 
   const char* action = busy ? (czech ? "Klik: Stop" : "Click: Stop")
+                     : currentMode != FM ? (czech ? "Prepnete do FM" : "Switch to FM")
                      : labArmed() ? (czech ? "Klik: FM start" : "Click: FM start")
                                   : (czech ? "Podrzet: LAB" : "Hold: arm LAB");
   drawMenuText(action, center, y + 89, FONT_DEFAULT);

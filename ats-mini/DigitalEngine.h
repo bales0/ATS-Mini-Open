@@ -5,6 +5,7 @@
 #include <memory>
 
 class String;
+namespace ats { enum class CwSync : uint8_t; }
 
 namespace digital {
 
@@ -42,6 +43,7 @@ struct Config {
   Depth depth = Depth::Normal;
   uint16_t cwTone = 0;
   uint8_t cwWpm = 0;
+  bool cwRepair = false;
   uint16_t pskTone = 1000;
   uint16_t hellTone = 1000;
   uint16_t framedTone = 1500;
@@ -111,6 +113,7 @@ struct Snapshot {
   uint32_t pcmCancelled;
   uint32_t pcmInconclusive;
   uint32_t pcmMaxUs;
+  uint32_t cwDeepCompleted, cwDeepExpired, cwDeepOverloaded, cwDeepSamples, cwDeepMerged;
   uint32_t wsprExpiredStarts;
   uint32_t wsprWorkMaxUs;
   uint32_t packetFrames, packetBadFcs, packetMalformed;
@@ -125,6 +128,7 @@ struct Snapshot {
   uint64_t spectrumSampleIndex;
   uint32_t spectrumGeneration;
   float rmsDbfs;
+  float cwToneHz, cwWpm, cwQuality;
   uint16_t rail;
   uint8_t head;
   uint8_t count;
@@ -137,6 +141,7 @@ struct Snapshot {
   State state;
   Signal signal;
   Mode mode;
+  ats::CwSync cwSync;
 };
 
 constexpr unsigned ImagePreviewWidth = 160;

@@ -31,7 +31,8 @@ using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, HttpStatus, Format, Ended,
-                   LabChannel, LabOccupied, LabOutput, LabDrop, LabPlaying, LabFinished };
+                   LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
+                   LabRestoreFailed };
 constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
 
 struct Job {
@@ -62,10 +63,18 @@ std::atomic<int> responseCode{0};
 #ifdef ATS_LOCAL_FM_LAB
 FmOutput fmOutput;
 std::atomic<bool> radioOwned{false};
-std::atomic<bool> labRejected{false};
+std::atomic<State> labFailure{State::Idle};
 std::atomic<bool> labStarted{false};
 std::atomic<std::uint32_t> labFrequency{0};
-bool transitionMute = false, previousSquelch = false, labTone = false, labValidated = false;
+std::uint32_t labSelectedFrequency = 99100000;
+std::uint16_t labPreviousFrequency;
+bool labRestoreNeeded;
+std::uint32_t labReportFrequency;
+enum class LabCheck { Tune, Settle, WaitOutput, Allowed };
+LabCheck labCheck = LabCheck::Tune;
+std::uint32_t labTunedAt = 0, labLastQualityAt = 0;
+LabAudioStatus labAudio{};
+bool transitionMute = false, previousSquelch = false, labTone = false;
 
 bool labChannelQuiet()
 {
@@ -290,7 +299,7 @@ void worker(void*)
     heap_caps_free(memory);
   }
 #ifdef ATS_LOCAL_FM_LAB
-  if(labRejected.load()) state = State::LabOccupied;
+  if(const auto failure = labFailure.load(); failure != State::Idle) state = failure;
   else
 #endif
     state = canceled.requested() ? State::Canceled : result;
@@ -321,6 +330,9 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
   if(running.load()) return;
 #ifdef ATS_LOCAL_FM_LAB
   if(ownsRadio()) return;
+  labAudio = {};
+  labFrequency = 0;
+  labStarted = false;
 #endif
   delivered = kbps = 0;
   peakFrames = reconnects = 0;
@@ -339,18 +351,17 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
   if(std::string_view(activeUrl.data()).substr(0, 8) == "https://" && !clockGetDate(nullptr, nullptr, nullptr, nullptr))
   { state = State::NoClock; return; }
 #ifdef ATS_LOCAL_FM_LAB
-  labFrequency = 0;
-  labRejected = false;
-  labStarted = false;
+  labFailure = State::Idle;
   labTone = tone;
-  labValidated = false;
+  labCheck = LabCheck::Tune;
   if(playback)
   {
-    if(currentMode != FM || !FmOutput::supports(currentFrequency)) { state = State::LabChannel; return; }
+    if(currentMode != FM) { state = State::LabChannel; return; }
     if(!digital::idle()) { state = State::Busy; return; }
-    if(!labChannelQuiet()) { state = State::LabOccupied; return; }
     if(!fmOutput.backlightReady()) { state = State::LabOutput; return; }
-    labFrequency = currentFrequency;
+    labFrequency = labSelectedFrequency;
+    labPreviousFrequency = getReceiverFrequency(currentFrequency);
+    labRestoreNeeded = false;
     previousSquelch = muteOn(MUTE_SQUELCH);
     radioOwned = true;
     transitionMute = true;
@@ -397,37 +408,105 @@ unsigned reconnectAttempts() { return reconnects.load(); }
 int httpStatus() { return responseCode.load(); }
 
 #ifdef ATS_LOCAL_FM_LAB
-void startLab(unsigned slot, bool tone) { startSession(slot, 0, true, tone); }
-std::uint32_t labChannel() { return labFrequency; }
+void startLab(unsigned slot, bool tone)
+{
+  if(busy() || ownsRadio()) return;
+  labReportFrequency = labSelectedFrequency;
+  startSession(slot, 0, true, tone);
+}
+std::uint32_t labChannel() { return labSelectedFrequency; }
+bool setLabChannel(std::uint32_t hz)
+{
+  if(ownsRadio() || !FmOutput::supports(hz)) return false;
+  labSelectedFrequency = hz;
+  return true;
+}
+LabAudioStatus labAudioStatus() { return labAudio; }
 bool ownsRadio() { return radioOwned.load(); }
+
+static void checkLabChannel()
+{
+  switch(labCheck)
+  {
+    case LabCheck::Tune: {
+      const auto frequency = getReceiverFrequency(labFrequency.load());
+      const bool inFm = currentMode == FM;
+      const bool needsTune = inFm && rx.readTunedFrequency() != frequency;
+      labRestoreNeeded = inFm && (needsTune || frequency != labPreviousFrequency);
+      if(!inFm || (needsTune && !rx.setFrequencyConfirmed(frequency))) {
+        labFailure = State::LabTuneFailed;
+        stop();
+        return;
+      }
+      labTunedAt = millis();
+      labCheck = LabCheck::Settle;
+      return;
+    }
+    case LabCheck::Settle:
+      if(millis() - labTunedAt < 100) return;
+      if(labChannelQuiet()) labCheck = LabCheck::WaitOutput;
+      else {
+        labFailure = State::LabOccupied;
+        stop();
+      }
+      return;
+    case LabCheck::WaitOutput:
+      if(fmOutput.result() != FmOutput::Result::Ready || millis() - labTunedAt < 175) return;
+      if(currentMode != FM || rx.readTunedFrequency() != getReceiverFrequency(labFrequency.load())) {
+        labFailure = State::LabTuneFailed;
+        stop();
+      } else if(labChannelQuiet()) {
+        labCheck = LabCheck::Allowed;
+        fmOutput.allowOutput();
+      } else {
+        labFailure = State::LabOccupied;
+        stop();
+      }
+      return;
+    case LabCheck::Allowed:
+      return;
+  }
+}
 
 void tickLab()
 {
-  if(!radioOwned.load()) return;
-  if(!busy())
+  if(ownsRadio() && !busy())
   {
     muteOn(MUTE_TEMP, true, true);
+    if(labRestoreNeeded && currentMode == FM && rx.readTunedFrequency() != labPreviousFrequency &&
+       !rx.setFrequencyConfirmed(labPreviousFrequency)) state = State::LabRestoreFailed;
     muteOn(MUTE_SQUELCH, previousSquelch);
     muteOn(MUTE_TEMP, false, true);
     transitionMute = false;
     radioOwned = false;
-    return;
   }
-  if(!labValidated && fmOutput.result() == FmOutput::Result::Ready && !canceled.requested())
+  if(labReportFrequency && !ownsRadio() && !busy())
   {
-    labValidated = true;
-    if(labChannelQuiet()) fmOutput.allowOutput();
-    else {
-      labRejected = true;
-      stop();
+    if(usbModeIdx == USB_OFF && Serial)
+    {
+      char line[64];
+      const auto length = snprintf(line, sizeof(line), "Local FM %lu kHz - %s\r\n",
+                                   static_cast<unsigned long>(labReportFrequency / 1000), description());
+      if(length > 0 && length < int(sizeof(line)) && Serial.availableForWrite() >= length)
+        Serial.write(reinterpret_cast<const uint8_t*>(line), length);
     }
+    labReportFrequency = 0;
   }
+  if(!ownsRadio() || !busy()) return;
+  if(!canceled.requested()) checkLabChannel();
   const bool mute = canceled.requested() || fmOutput.result() != FmOutput::Result::Playing;
   if(mute != transitionMute)
   {
     if(!mute) muteOn(MUTE_SQUELCH, false);
     muteOn(MUTE_TEMP, mute, true);
     transitionMute = mute;
+  }
+  if(!mute && (!labAudio.measured || millis() - labLastQualityAt >= 300))
+  {
+    rx.getCurrentReceivedSignalQuality();
+    labAudio = {true, volume == 0 || muteOn(MUTE_MAIN) || muteOn(MUTE_TEMP),
+                rx.getCurrentRSSI(), rx.getCurrentSNR()};
+    labLastQualityAt = millis();
   }
 }
 
@@ -473,12 +552,14 @@ const char* description(bool czech)
     case State::Network: return czech ? "Chyba site/TLS" : "Network/TLS error";
     case State::HttpStatus: return czech ? "Chyba odpovedi" : "HTTP response error";
     case State::Format: return czech ? "Chyba formatu" : "Invalid stream";
-    case State::LabChannel: return czech ? "Naladte FM kanal" : "Tune an FM channel";
+    case State::LabChannel: return czech ? "Prepnete do FM" : "Switch to FM";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";
+    case State::LabTuneFailed: return czech ? "Ladeni nepotvrzeno" : "Tune not confirmed";
     case State::LabOutput: return czech ? "Chyba Local FM" : "Local FM error";
     case State::LabDrop: return czech ? "Vypadek Local FM" : "Local FM underrun";
     case State::LabPlaying: return czech ? "Hraje Local FM" : "Local FM playing";
     case State::LabFinished: return czech ? "Local FM dohralo" : "Local FM finished";
+    case State::LabRestoreFailed: return czech ? "Obnova ladeni selhala" : "Could not retune back";
   }
   return "";
 }

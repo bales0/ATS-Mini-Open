@@ -4,3 +4,5 @@ Choose a PCM test duration on the receiver and check progress, connection retrie
 In Local FM lab mode, show when playback starts and when the stream finishes.
 Tune the receiver and see its frequency directly in the Local FM lab menu.
 Open Local FM LAB from its own Settings entry in the standard universal firmware.
+Local FM confirms the receiver tuning before playback and shows signal level and mute status.
+Local FM saves its own channel, tunes to it at startup and returns to the previous station when playback ends. The result also appears over USB when USB control is off.

@@ -617,15 +617,364 @@ def run_r7(reference):
     print(f"R7: {len(report)} reference replays match across three block lengths")
 
 
+CW_RATE = 12000
+CW_CODES = dict(zip("ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.,?/-=@",
+                    ".- -... -.-. -.. . ..-. --. .... .. .--- -.- .-.. -- -. --- .--. --.- .-. ... - ..- ...- .-- -..- -.-- --.. ----- .---- ..--- ...-- ....- ..... -.... --... ---.. ----. .-.-.- --..-- ..--.. -..-. -....- -...- .--.-.".split()))
+
+
+def synth_cw(text, wpm, hz=613, *, seed=0, amplitude=7000, jitter=0, spacing=1,
+             noise_db=None, drift=0, fade=0, neighbor=0, neighbor_ratio=0, ppm=0,
+             dropout=0):
+    """Generate an independent keyed oscillator and the true end of each character."""
+    rng = random.Random(seed)
+    clock = 1 + ppm * 1e-6
+    dot = CW_RATE * 1.2 / wpm * clock
+    states = bytearray(round(.1 * CW_RATE))
+    edges = []
+    marks = []
+
+    def interval(units, keyed):
+        length = round(dot * units * (1 + jitter * rng.uniform(-1, 1)))
+        if keyed:
+            marks.append((len(states), length))
+        states.extend(bytes([keyed]) * length)
+
+    words = text.split()
+    for wi, word in enumerate(words):
+        for ci, letter in enumerate(word):
+            for ei, element in enumerate(CW_CODES[letter]):
+                if ei:
+                    interval(1, 0)
+                interval(1 if element == "." else 3, 1)
+            edges.append(len(states))
+            if ci + 1 < len(word):
+                interval(3 * spacing, 0)
+        if wi + 1 < len(words):
+            interval(7 * spacing, 0)
+    states.extend(bytes(max(round(9 * dot), CW_RATE // 2)))
+    if dropout:
+        width = round(dot * dropout)
+        for start, length in marks[6::13]:
+            cut = max(start, start + (length - width) // 2)
+            end = min(cut + width, len(states))
+            states[cut:end] = bytes(end - cut)
+    noise = amplitude / math.sqrt(2) * 10 ** (-noise_db / 20) if noise_db is not None else 0
+    samples = array.array("h")
+    for i, keyed in enumerate(states):
+        t = i / (CW_RATE * clock)
+        scale = 1 - fade * (1 + math.sin(2 * math.pi * .78 * t)) / 2
+        value = amplitude * keyed * scale * math.sin(2 * math.pi * (hz * t + .5 * drift * t * t))
+        value += amplitude * neighbor_ratio * math.sin(2 * math.pi * neighbor * t)
+        if noise:
+            value += rng.gauss(0, noise)
+        samples.append(round(min(32767, max(-32768, value))))
+    return pcm16le(samples), edges
+
+
+def cw_edits(expected, actual):
+    row = list(range(len(actual) + 1))
+    for i, lhs in enumerate(expected, 1):
+        next_row = [i]
+        for j, rhs in enumerate(actual, 1):
+            next_row.append(min(row[j] + 1, next_row[-1] + 1, row[j - 1] + (lhs != rhs)))
+        row = next_row
+    return row[-1]
+
+
+def run_cw(ffmpeg, reference, radio_pcm, rtty_pcm):
+    target = "CQ CQ EE 555 SOS 00"
+    rows = []
+    failures = []
+
+    def trial(name, pcm, expected=None, *, tone=0, speed=0, edges=(), gap="-", required=False,
+              reference_limit=None):
+        args = ["replay", 1200, gap, "normal"]
+        common = [CW_RATE, tone, speed]
+        old_mode = "cw-window" if REPLAY == BASELINE else "cw"
+        baseline, old_ms = decode(BASELINE, [*args, old_mode, *common], pcm)
+        live, new_ms = decode(REPLAY, [*args, "cw-events", *common], pcm)
+        if baseline.returncode or live.returncode:
+            raise RuntimeError(f"{name}: {baseline.stderr!r} {live.stderr!r}")
+        events = [line.split("\t") for line in live.stdout.decode().splitlines()]
+        new_text = "".join(chr(int(event[3])) for event in events)
+        old_text = baseline.stdout.decode()
+        row = dict(name=name, samples=len(pcm) // 2, sha256=hashlib.sha256(pcm).hexdigest(),
+                   tone=tone, speed=speed, expected=expected, baseline=old_text, live=new_text,
+                   baseline_ms=old_ms, live_ms=new_ms, decoder_status=live.stderr.decode().strip())
+        if expected is not None:
+            for label, value in (("baseline", old_text), ("live", new_text)):
+                comparison = value[:reference_limit] if reference_limit else value
+                row[label + "_edits"] = cw_edits(expected, comparison)
+                row[label + "_edits_no_space"] = cw_edits(expected.replace(" ", ""), comparison.replace(" ", ""))
+                if not expected:
+                    row[label + "_false_confirmed"] = len(comparison.replace(" ", ""))
+            if required and expected != new_text:
+                failures.append(name)
+        if edges and new_text == expected:
+            letters = [event for event in events if int(event[3]) != ord(" ")]
+            latencies = sorted((int(event[2]) - boundary) * 1000 / CW_RATE
+                               for event, boundary in zip(letters, edges, strict=True))
+            row["latency_ms"] = dict(p50=statistics.median(latencies), p95=latencies[math.ceil(.95 * len(latencies))-1],
+                                     max=latencies[-1])
+        rows.append(row)
+        return live.stdout
+
+    for speed in (5, 12, 20, 30, 40, 60):
+        pcm, edges = synth_cw(target, speed)
+        trial(f"clean-{speed}-manual", pcm, target, tone=613, speed=speed, edges=edges, required=True)
+        trial(f"clean-{speed}-auto", pcm, target, edges=edges, required=True)
+    for hz in (300, 450, 600, 750, 900, 1200):
+        pcm, edges = synth_cw(target, 20, hz)
+        trial(f"tone-{hz}", pcm, target, edges=edges)
+    full = "ABCDEFGHIJKLMNOPQRSTUVWXYZ 0123456789 .,?/-=@"
+    pcm, edges = synth_cw(full, 20)
+    trial("all-symbols", pcm, full, edges=edges, required=True)
+    for jitter, spacing in ((.1, 1), (.2, 1), (0, 3), (.1, 3)):
+        pcm, edges = synth_cw(target, 20, jitter=jitter, spacing=spacing, seed=3)
+        trial(f"timing-{jitter}-{spacing}", pcm, target, edges=edges, required=not jitter)
+    for speed in (12, 20):
+        first, _ = synth_cw(target, speed)
+        second, _ = synth_cw(target, 25 if speed == 12 else 40)
+        trial(f"speed-shift-{speed}", first + second + bytes(CW_RATE * 12) + first,
+              " ".join([target] * 3))
+    for drift in (-10, -5, -1, 1, 5, 10):
+        pcm, edges = synth_cw(target, 20, hz=750, drift=drift)
+        trial(f"drift-{drift}", pcm, target, edges=edges)
+    for detune in (-100, -50, -20, 20, 50, 100):
+        pcm, edges = synth_cw(target, 20, hz=750 + detune)
+        trial(f"detune-{detune}", pcm, target, edges=edges)
+    for ppm in (-1500, -500, -100, 100, 500, 1500):
+        pcm, edges = synth_cw(target, 20, hz=750, ppm=ppm)
+        trial(f"sample-clock-{ppm}", pcm, target, edges=edges)
+    for seed in range(10):
+        for snr in (10, 0, -5, -10, -15):
+            pcm, _ = synth_cw(target, 20, seed=seed, noise_db=snr)
+            trial(f"awgn-{snr}-{seed}", pcm, target)
+        pcm, _ = synth_cw(target, 20, seed=seed, noise_db=0, fade=.86)
+        trial(f"fading-{seed}", pcm, target)
+    for length in (.1, .25, .5, 1, 2, 3):
+        pcm, _ = synth_cw(target, 20, dropout=length)
+        trial(f"dropout-{length}", pcm, target)
+    for offset in (-200, -100, -50, -30, 30, 50, 100, 200):
+        for db in (-6, 0, 6, 12):
+            pcm, _ = synth_cw(target, 20, neighbor=613 + offset, neighbor_ratio=10 ** (db / 20))
+            trial(f"neighbor-{offset}-{db}", pcm, target, required=abs(offset) == 100 and db == 6)
+    first, _ = synth_cw(target, 20)
+    second, _ = synth_cw("SOS 555", 24, hz=713, amplitude=3000)
+    a, b = array.array("h", first), array.array("h", second)
+    for i, value in enumerate(b[:len(a)]):
+        a[i] += value
+    trial("two-keyed-tones", pcm16le(a), target)
+    for amplitude in (30, 150, 3000, 25000, 48000):
+        pcm, _ = synth_cw(target, 20, amplitude=amplitude)
+        trial(f"level-{amplitude}", pcm, target)
+    colored = array.array("h")
+    rng = random.Random(42)
+    sample = 0.0
+    for _ in range(6 * CW_RATE):
+        sample = .85 * sample + rng.gauss(0, 1300)
+        colored.append(round(sample))
+    for name, pcm in (
+        ("silence", bytes(CW_RATE * 12)),
+        ("dc", pcm16le(array.array("h", [4000]) * (CW_RATE * 6))),
+        ("noise", synth_cw("", 5, noise_db=0, seed=19)[0] * 4),
+        ("colored-noise", pcm16le(colored)),
+        ("carrier", synth_cw("", 5, neighbor=650, neighbor_ratio=1)[0] * 4),
+        ("impulses", pcm16le(array.array("h", [32767] + [0] * 568) * 100)),
+    ):
+        trial(name, pcm, "", required=True)
+    block_pcm, edges = synth_cw(target, 20)
+    reference_events = trial("blocks", block_pcm, target, edges=edges, required=True)
+    for block in (1, 17, 60, 127, 383, 480, 1500, 3840):
+        reply, _ = decode(REPLAY, ["replay", block, "-", "normal", "cw-events", CW_RATE, 0, 0], block_pcm)
+        if reply.returncode or reply.stdout != reference_events:
+            failures.append(f"block-{block}")
+    incomplete, _ = synth_cw("O", 20)
+    prefix = incomplete[:(CW_RATE // 10 + CW_RATE // 12) * 2]
+    trial("epoch", prefix + block_pcm, target, gap=len(prefix) // 2, required=True)
+    trial("incomplete", prefix, "", tone=613, speed=20, required=True)
+    repeated = math.ceil(600 * CW_RATE * 2 / len(block_pcm))
+    trial("long", block_pcm * repeated, " ".join([target] * repeated), required=True)
+    missing = []
+    fixture = CORPUS / "CW" / "last_500khz_cw.wav"
+    try:
+        converted = radio_pcm.read_bytes() if radio_pcm else subprocess.check_output(
+            [ffmpeg, "-v", "error", "-i", str(fixture), "-t", "60", "-ac", "1", "-ar", str(CW_RATE), "-f", "s16le", "-"])
+        trial("last_500khz_cw", converted)
+    except (OSError, TypeError, subprocess.CalledProcessError) as error:
+        missing.append(f"{fixture.name}: {error}")
+    if rtty_pcm:
+        trial("rtty-dwd-negative", rtty_pcm.read_bytes(), "", required=True)
+    else:
+        missing.append("RTTY DWD negative: pass --cw-rtty-pcm with the first 20 s of rtty_lw_50_85.wav")
+    if reference:
+        for speed in (5, 20, 40):
+            path = reference / f"w1aw-{speed}.pcm"
+            transcript = reference / f"w1aw-{speed}.txt"
+            if not path.is_file() or not transcript.is_file():
+                missing.append(f"W1AW {speed}: PCM or transcript missing")
+                continue
+            known = " ".join(transcript.read_text(encoding="utf-8-sig").split())
+            limit = {5: 33, 20: 145, 40: 300}[speed]
+            trial(f"w1aw-{speed}", path.read_bytes()[:80 * CW_RATE * 2], known[:limit], tone=750,
+                  reference_limit=limit)
+    else:
+        missing.append("W1AW: pass --cw-reference with prepared original-rate 12 kHz PCM and transcripts")
+    (OUT / "cw-results.json").write_text(json.dumps({"cases": rows, "failures": failures, "not_run": missing},
+                                                   indent=2), encoding="utf-8")
+    print(f"CW: {len(rows)} paired cases, {len(failures)} required failures, {len(missing)} unavailable")
+    if failures:
+        raise SystemExit("CW acceptance failures: " + ", ".join(failures))
+
+
+def cw_alignment(expected, actual):
+    """Map received positions to reference characters using a minimum edit alignment."""
+    table = [list(range(len(actual) + 1))]
+    for i, lhs in enumerate(expected, 1):
+        row = [i]
+        for j, rhs in enumerate(actual, 1):
+            row.append(min(table[-1][j] + 1, row[-1] + 1, table[-1][j - 1] + (lhs != rhs)))
+        table.append(row)
+    i, j = len(expected), len(actual)
+    aligned = [None] * j
+    while i or j:
+        if i and j and table[i][j] == table[i - 1][j - 1] + (expected[i - 1] != actual[j - 1]):
+            aligned[j - 1] = expected[i - 1]
+            i, j = i - 1, j - 1
+        elif j and table[i][j] == table[i][j - 1] + 1:
+            j -= 1
+        else:
+            i -= 1
+    return aligned
+
+
+def run_cw_deep(step1, radio_pcm):
+    results, failures, faults = [], [], []
+    additional_delay = {"certain": [], "uncertain": []}
+    target = "CQ CQ EE 555 SOS 00"
+
+    def replay(pcm, depth, *, block=1200, gap="-", fault=None, exe=REPLAY, tone=0, speed=0):
+        args = ["replay", block, gap, depth, "cw-events", CW_RATE, tone, speed]
+        result, elapsed = decode(exe, args + ([fault] if fault else []), pcm)
+        if result.returncode:
+            raise RuntimeError(result.stderr.decode(errors="replace"))
+        raw = result.stdout.decode()
+        events = [line.split("\t") for line in raw.splitlines()]
+        match = re.search(r"^cw_deep (.*)$", result.stderr.decode(), re.MULTILINE)
+        stats = {key: int(value) for key, value in re.findall(r"(\w+)=(\d+)", match[1])} if match else {}
+        return events, "".join(chr(int(event[3])) for event in events), stats, elapsed, raw
+
+    def test(name, pcm, truth, *, unchanged=False, tone=0, speed=0):
+        normal, old, _, normal_ms, raw = replay(pcm, "normal", tone=tone, speed=speed)
+        deep, new, stats, deep_ms, _ = replay(pcm, "auto-deep", tone=tone, speed=speed)
+        if step1 and raw != replay(pcm, "normal", exe=step1, tone=tone, speed=speed)[-1]:
+            failures.append(name + ": NORMAL event trace changed against step 1")
+        if [x[:2] for x in normal] != [x[:2] for x in deep] or (unchanged and old != new):
+            failures.append(name + ": events reordered or protected text changed")
+        repaired = [i for i, event in enumerate(deep) if int(event[8])]
+        if len(repaired) != stats.get("accepted") or any(not int(normal[i][7]) for i in repaired):
+            failures.append(name + ": repair was applied to an event without uncertainty")
+        row = dict(name=name, sha256=hashlib.sha256(pcm).hexdigest(), samples=len(pcm) // 2, reference=truth,
+                   normal=old, deep=new, normal_ms=normal_ms, deep_ms=deep_ms, **stats)
+        if truth is not None:
+            expected = cw_alignment(truth, old)
+            row.update(normal_edits=cw_edits(truth, old), deep_edits=cw_edits(truth, new),
+                       normal_no_space=cw_edits(truth.replace(" ", ""), old.replace(" ", "")),
+                       deep_no_space=cw_edits(truth.replace(" ", ""), new.replace(" ", "")),
+                       helpful=sum(expected[i] == new[i] and expected[i] != old[i] for i in repaired),
+                       harmful=sum(expected[i] == old[i] and expected[i] != new[i] for i in repaired))
+        for label, uncertain in (("certain", 0), ("uncertain", 1)):
+            holds = sorted((int(b[2]) - int(a[2])) * 1000 / CW_RATE
+                           for a, b in zip(normal, deep) if int(a[7]) == uncertain)
+            if holds:
+                additional_delay[label].extend(holds)
+                row[label + "_extra_ms"] = dict(p50=statistics.median(holds),
+                                                p95=holds[math.ceil(.95 * len(holds))-1], max=holds[-1])
+        results.append(row)
+        return deep
+
+    for speed in (5, 12, 20, 40, 60):
+        pcm, _ = synth_cw(target, speed)
+        test(f"clean-{speed}", pcm, target, unchanged=True)
+    for name, pcm in (
+        ("silence", bytes(CW_RATE * 12)),
+        ("carrier", synth_cw("", 5, neighbor=650, neighbor_ratio=1)[0]),
+        ("noise", synth_cw("", 5, noise_db=0, seed=19)[0] * 4),
+    ):
+        test(name, pcm, "", unchanged=True)
+        if results[-1]["normal"] or results[-1]["samples_read"]:
+            failures.append(name + ": unnecessary repair work on a negative control")
+    for seed in range(40, 50):
+        for snr, fade in ((0, .35), (-4, .45), (-7, .2)):
+            pcm, _ = synth_cw(target, 20, noise_db=snr, fade=fade, seed=seed)
+            test(f"noise-fade-{snr}-{seed}", pcm, target)
+    for length in (.1, .25, .4, .5, .7, 1, 2):
+        pcm, _ = synth_cw(target, 20, dropout=length)
+        test(f"dropout-{length}", pcm, target)
+    for ratio in (0.5, 1, 2):
+        pcm, _ = synth_cw(target, 20, neighbor=663, neighbor_ratio=ratio)
+        test(f"adjacent-50-{ratio}", pcm, target)
+    pcm, edges = synth_cw(target, 20)
+    removed = pcm[:CW_RATE // 5] + bytes(2 * edges[0] - CW_RATE // 5) + pcm[2 * edges[0]:]
+    test("fully-erased-symbol", removed, target, unchanged=True)
+    probe, _ = synth_cw(target, 20, dropout=.5)
+    deep = test("wrap", bytes(9 * CW_RATE * 2) + probe, target)
+    if not results[-1]["samples_read"] or not deep:
+        failures.append("wrap: repair did not reread PCM")
+    normal = replay(probe, "normal")[1]
+    for fault, counter in (("missing", "unavailable"), ("gap", "gaps"), ("stale", "cancelled"),
+                           ("overwrite", "overwritten"), ("deadline", "expired"), ("cancel", "cancelled"),
+                           ("backlog", "overloaded")):
+        data = probe * 12 if fault == "backlog" else probe
+        _, decoded, stats, _, _ = replay(data, "auto-deep", fault=fault)
+        expected = replay(data, "normal")[1] if fault == "backlog" else normal
+        faults.append(dict(name=fault, output=decoded, **stats))
+        if decoded != expected or not stats.get(counter) or stats.get("accepted"):
+            failures.append(fault + ": missing fault telemetry or original text was changed")
+    expected = replay(probe, "auto-deep")[-1]
+    for block in (1, 17, 127, 383, 480, 1500, 3840):
+        if replay(probe, "auto-deep", block=block)[-1] != expected:
+            failures.append(f"block-{block}: repair depended on PCM chunk boundaries")
+    old_epoch = replay(probe + pcm, "normal", gap=len(probe) // 2)[1]
+    new_epoch = replay(probe + pcm, "auto-deep", gap=len(probe) // 2)[1]
+    if old_epoch != new_epoch:
+        failures.append("epoch: repair crossed a discontinuity")
+    merge_pcm, _ = synth_cw("TE ETEE EEEE ETE TTE EEET EEEE TTET EEEEE", 60, seed=20, jitter=.25,
+                         spacing=.83, noise_db=-3)
+    merge_normal = replay(merge_pcm, "normal", tone=613, speed=60)[0]
+    merge_events, _, merge_stats, _, _ = replay(merge_pcm, "auto-deep", tone=613, speed=60)
+    if not merge_stats.get("merged") or [x[:2] for x in merge_events] != [x[:2] for x in merge_normal]:
+        failures.append("merge: overlapping jobs did not reuse PCM in order")
+    if radio_pcm:
+        test("last_500khz_cw", radio_pcm.read_bytes(), None)
+    latency = {}
+    for label, delays in additional_delay.items():
+        if delays:
+            ordered = sorted(delays)
+            latency[label] = dict(p50=statistics.median(ordered), p95=ordered[math.ceil(.95 * len(ordered)) - 1],
+                                  max=ordered[-1], events=len(ordered))
+    (OUT / "cw-deep-results.json").write_text(json.dumps({"cases": results, "faults": faults, "merge": merge_stats,
+                                                        "failures": failures,
+                                                        "extra_latency_ms": latency},
+                                                        indent=2), encoding="utf-8")
+    print(f"CW AUTO DEEP: {len(results)} paired cases, {len(faults)} history faults, {len(failures)} failures")
+    if failures:
+        raise SystemExit("CW AUTO DEEP acceptance failures: " + ", ".join(failures))
+
+
 def main():
     global BASELINE, REPLAY, OUT, SLOT_SSTV_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoder", required=True, type=pathlib.Path, help="path to ats-ft8-pcm from CMake")
     parser.add_argument("--slot-decoder", type=pathlib.Path, help="optional older binary for one-shot reference trials")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory for reports and rasters")
-    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7"),
+    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7", "cw", "cw-deep"),
                         default="all")
     parser.add_argument("--r7-reference", type=pathlib.Path, help="directory with prepared R7 reference WAV files")
+    parser.add_argument("--cw-reference", type=pathlib.Path, help="directory with W1AW 12 kHz PCM and transcripts")
+    parser.add_argument("--cw-step1", type=pathlib.Path, help="optional frozen step 1 decoder for event comparison")
+    parser.add_argument("--cw-radio-pcm", type=pathlib.Path, help="optional first 60 s of last_500khz_cw.wav as mono PCM16 at 12 kHz")
+    parser.add_argument("--cw-rtty-pcm", type=pathlib.Path, help="optional first 20 s of rtty_lw_50_85.wav as mono PCM16 at 12 kHz")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="FFmpeg path for native-rate audio fixtures")
     args = parser.parse_args()
     BASELINE = (args.slot_decoder or args.decoder).resolve(strict=True)
@@ -663,6 +1012,10 @@ def main():
         run_packet()
     if args.suite in ("all", "r7") and args.r7_reference:
         run_r7(args.r7_reference.resolve(strict=True))
+    if args.suite in ("all", "cw"):
+        run_cw(args.ffmpeg, args.cw_reference, args.cw_radio_pcm, args.cw_rtty_pcm)
+    if args.suite in ("all", "cw-deep"):
+        run_cw_deep(args.cw_step1, args.cw_radio_pcm)
 
 
 if __name__ == "__main__":

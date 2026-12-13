@@ -22,8 +22,15 @@ int httpStatus();
 void copyStationName(char* name, unsigned size);
 void copyStreamTitle(char* title, unsigned size);
 #ifdef ATS_LOCAL_FM_LAB
+struct LabAudioStatus {
+  bool measured, muted;
+  unsigned rssi, snr;
+};
 void startLab(unsigned slot, bool tone);
 std::uint32_t labChannel();
+bool setLabChannel(std::uint32_t hz);
+// Read on the receiver task, alongside tuning and audio controls.
+LabAudioStatus labAudioStatus();
 bool ownsRadio();
 void tickLab();
 bool stopForPower();

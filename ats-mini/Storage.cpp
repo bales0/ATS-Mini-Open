@@ -1,4 +1,5 @@
 #include "Common.h"
+#include "InternetRadio.h"
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
@@ -210,6 +211,9 @@ void prefsSave(uint32_t items)
     prefs.putUChar("Volume",   volume);            // Current volume
     prefs.putUChar("Band",     bandIdx);           // Current band
     prefs.putUChar("WiFiMode", wifiModeIdx);       // WiFi connection mode
+#ifdef ATS_LOCAL_FM_LAB
+    prefs.putUInt("LocalFmHz", internetRadio::labChannel());
+#endif
 
     // Save additional global settings
     prefs.putUShort("Brightness", currentBrt);     // Brightness
@@ -304,6 +308,9 @@ bool prefsLoad(uint32_t items)
     volume         = prefs.getUChar("Volume", volume);          // Current volume
     bandIdx        = prefs.getUChar("Band", bandIdx);           // Current band
     wifiModeIdx    = prefs.getUChar("WiFiMode", wifiModeIdx);   // WiFi connection mode
+#ifdef ATS_LOCAL_FM_LAB
+    internetRadio::setLabChannel(prefs.getUInt("LocalFmHz", internetRadio::labChannel()));
+#endif
     currentBrt     = prefs.getUShort("Brightness", currentBrt); // Brightness
     FmAgcIdx       = prefs.getUChar("FmAGC", FmAgcIdx);         // FM AGC/ATTN
     AmAgcIdx       = prefs.getUChar("AmAGC", AmAgcIdx);         // AM AGC/ATTN

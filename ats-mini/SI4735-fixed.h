@@ -59,6 +59,12 @@ class SI4735_fixed: public SI4735
     }
 
   public:
+    uint16_t readTunedFrequency()
+    {
+      getStatus(0, 0);
+      return (uint16_t(currentStatus.resp.READFREQH) << 8) | currentStatus.resp.READFREQL;
+    }
+
     bool pollTuneStatus(bool cancel = false)
     {
       bool complete = !cancel && (getInterruptStatus().raw & 0x01);
