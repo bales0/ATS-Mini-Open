@@ -29,11 +29,10 @@ namespace {
 
 using namespace ats::localfm;
 
-enum class State { Idle, Connecting, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
-                   NoMemory, Busy, Network, HttpStatus, Format,
+enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
+                   NoMemory, Busy, Network, HttpStatus, Format, Ended,
                    LabChannel, LabOccupied, LabOutput, LabDrop, LabPlaying };
 constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
-constexpr auto targetSamples = 10 * PcmTransport::outputRate;
 
 struct Job {
   explicit Job(PreEmphasis emphasis) : decoder(ring.data(), ring.size(), 2048, emphasis) {}
@@ -47,21 +46,25 @@ struct Job {
 std::mutex stationMutex;
 StreamUrl activeUrl{};
 PreEmphasis activeEmphasis = PreEmphasis::Us50;
+std::uint32_t activeTargetSamples;
 constexpr const char* stationKeys[] = {"station1", "station2", "station3"};
 static_assert(sizeof(stationKeys) / sizeof(*stationKeys) == stationCount);
 std::array<char, 97> stationName{};
+std::array<char, 129> streamTitle{};
 std::atomic<bool> running{false};
 EspStreamStop canceled;
 std::atomic<State> state{State::Idle};
 std::atomic<std::uint32_t> delivered{0};
 std::atomic<unsigned> kbps{0};
+std::atomic<unsigned> peakFrames{0};
+std::atomic<unsigned> reconnects{0};
 std::atomic<int> responseCode{0};
 #ifdef ATS_LOCAL_FM_LAB
 FmOutput fmOutput;
 std::atomic<bool> radioOwned{false};
 std::atomic<bool> labRejected{false};
 std::atomic<bool> labStarted{false};
-std::uint32_t labFrequency;
+std::atomic<std::uint32_t> labFrequency{0};
 bool transitionMute = false, previousSquelch = false, labTone = false, labValidated = false;
 
 bool labChannelQuiet()
@@ -122,7 +125,7 @@ State playTone()
   constexpr unsigned durationMs = 3000, fadeMs = 20;
   OutputSession output;
   if(!openOutput(output)) return State::LabOutput;
-  state = State::Decoding;
+  state = State::Buffering;
   std::array<std::int16_t, tone.size()> pcm;
   for(unsigned ms = 0; ms < durationMs; ++ms)
   {
@@ -135,7 +138,7 @@ State playTone()
 }
 #endif
 
-State run(Job& job, const StreamUrl& url)
+State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
 {
   EspStream source(canceled);
   const auto error = source.open(url.data());
@@ -153,8 +156,9 @@ State run(Job& job, const StreamUrl& url)
     std::lock_guard<std::mutex> lock(stationMutex);
     stationName = source.headers().station;
   }
-  job.decoder.start(source.headers().interval);
-  state = State::Decoding;
+  const auto icyInterval = source.headers().interval;
+  job.decoder.start(icyInterval);
+  state = State::Buffering;
 #ifdef ATS_LOCAL_FM_LAB
   OutputSession output;
   if(labFrequency && !openOutput(output)) return State::LabOutput;
@@ -175,7 +179,7 @@ State run(Job& job, const StreamUrl& url)
 #ifdef ATS_LOCAL_FM_LAB
       if(output.opened) return drainOutput();
 #endif
-      return State::Done;
+      return delivered.load() ? State::Ended : State::Format;
     }
     if(step == Step::Invalid) return State::Format;
     if(step == Step::Input)
@@ -203,6 +207,13 @@ State run(Job& job, const StreamUrl& url)
       const auto accepted = job.decoder.push(job.bytes.data() + offset, size - offset);
       if(!accepted) return State::Format;
       offset += accepted;
+      if(icyInterval)
+      {
+        const auto title = job.decoder.title();
+        std::lock_guard<std::mutex> lock(stationMutex);
+        std::copy(title.begin(), title.end(), streamTitle.begin());
+        streamTitle[title.size()] = '\0';
+      }
     }
 
     if(job.decoder.pcm().queued() >= job.pcm.size() || job.decoder.pcm().state() == PcmState::Draining)
@@ -210,13 +221,18 @@ State run(Job& job, const StreamUrl& url)
       auto count = job.decoder.read(job.pcm.data(), job.pcm.size());
       if(count)
       {
+        const auto highWater = static_cast<unsigned>(job.decoder.pcm().stats().highWater);
+        if(highWater > peakFrames.load()) peakFrames = highWater;
         kbps = job.decoder.mp3().bitrate();
         deadline = esp_timer_get_time() + idleTimeout;
 #ifdef ATS_LOCAL_FM_LAB
         if(output.opened) { if(!feedOutput(job.pcm.data(), count)) return outputResult(); }
         else
 #endif
-        if(delivered.fetch_add(count) + count >= targetSamples) return State::Done;
+        {
+          if(!delivered.load()) state = State::Decoding;
+          if(delivered.fetch_add(count) + count >= targetSamples) return State::Done;
+        }
       }
     }
     if(++steps % 8 == 0) vTaskDelay(1);
@@ -228,10 +244,12 @@ void worker(void*)
 {
   StreamUrl url;
   PreEmphasis emphasis;
+  std::uint32_t targetSamples;
   {
     std::lock_guard<std::mutex> lock(stationMutex);
     url = activeUrl;
     emphasis = activeEmphasis;
+    targetSamples = activeTargetSamples;
   }
   State result = State::NoMemory;
 #ifdef ATS_LOCAL_FM_LAB
@@ -245,15 +263,20 @@ void worker(void*)
     {
       if(attempt)
       {
+        reconnects = attempt;
         state = State::Reconnecting;
         const auto resumeAt = esp_timer_get_time() + (500000LL << (attempt - 1));
         while(!canceled.requested() && esp_timer_get_time() < resumeAt) vTaskDelay(pdMS_TO_TICKS(40));
         if(canceled.requested()) break;
         if(WiFi.status() != WL_CONNECTED) continue;
         delivered = kbps = 0;
+        {
+          std::lock_guard<std::mutex> lock(stationMutex);
+          stationName.front() = streamTitle.front() = '\0';
+        }
         state = State::Connecting;
       }
-      result = run(*job, url);
+      result = run(*job, url, targetSamples);
 #ifdef ATS_LOCAL_FM_LAB
       if(labFrequency) break;
 #endif
@@ -288,7 +311,7 @@ Save setUrl(unsigned slot, std::string_view url)
   return saved ? Save::Ok : Save::StorageError;
 }
 
-static void startSession(unsigned slot, bool playback, bool tone)
+static void startSession(unsigned slot, unsigned seconds, bool playback, bool tone)
 {
   std::lock_guard<std::mutex> lock(stationMutex);
   if(running.load()) return;
@@ -296,8 +319,9 @@ static void startSession(unsigned slot, bool playback, bool tone)
   if(ownsRadio()) return;
 #endif
   delivered = kbps = 0;
+  peakFrames = reconnects = 0;
   responseCode = 0;
-  stationName.front() = '\0';
+  stationName.front() = streamTitle.front() = '\0';
   if(slot >= stationCount) return;
   activeUrl.front() = '\0';
   if(!tone) {
@@ -332,6 +356,7 @@ static void startSession(unsigned slot, bool playback, bool tone)
   (void)playback;
 #endif
   activeEmphasis = fmRegions[FmRegionIdx].value == 2 ? PreEmphasis::Us75 : PreEmphasis::Us50;
+  activeTargetSamples = seconds * PcmTransport::outputRate;
   canceled.reset();
   running = true;
   state = State::Connecting;
@@ -342,7 +367,7 @@ static void startSession(unsigned slot, bool playback, bool tone)
   }
 }
 
-void start(unsigned slot) { startSession(slot, false, false); }
+void start(unsigned slot, unsigned seconds) { startSession(slot, seconds, false, false); }
 
 void stop()
 {
@@ -355,17 +380,20 @@ void stop()
 }
 
 bool busy() { return running.load(); }
-std::uint32_t samples() {
+std::uint32_t secondsDecoded()
+{
 #ifdef ATS_LOCAL_FM_LAB
-  if(labFrequency) return labStarted.load() ? fmOutput.played() : 0;
+  if(labFrequency) return labStarted.load() ? fmOutput.played() / PcmTransport::outputRate : 0;
 #endif
-  return delivered.load();
+  return delivered.load() / PcmTransport::outputRate;
 }
 unsigned bitrate() { return kbps.load(); }
+unsigned peakBufferMs() { return peakFrames.load() * 1000 / PcmTransport::outputRate; }
+unsigned reconnectAttempts() { return reconnects.load(); }
 int httpStatus() { return responseCode.load(); }
 
 #ifdef ATS_LOCAL_FM_LAB
-void startLab(unsigned slot, bool tone) { startSession(slot, true, tone); }
+void startLab(unsigned slot, bool tone) { startSession(slot, 0, true, tone); }
 std::uint32_t labChannel() { return labFrequency; }
 bool ownsRadio() { return radioOwned.load(); }
 
@@ -408,14 +436,17 @@ bool stopForPower()
 }
 #endif
 
-void copyStationName(char* name, unsigned size)
+static void copyMetadata(char* output, unsigned size, const char* value)
 {
   if(!size) return;
   std::lock_guard<std::mutex> lock(stationMutex);
-  const auto count = std::min<std::size_t>(size - 1, std::strlen(stationName.data()));
-  std::memcpy(name, stationName.data(), count);
-  name[count] = '\0';
+  const auto count = std::min<std::size_t>(size - 1, std::strlen(value));
+  std::memcpy(output, value, count);
+  output[count] = '\0';
 }
+
+void copyStationName(char* name, unsigned size) { copyMetadata(name, size, stationName.data()); }
+void copyStreamTitle(char* title, unsigned size) { copyMetadata(title, size, streamTitle.data()); }
 
 const char* description(bool czech)
 {
@@ -424,9 +455,11 @@ const char* description(bool czech)
   {
     case State::Idle: return czech ? "Pripraveno" : "Ready";
     case State::Connecting: return czech ? "Pripojuji" : "Connecting";
+    case State::Buffering: return czech ? "Plnim buffer" : "Buffering";
     case State::Decoding: return czech ? "Dekodovani" : "Decoding";
     case State::Reconnecting: return czech ? "Obnovuji spojeni" : "Reconnecting";
     case State::Done: return czech ? "PCM overeno" : "PCM decoded";
+    case State::Ended: return czech ? "Stream skoncil" : "Stream ended";
     case State::Canceled: return czech ? "Zastaveno" : "Stopped";
     case State::NoUrl: return czech ? "Zadejte URL" : "Set stream URL";
     case State::NoWifi: return czech ? "Pripojte Wi-Fi" : "Connect Wi-Fi";

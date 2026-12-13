@@ -1476,6 +1476,8 @@ static bool pendingModifiedWiring;
 static bool wiringConfirmed;
 static bool wiringSaveFailed;
 static uint8_t internetStation;
+static constexpr unsigned internetTestSeconds[] = {10, 60, 3600};
+static uint8_t internetTestDuration;
 #ifdef ATS_LOCAL_FM_LAB
 static bool internetLabArmed;
 static bool internetLabTone;
@@ -1509,6 +1511,17 @@ bool internetRadioPhysical(bool shortPress)
 
 void internetRadioDisarm() { internetLabArmed = false; }
 #endif
+
+bool rotateInternetRadioDuration(int16_t enc)
+{
+#ifdef ATS_LOCAL_FM_LAB
+  if(labArmed()) return false;
+#endif
+  if(internetRadio::busy()) return false;
+  internetTestDuration = wrap_range(internetTestDuration, scrollDirection * enc, 0,
+                                    ITEM_COUNT(internetTestSeconds) - 1);
+  return true;
+}
 
 static void clickHardwareWiring(bool shortPress)
 {
@@ -1685,7 +1698,7 @@ bool clickHandler(uint16_t cmd, bool shortPress)
         currentCmd = CMD_SETTINGS;
       }
       else if(internetRadio::busy()) internetRadio::stop();
-      else internetRadio::start(internetStation);
+      else internetRadio::start(internetStation, internetTestSeconds[internetTestDuration]);
       break;
 #endif
     case CMD_UPDATEFW: otaRequestLatest(updateFwIdx == 1);break;
@@ -1863,12 +1876,16 @@ static void drawStreamDiagnostic(int x, int y)
   if(lab) snprintf(line, sizeof(line), "Local FM LAB");
   else
 #endif
-  snprintf(line, sizeof(line), czech ? "PCM test / Stanice %u" : "PCM test / Station %u",
-           static_cast<unsigned>(internetStation + 1));
+  {
+    const auto seconds = internetTestSeconds[internetTestDuration];
+    snprintf(line, sizeof(line), czech ? "Stanice %u / %u %s" : "Station %u / %u %s",
+             static_cast<unsigned>(internetStation + 1), seconds < 60 ? seconds : seconds / 60,
+             seconds < 60 ? "s" : "min");
+  }
   drawMenuText(line, center, y + 27, FONT_DEFAULT);
   drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
   if(auto rate = internetRadio::bitrate())
-    snprintf(line, sizeof(line), "%lu s / %u kbps", static_cast<unsigned long>(internetRadio::samples() / 48000), rate);
+    snprintf(line, sizeof(line), "%lu s / %u kbps", static_cast<unsigned long>(internetRadio::secondsDecoded()), rate);
   else if(auto status = internetRadio::httpStatus(); status > 0) snprintf(line, sizeof(line), "HTTP %d", status);
 #ifdef ATS_LOCAL_FM_LAB
   else if(labArmed() && internetLabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
@@ -1887,7 +1904,7 @@ static void drawStreamDiagnostic(int x, int y)
   else if(labArmed()) snprintf(line, sizeof(line), czech ? "Klik: FM start" : "Click: FM start");
   else snprintf(line, sizeof(line), czech ? "Podrzet: LAB" : "Hold: LAB");
 #else
-  else snprintf(line, sizeof(line), "Start");
+  else snprintf(line, sizeof(line), czech ? "Stisk+otoc: delka" : "Hold+turn: duration");
 #endif
   if(*line) drawMenuText(line, center, y + 89, FONT_DEFAULT);
 }

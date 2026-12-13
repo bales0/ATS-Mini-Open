@@ -474,11 +474,46 @@ void webInit()
   <BUTTON>Save URL / Uložit URL</BUTTON>
 </FORM>
 <P CLASS="CENTER">Start the PCM test on the receiver. Test PCM spusťte na přijímači.</P>
+<H2>PCM test / Test PCM</H2>
+<P>{{status_en}} / {{status_cs}}</P>
+<DL>
+  <DT>Decoded time / Délka dekódovaného audia</DT><DD>{{seconds}} s</DD>
+  <DT>Bitrate / Datový tok</DT><DD>{{bitrate}}</DD>
+  <DT>Peak PCM buffer / Nejvyšší zaplnění PCM fronty</DT><DD>{{buffer}} ms</DD>
+  <DT>Reconnect attempts / Pokusy o obnovení spojení</DT><DD>{{reconnects}}</DD>
+  <DT>Station name / Název stanice</DT><DD>{{station}}</DD>
+  <DT>Stream title / Název pořadu či skladby</DT><DD>{{stream_title}}</DD>
+</DL>
+<P><A HREF="/internet-radio">Refresh status / Obnovit stav</A></P>
 )HTML";
-    request->send(200, "text/html; charset=utf-8",
-      webPage(body, title, {{"title", title}}, {
+    char station[97], streamTitle[129];
+    internetRadio::copyStationName(station, sizeof(station));
+    internetRadio::copyStreamTitle(streamTitle, sizeof(streamTitle));
+    const auto bitrate = internetRadio::bitrate();
+    String statusEn = internetRadio::description();
+    String statusCs = internetRadio::description(true);
+    if(const auto httpStatus = internetRadio::httpStatus(); httpStatus > 0) {
+      statusEn += " (HTTP ";
+      statusEn += httpStatus;
+      statusEn += ')';
+    }
+    auto* response = request->beginResponse(200, "text/html; charset=utf-8",
+      webPage(body, title, {
+        {"title", title},
+        {"status_en", statusEn},
+        {"status_cs", statusCs},
+        {"seconds", String(internetRadio::secondsDecoded())},
+        {"bitrate", bitrate ? String(bitrate) + " kbps" : String("—")},
+        {"buffer", String(internetRadio::peakBufferMs())},
+        {"reconnects", String(internetRadio::reconnectAttempts())},
+        {"station", *station ? station : "—"},
+        {"stream_title", *streamTitle ? streamTitle : "—"}
+      }, {
         {"navigation", [](String &out) { webNavigation(out, "/internet-radio"); }}
       }));
+    if(!response) return request->send(503, "text/plain", "Unable to load radio status.");
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
   });
   server.on("/internet-radio", HTTP_POST, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();

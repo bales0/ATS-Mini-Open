@@ -1,6 +1,6 @@
 # Local FM
 
-PCM transport R8a a dekódování MP3 z R8b jsou `verified` na PC. Diagnostika internetového streamu a laboratorní výstup přes Si4732 jsou `implemented-unverified` na V4/V4B. Aktivní přejímka je `blocked` do zajištění měřicího pracoviště a samostatného schválení. [Extended Edition 1.18](https://github.com/eldontyrellcorp/ats-mini-extended-edition/tree/31fa29c152b23fe9e4369e49bafe2964c0076d2b)
+PCM transport R8a a dekódování MP3 z R8b jsou `verified` na PC. Uživatel ověřil krátkou PCM diagnostiku na přijímači. Delší diagnostika a výstup přes Si4732 jsou `implemented-unverified` na V4/V4B. Aktivní přejímka je `blocked` do zajištění měřicího pracoviště a samostatného schválení. [Extended Edition 1.18](https://github.com/eldontyrellcorp/ats-mini-extended-edition/tree/31fa29c152b23fe9e4369e49bafe2964c0076d2b)
 
 ## PCM transport
 
@@ -39,11 +39,12 @@ Po samostatném schválení zkoušky a přípravě pracoviště využije firmwar
 
 1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete hlavní stránku přijímače a v nabídce zvolte **Internet radio / Internetové rádio**.
 2. Vyberte jednu ze tří pamětí, vložte přímou adresu HTTP(S) MP3 streamu a klikněte na **Uložit URL**. Pro HTTPS musí mít přijímač nastavený čas.
-3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť a kliknutím spusťte test. Další klik test zastaví. Podržením ovladače od 0,5 do 2 sekund se vrátíte do nastavení.
+3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť. Stisknutím a otočením vyberte délku testu (10 sekund, 1 minuta nebo 60 minut). Kliknutím test spusťte nebo zastavte. V běžném profilu se středně dlouhým podržením vrátíte do nastavení.
+4. Na webové stránce klikněte na **Obnovit stav**. Uvidíte délku dekódovaného audia, bitový tok, nejvyšší zaplnění PCM fronty, počet pokusů o obnovu a dostupné údaje o stanici a skladbě.
 
-Úspěšný test zobrazí **PCM decoded** / **PCM ověřeno**.
+Po dosažení zvolené délky se zobrazí **PCM decoded** / **PCM ověřeno**. Předčasný konec zdroje zobrazí **Stream ended** / **Stream skončil**.
 
-Test potvrzuje dekódování až deseti sekund audia a ukazuje přijatý datový tok. Výstup PCM končí v diagnostickém čítači. Při ztrátě spojení následují nejvýše tři pokusy s čekáním 0,5, 1 a 2 sekundy. Síť běží mimo úlohu displeje. Stop přeruší navázané spojení. Během DNS a TLS před navázáním spojení se uplatní timeout klienta. Odezva a maximální spotřeba paměti s TLS čekají na ověření na desce. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
+Výstup PCM končí v diagnostickém čítači. Při ztrátě spojení následují nejvýše tři pokusy s čekáním 0,5, 1 a 2 sekundy. Po opětovném připojení se délka dekódovaného audia počítá od začátku. Při testu je odložený automatický spánek displeje. Ruční spánek, vypínací časovač nebo opuštění nabídky test ukončí. Síť běží mimo úlohu displeje. Stop přeruší navázané spojení. Během DNS a TLS před navázáním spojení se uplatní timeout klienta. Odezva a maximální spotřeba paměti s TLS čekají na ověření na desce. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
 
 Diagnostika si vyžádá 24 KiB stacku. Ve výsledném objektu pro ESP32-S3 má samotné volání dekodéru MP3 stackový rámec 16 624 B. K tomu je potřeba přičíst volající funkce a změřit nejmenší rezervu stacku za běhu. Fronty PCM a komprimovaných dat jsou v PSRAM.
 

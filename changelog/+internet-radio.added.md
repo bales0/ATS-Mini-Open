@@ -1,2 +1,3 @@
 Add a PCM diagnostic for MP3 internet streams to the universal receiver builds.
 Link internet radio settings from the receiver's web navigation.
+Choose a PCM test duration on the receiver and check progress, connection retries and station metadata on the web.

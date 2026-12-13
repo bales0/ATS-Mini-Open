@@ -727,6 +727,11 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
   {
     switch(currentCmd)
     {
+#ifdef ATS_UNIVERSAL
+      case CMD_STREAM_DIAG:
+        changed = rotateInternetRadioDuration(enc);
+        break;
+#endif
 #ifdef ATS_ADC1_MOD
       case CMD_DIGITAL:
         if(digitalRunning()) { doVolume(accelerated); changed = true; }
@@ -885,6 +890,11 @@ void loop()
   }
   else
   {
+    if(internetRadio::busy()
+#ifdef ATS_LOCAL_FM_LAB
+       && !internetRadio::ownsRadio()
+#endif
+    ) elapsedSleep = currentTime;
     static uint32_t lastStreamRefresh = 0;
     if(currentTime - lastStreamRefresh >= 250)
     {
