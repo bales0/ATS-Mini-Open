@@ -37,7 +37,7 @@ Po samostatném schválení zkoušky a přípravě pracoviště využije firmwar
 
 ## Diagnostika internetového streamu
 
-1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete `http://<IP-přijímače>/internet-radio`.
+1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete hlavní stránku přijímače a v nabídce zvolte **Internet radio / Internetové rádio**.
 2. Vyberte jednu ze tří pamětí, vložte přímou adresu HTTP(S) MP3 streamu a klikněte na **Uložit URL**. Pro HTTPS musí mít přijímač nastavený čas.
 3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť a kliknutím spusťte test. Další klik test zastaví. Podržením ovladače od 0,5 do 2 sekund se vrátíte do nastavení.
 

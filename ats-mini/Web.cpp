@@ -464,13 +464,21 @@ void webInit()
 #ifdef ATS_UNIVERSAL
   server.on("/internet-radio", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    static const char title[] = "Internet radio / Internetové rádio";
+    static const char body[] PROGMEM = R"HTML(
+{{{navigation}}}
+<H1>{{title}}</H1>
+<FORM METHOD="POST" ACTION="/internet-radio" CLASS="CENTER">
+  <LABEL>Station / Stanice <SELECT NAME="slot"><OPTION>1</OPTION><OPTION>2</OPTION><OPTION>3</OPTION></SELECT></LABEL>
+  <LABEL>MP3 stream URL <INPUT NAME="url" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
+  <BUTTON>Save URL / Uložit URL</BUTTON>
+</FORM>
+<P CLASS="CENTER">Start the PCM test on the receiver. Test PCM spusťte na přijímači.</P>
+)HTML";
     request->send(200, "text/html; charset=utf-8",
-      "<!doctype html><meta charset=utf-8><title>Internet radio | Internetové rádio</title>"
-      "<h1>Internet radio | Internetové rádio</h1><form method=post>"
-      "<label>Station / Stanice <select name=slot><option>1</option><option>2</option><option>3</option></select></label> "
-      "<label>MP3 stream URL <input name=url type=url maxlength=512 required></label> "
-      "<button>Save URL / Uložit URL</button></form>"
-      "<p>Start the PCM test on the receiver. Test PCM spusťte na přijímači.</p>");
+      webPage(body, title, {{"title", title}}, {
+        {"navigation", [](String &out) { webNavigation(out, "/internet-radio"); }}
+      }));
   });
   server.on("/internet-radio", HTTP_POST, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();

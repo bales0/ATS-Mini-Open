@@ -42,6 +42,9 @@ static void webNavigation(String &out, const char *activePage)
     {"Memory", "/memory"},
     {"Config", "/config"},
     {"Wi-Fi", "/wifi"},
+#ifdef ATS_UNIVERSAL
+    {"Internet radio / Internetové rádio", "/internet-radio"},
+#endif
     {"Update", "/update"},
     {"Patches", "/patches"},
   };
