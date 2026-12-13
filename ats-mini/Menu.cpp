@@ -1873,7 +1873,12 @@ static void drawStreamDiagnostic(int x, int y)
   char line[24];
 #ifdef ATS_LOCAL_FM_LAB
   const bool lab = labArmed() || internetRadio::ownsRadio();
-  if(lab) snprintf(line, sizeof(line), "Local FM LAB");
+  if(lab && internetRadio::ownsRadio()) {
+    const auto khz = internetRadio::labChannel() / 1000;
+    snprintf(line, sizeof(line), "LAB %lu.%lu MHz", static_cast<unsigned long>(khz / 1000),
+             static_cast<unsigned long>((khz % 1000) / 100));
+  }
+  else if(lab) snprintf(line, sizeof(line), "Local FM LAB");
   else
 #endif
   {
@@ -1891,11 +1896,6 @@ static void drawStreamDiagnostic(int x, int y)
   else if(labArmed() && internetLabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
   else if(labArmed()) snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
                                static_cast<unsigned>(internetStation + 1));
-  else if(lab && internetRadio::labChannel()) {
-    const auto khz = internetRadio::labChannel() / 1000;
-    snprintf(line, sizeof(line), "FM %lu.%lu MHz", static_cast<unsigned long>(khz / 1000),
-             static_cast<unsigned long>((khz % 1000) / 100));
-  }
 #endif
   else snprintf(line, sizeof(line), "/internet-radio");
   drawMenuText(line, center, y + 68, FONT_DEFAULT);

@@ -31,7 +31,7 @@ using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, HttpStatus, Format, Ended,
-                   LabChannel, LabOccupied, LabOutput, LabDrop, LabPlaying };
+                   LabChannel, LabOccupied, LabOutput, LabDrop, LabPlaying, LabFinished };
 constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
 
 struct Job {
@@ -83,7 +83,7 @@ State outputResult()
   switch(fmOutput.result())
   {
     case FmOutput::Result::Stopped: return State::Canceled;
-    case FmOutput::Result::Finished: return State::Done;
+    case FmOutput::Result::Finished: return State::LabFinished;
     case FmOutput::Result::Underrun: return State::LabDrop;
     default: return State::LabOutput;
   }
@@ -109,7 +109,11 @@ bool feedOutput(const std::int16_t* samples, std::size_t count)
 State drainOutput()
 {
   fmOutput.finish();
-  while(!fmOutput.done() && !canceled.requested()) vTaskDelay(1);
+  while(!fmOutput.done() && !canceled.requested())
+  {
+    if(fmOutput.result() == FmOutput::Result::Playing) state = State::LabPlaying;
+    vTaskDelay(1);
+  }
   return canceled.requested() ? State::Canceled : outputResult();
 }
 
@@ -474,6 +478,7 @@ const char* description(bool czech)
     case State::LabOutput: return czech ? "Chyba Local FM" : "Local FM error";
     case State::LabDrop: return czech ? "Vypadek Local FM" : "Local FM underrun";
     case State::LabPlaying: return czech ? "Hraje Local FM" : "Local FM playing";
+    case State::LabFinished: return czech ? "Local FM dohralo" : "Local FM finished";
   }
   return "";
 }

@@ -33,6 +33,16 @@ Laboratorní ovladač používá pro 40 MHz dva 32bitové sloty při 625 kHz, os
 
 PlatformIO nabízí dva univerzální profily s PCM diagnostikou. Zdroj laboratorního ovladače je podmíněný příznakem `ATS_LOCAL_FM_LAB` pro samostatně schválenou hardwarovou zkoušku.
 
+Testovací obraz sestavte ze stávajícího profilu pro správnou paměť. V terminálu PlatformIO v PowerShellu přidejte příznak jen pro tento build.
+
+```powershell
+$env:PLATFORMIO_BUILD_FLAGS = '-DATS_LOCAL_FM_LAB'
+pio run -e universal-n8r2
+Remove-Item Env:PLATFORMIO_BUILD_FLAGS
+```
+
+U modulu N16R8 použijte `universal-n16r8`.
+
 Po samostatném schválení zkoušky a přípravě pracoviště využije firmware aktuální ručně naladěný volný FM kanál. Laboratorní ovladač používá rozsah 87,5–99,9 MHz na rastru 200 kHz. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
 
 ## Diagnostika internetového streamu
@@ -67,3 +77,5 @@ MP3 používá schválenou revizi `a01e51e230b58a27f234b60ceece2e76f501f517` z m
 - Nejprve ověřit PCM diagnostiku na V4/V4B proti místnímu HTTP serveru. Zaznamenat CBR/VBR, chunked, přesměrování, korektní a neplatné HTTPS, výpadek Wi-Fi, Stop při DNS/TLS i dekódování a interní heap, PSRAM, stack a zátěž CPU.
 - R8a vyžaduje samostatný souhlas s aktivní RF zkouškou. Nejdřív se deterministickým tónem ověřit modulaci, stabilitu interní vazby, harmonické a ostatní obrazy. Dále ověřit zvuk ze sluchátek i reproduktoru a návrat ke stejnému naladění a jasu po Stop a chybě.
 - R8b vyžaduje po ověření Local FM kompletní přehrání stanice včetně nejméně hodinové zkoušky na každé dostupné variantě. Katalog stanic je samostatné rozšíření.
+
+Do protokolu zapište revizi firmwaru, typ modulu, naladěnou frekvenci, naměřené spektrum a výsledek pro reproduktor i sluchátka. Po zkoušce tónu ověřte Stop a obnovu jasu za běhu streamu i při výpadku Wi-Fi. Před hodinovým během vypněte automatický spánek displeje a vypínací časovač. Zaznamenejte délku přehrávání na přijímači a případné výpadky nebo návrat do FM. Označte každý neprovedený bod jako `NOT RUN`.

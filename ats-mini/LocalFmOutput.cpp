@@ -23,19 +23,42 @@ constexpr std::size_t prefillBytes = 24000;
 constexpr std::size_t sampleBlock = 48;
 constexpr std::size_t wordBlock = FmWaveform::wordsPerSecond / 1000;
 constexpr unsigned dmaFrames = 500, dmaBuffers = 8;
+constexpr std::uint32_t dmaBytes = dmaFrames * 2 * sizeof(std::uint32_t);
+constexpr std::uint32_t serialBytesPerSecond = FmWaveform::serialRate / 8;
 constexpr auto ioTicks = pdMS_TO_TICKS(20);
 
 struct DmaStatus {
   portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
+  std::uint32_t sent = 0;
   bool starved = false;
-  bool underrun()
+  void reset()
   {
     portENTER_CRITICAL(&lock);
-    const bool value = starved;
+    sent = 0;
+    starved = false;
     portEXIT_CRITICAL(&lock);
-    return value;
+  }
+  bool snapshot(std::uint32_t& blocks)
+  {
+    portENTER_CRITICAL(&lock);
+    blocks = sent;
+    const bool underrun = starved;
+    portEXIT_CRITICAL(&lock);
+    return underrun;
   }
 };
+
+// Keep callback storage alive even if the driver cannot release its channel.
+DmaStatus dma;
+
+bool IRAM_ATTR dmaBlockSent(i2s_chan_handle_t, i2s_event_data_t*, void* context)
+{
+  auto& dma = *static_cast<DmaStatus*>(context);
+  portENTER_CRITICAL_ISR(&dma.lock);
+  ++dma.sent;
+  portEXIT_CRITICAL_ISR(&dma.lock);
+  return false;
+}
 
 bool IRAM_ATTR dmaQueueOverflow(i2s_chan_handle_t, i2s_event_data_t*, void* context)
 {
@@ -148,7 +171,7 @@ FmOutput::Result FmOutput::output()
 
   Channel channel;
   PinLease lease;
-  DmaStatus dma;
+  dma.reset();
   const auto run = [&]() {
     i2s_chan_config_t config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     config.dma_desc_num = dmaBuffers;
@@ -164,28 +187,47 @@ FmOutput::Result FmOutput::output()
     if(i2s_channel_init_std_mode(channel.handle, &format) != ESP_OK) return Result::HardwareError;
     if(gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_0) != ESP_OK) return Result::HardwareError;
     i2s_event_callbacks_t callbacks{};
+    callbacks.on_sent = dmaBlockSent;
     callbacks.on_send_q_ovf = dmaQueueOverflow;
     if(i2s_channel_register_event_callback(channel.handle, &callbacks, &dma) != ESP_OK)
       return Result::HardwareError;
 
     std::array<std::int16_t, sampleBlock> pcm{};
+    std::uint32_t submitted = 0, sent = 0;
+    std::uint64_t submittedBytes = 0;
+    const auto refresh = [&]() {
+      const auto underrun = dma.snapshot(sent);
+      const auto transmittedBytes = std::uint64_t(sent) * dmaBytes;
+      const auto frames = transmittedBytes * FmWaveform::pcmRate / serialBytesPerSecond;
+      played_ = std::min<std::uint64_t>(submitted, frames);
+      if(played() && result() == Result::Ready) result_ = Result::Playing;
+      return underrun;
+    };
     // Prime the complete DMA queue. Its buffer size is a multiple of the packed
     // block size only in aggregate. Send any remainder after enabling.
     while(!stop_) {
-      if(dma.underrun()) return Result::Underrun;
+      if(refresh()) return Result::Underrun;
       auto bytes = xStreamBufferReceive(queue_, pcm.data(), sizeof(pcm), ioTicks);
       if(stop_) break;
       if(bytes != sizeof(pcm)) {
         if(!finished_) return Result::Underrun;
         if(!bytes) {
-          if(!channel.enabled && played())
+          if(!submitted) return Result::Finished;
+          if(!channel.enabled)
           {
+            if(stop_) return Result::Stopped;
             if(i2s_channel_enable(channel.handle) != ESP_OK) return Result::HardwareError;
             channel.enabled = true;
-            result_ = Result::Playing;
           }
-          if(channel.enabled) vTaskDelay(pdMS_TO_TICKS(8));
-          return Result::Finished;
+          const auto deadline = millis() + 20;
+          while(!stop_)
+          {
+            refresh();
+            if(std::uint64_t(sent) * dmaBytes >= submittedBytes) return Result::Finished;
+            if(static_cast<std::int32_t>(deadline - millis()) <= 0) return Result::Underrun;
+            vTaskDelay(1);
+          }
+          return Result::Stopped;
         }
         std::fill(pcm.begin() + bytes / sizeof(pcm[0]), pcm.end(), 0);
       }
@@ -197,26 +239,28 @@ FmOutput::Result FmOutput::output()
         if(i2s_channel_preload_data(channel.handle, words.get(), dataBytes, &written) != ESP_OK)
           return Result::HardwareError;
         if(written == dataBytes) {
-          played_.fetch_add(bytes / sizeof(pcm[0]));
+          submitted += bytes / sizeof(pcm[0]);
+          submittedBytes += dataBytes;
           continue;
         }
         if(stop_) break;
         if(i2s_channel_enable(channel.handle) != ESP_OK) return Result::HardwareError;
         channel.enabled = true;
-        result_ = Result::Playing;
       }
       std::size_t sent = 0;
       const auto* data = reinterpret_cast<const std::uint8_t*>(words.get()) + written;
       if(i2s_channel_write(channel.handle, data, dataBytes - written, &sent, 20) != ESP_OK ||
          sent != dataBytes - written) return Result::Underrun;
-      played_.fetch_add(bytes / sizeof(pcm[0]));
+      submitted += bytes / sizeof(pcm[0]);
+      submittedBytes += dataBytes;
     }
     return Result::Stopped;
   };
   const auto result = run();
   const auto closed = channel.close();
-  backlightReady_ = lease.restore();
-  return closed && backlightReady() ? result : Result::HardwareError;
+  const auto restored = lease.restore();
+  backlightReady_ = closed && restored;
+  return backlightReady() ? result : Result::HardwareError;
 }
 
 } // namespace ats::localfm
