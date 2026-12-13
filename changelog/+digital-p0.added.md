@@ -21,3 +21,7 @@ Digitální panel přijímá WSPR přímo na rádiu i bez nastavených hodin. Zo
 Digitální panel přijímá PSK250 a Feld Hell. Feld Hell zobrazuje přicházející text jako dvojitý rastr a umožňuje stáhnout poslední část jako BMP.
 
 Digitální panel přijímá Packet/APRS při 1 200 Bd. Ukazuje rozpoznanou synchronizaci během příjmu a umožňuje stáhnout poslední platné rámce jako TSV.
+
+Digitální panel přijímá JS8, JT9, JT65, FST4, FST4W, MFSK16, Olivia, DominoEX, MT63 a JTTY ve vybraných profilech. Ukazuje rozpoznanou synchronizaci a při příjmu zobrazuje text.
+
+U komprimovaných zpráv JS8 lze zvolit čitelný text nebo kód přijatého rámce.

@@ -7,7 +7,7 @@
 
 namespace ats {
 
-enum class FramedFskMode { Js8Normal, Fst4_60, Fst4w_120, Jt9, Jt65A, Jt65B, Jtty };
+enum class FramedFskMode { Js8Normal, Js8Slow, Js8Fast, Js8_40, Fst4_60, Fst4w_120, Jt9, Jt65A, Jt65B, Jtty };
 
 struct FramedFskMessage {
     std::uint64_t startSample;
@@ -22,7 +22,8 @@ public:
     static constexpr int sampleRate = 12000;
     using Sink = void (*)(void*, const FramedFskMessage&);
 
-    FramedFskStream(FramedFskMode mode, Sink sink, void* context, float centerHz = 1500);
+    FramedFskStream(FramedFskMode mode, Sink sink, void* context, float centerHz = 1500,
+                    bool expandJs8 = true);
     ~FramedFskStream();
     void push(AudioView audio);
     void reset();

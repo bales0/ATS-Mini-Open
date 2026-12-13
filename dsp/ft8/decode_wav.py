@@ -66,8 +66,10 @@ def main():
     parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
                                            "psk250", "dtmf", "navtex", "sstv", "wefax", "wspr", "feld-hell",
                                            "packet1200", "js8", "jt9", "jt65a", "jt65b", "fst4", "fst4w",
-                                           "mfsk16", "olivia", "domino11", "domino16", "jtty"), default="ft8")
-    parser.add_argument("--tone", type=float, help="CW, BPSK or Feld Hell audio tone (Hz), CW default is auto")
+                                           "mfsk16", "olivia", "domino11", "domino16", "mt63-1000s", "mt63-1000l",
+                                           "jtty", "js8-slow", "js8-fast", "js8-40"), default="ft8")
+    parser.add_argument("--tone", type=float, help="audio tone or receive center in Hz")
+    parser.add_argument("--js8-raw", action="store_true", help="show the frame code for JSC-compressed JS8")
     parser.add_argument("--wpm", type=float, default=0, help="CW speed, zero for auto")
     parser.add_argument("--mark", type=float, help="RTTY or NAVTEX mark tone (Hz)")
     parser.add_argument("--space", type=float, help="RTTY space tone (Hz)")
@@ -135,11 +137,15 @@ def main():
                 if not 8000 <= rate <= 48000 or frames > 900 * rate:
                     raise ValueError("Feld Hell accepts up to 900 seconds at 8000 to 48000 Hz")
                 native += [str(rate), str(args.tone if args.tone is not None else 1000)]
-            elif args.mode in ("js8", "jt9", "jt65a", "jt65b", "fst4", "fst4w", "jtty",
-                               "mfsk16", "olivia", "domino11", "domino16"):
+            elif args.mode in ("js8", "js8-slow", "js8-fast", "js8-40", "jt9", "jt65a", "jt65b", "fst4", "fst4w", "jtty",
+                               "mfsk16", "olivia", "domino11", "domino16", "mt63-1000s", "mt63-1000l"):
                 if rate != 12000 or frames > 900 * rate:
                     raise ValueError("framed FSK accepts up to 900 seconds at 12000 Hz")
                 native += [str(rate), str(args.tone if args.tone is not None else 1500)]
+                if args.mode in ("mfsk16", "olivia", "domino11", "domino16"):
+                    native.append(str(int(args.reverse)))
+                elif args.mode.startswith("js8") and args.js8_raw:
+                    native.append("1")
             elif args.mode == "packet1200":
                 if not 8000 <= rate <= 48000 or frames > 900 * rate:
                     raise ValueError("Packet 1200 accepts up to 900 seconds at 8000 to 48000 Hz")

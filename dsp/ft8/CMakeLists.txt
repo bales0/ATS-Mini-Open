@@ -5,7 +5,9 @@ set(FT8_LIB "${CMAKE_CURRENT_SOURCE_DIR}/../../third_party/ft8_lib")
 add_library(ats_ft8 STATIC
     ft8_decoder.cpp
     framed_fsk.cpp
+    js8_compression.cpp
     keyboard_fsk.cpp
+    mt63_decoder.cpp
     text_decoder.cpp
     packet_decoder.cpp
     wspr_decoder.cpp

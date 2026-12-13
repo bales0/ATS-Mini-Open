@@ -23,6 +23,7 @@ py -3 dsp/ft8/decode_wav.py sstv.wav --mode sstv --output image.ppm
 py -3 dsp/ft8/decode_wav.py fax.wav --mode wefax --lpm 120 --width 1809 --phasing --output chart.pgm
 py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --replay-block 1500
 py -3 dsp/ft8/decode_wav.py packet.wav --mode packet1200 --replay-block 480
+py -3 dsp/ft8/decode_wav.py 210115_0058.wav --mode fst4 --tone 1500 --replay-block 1500
 py -3 dsp/ft8/decode_wav.py 150426_0918.wav --mode wspr --wsprd C:/WSJTX/bin/wsprd.exe --dial-mhz 14.0956
 ```
 
@@ -83,9 +84,13 @@ Od R1 používá hostitelský AUTO DEEP stejnou historii PCM a analýzu koncové
 | WEFAX | PGM s příponou `.pgm`, volitelné LPM, `--reverse` a `--slant`. Začátek přes `--phasing` nebo ručně podle prvního obrazového řádku. `--lines` omezuje výstup dávkového režimu. Při průběžném přehrání 12kHz WAV zapne `--depth auto-deep` opravu z historie. Stav obsahuje počty chybějících a opravených řádků, příznak potvrzeného konce APT, ořezu a částečného výsledku. [Profily a tóny WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289) |
 | WSPR | Nativní dekodér pro 12, 24 nebo 48 kHz, až 900 s na WAV. Výstup obsahuje epochu, relativní čas, audio frekvenci, drift za rámec, skóre a text. `--wsprd` a `--dial-mhz` volí nezávislé srovnání v WSJT‑X na celém 12kHz slotu `YYMMDD_HHMM.wav`. [WSJT‑X v3.0.2](https://github.com/WSJTX/wsjtx/releases/tag/v3.0.2) |
 | Packet/APRS | Bell 202 při 1 200 Bd, AX.25 s kontrolou FCS. TSV obsahuje epochu, čas konce rámce od začátku přehrání, počet bajtů a čitelný rámec. Nezobrazitelné bajty se zapisují jako `\xHH`. Limit je 900 s na WAV. [AX.25 v2.2](https://tapr.org/pdf/AX25.2.2.pdf) · [Packet1200 WAV](https://bartg.org.uk/mode-samples/) |
+| JS8, JT9A, JT65A/B, FST4-60, FST4W-120 a JTTY 3.2 RC1 | Mono PCM16 12 kHz. Volby `js8`, `js8-slow`, `js8-fast`, `js8-40`, `jt9`, `jt65a`, `jt65b`, `fst4`, `fst4w`, `jtty`. Výstup TSV uvádí čas začátku rámce, frekvenci nejnižšího tónu, skóre synchronizace a obsah rámce. [JS8Call](https://js8call.com/downloads/JS8Call_User_Guide.pdf) · [WSJT-X](https://wsjtx.github.io/wsjtx/guide-full.html) |
+| MFSK16, Olivia, DominoEX a MT63 | Mono PCM16 12 kHz. Volby `mfsk16`, `olivia`, `domino11`, `domino16`, `mt63-1000s`, `mt63-1000l` a `--tone` pro audio střed. Výstup je přímo text. MFSK16, Olivia a DominoEX přijímají `--reverse`. [Ukázky BARTG](https://bartg.org.uk/mode-samples/) |
 | DTMF | Rozpoznání dvojic tónů 4 × 4 včetně A–D. |
 
 Textové a obrazové režimy mimo FT a WSPR přijímají WAV v rozsahu 8–48 kHz. Limit vstupu je 120 s pro text, 600 s pro průběžný NAVTEX, 310 s pro SSTV a 900 s pro WEFAX. Průběžné přehrání textu zpracuje i kratší koncový blok. Parametry přenosu a limity živého příjmu na rádiu se ověří zvlášť.
+
+JS8 dekóduje slovníkové rámce JSC po ověření CRC. Přepínač `--js8-raw` zobrazí místo dekomprimovaného obsahu kód slovníkového rámce. Bajty mimo zobrazitelné ASCII jsou v dekomprimovaném textu ve tvaru `\xHH`. [Referenční kodek a slovník JSC](https://github.com/js8call/jsc/tree/657a6eceb7af9aca816d1350aac12a473fbf0343)
 
 Výstup TSV pro FT režimy obsahuje audio frekvenci, odhad pozice synchronizace v okně, skóre synchronizace a text zprávy. Čas zahrnuje posun analýzy FFT a slouží pro relativní porovnání v témže nástroji. Skóre se uvádí v jednotkách dekodéru. UTC, kalibrované SNR a ekvivalent WSJT‑X `DT` vyžadují samostatnou časovou a úrovňovou kalibraci. Hashovaný volací znak bez známého protějšku se zobrazí jako `<...>`.
 

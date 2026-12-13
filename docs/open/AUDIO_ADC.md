@@ -2,7 +2,7 @@
 
 ## Digitální příjem v hlavním firmwaru
 
-Po proměření [úpravy ADC1_MOD](HARDWARE.md) vyberte toto zapojení v nabídce univerzálního firmwaru, případně použijte pevný profil `adc1-n8r2` nebo `adc1-n16r8`. V nabídce **Digital audio** jsou spektrum, FT8, FT4, FT2, CW, RTTY, RTTY DWD, NAVTEX, PSK31/63/125/250, DTMF, SSTV, WEFAX, WSPR, Feld Hell a Packet/APRS. Kliknutí spustí nebo zastaví příjem. Stisk na 0,5 až 2 s přepíná poslechové umlčení. Delší podržení při zastaveném příjmu otevře nastavení. Při příjmu otáčením listujete výsledky a otáčením se stisknutým tlačítkem měníte hlasitost. Volba **Back** zavře panel. Nastavení panelu včetně CZ/EN zůstává v aktuálním běhu přijímače.
+Po proměření [úpravy ADC1_MOD](HARDWARE.md) vyberte toto zapojení v nabídce univerzálního firmwaru, případně použijte pevný profil `adc1-n8r2` nebo `adc1-n16r8`. Nabídka **Digital audio** obsahuje spektrum, textové a obrazové dekodéry a režimy popsané níže. Kliknutí spustí nebo zastaví příjem. Stisk na 0,5 až 2 s přepíná poslechové umlčení. Delší podržení při zastaveném příjmu otevře nastavení. Při příjmu otáčením listujete výsledky a otáčením se stisknutým tlačítkem měníte hlasitost. Volba **Back** zavře panel. Nastavení panelu včetně CZ/EN zůstává v aktuálním běhu přijímače.
 
 FT8, FT4 a FT2 hledají zprávy průběžně. **AUTO** používá dostupný UTC pro přiřazení výsledku ke slotu, **SIGNAL** vyhodnocuje zprávy podle signálu a **UTC** přijímá výsledky v okolí očekávaného začátku slotu. Bez UTC mohou **AUTO** a **SIGNAL** dekódovat po studeném startu. Při ztrátě nebo skoku UTC pokračuje záznam PCM a obrazový příjem. **FAST**, **NORMAL** a **DEEP** mění rozsah vyhledávání a počet korekcí chyb. **DEEP** také zkouší frekvenční korekci u některých nerozpoznaných zpráv. `DT~` se zobrazí při přiřazení k UTC slotu. `SNR~` je odhad pro pásmo 2500 Hz. Úroveň audia je ve dBFS a `limit` udává počet vzorků na hranici ADC.
 
@@ -39,6 +39,14 @@ Pro **Feld Hell** nastavte ve volbě **Ton Feld Hell** střed audio signálu. V�
 Zvolte **Packet/APRS** pro Bell 202 při 1 200 Bd s tóny 1 200 a 2 200 Hz. Zelená indikace potvrzuje rozpoznanou synchronizační sekvenci. Rámec se zobrazí po ověření AX.25 FCS. Posledních osm rámců v plné délce je k dispozici přes `/packets.tsv`. Export uvádí relativní čas od startu přijímače a při platných hodinách také UTC.
 
 Si4732 přijímá FM v rozsahu 64–108 MHz. Pro běžné APRS v pásmu 144 MHz potřebujete audio z externího přijímače přivedené do ověřeného vstupu ADC1_MOD. Přenos tónů přes jednotlivé audio filtry přijímače čeká na zkoušku na zařízení. [Parametry Si4732](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/data-shorts/Si4732-A10-short.pdf#page=1)
+
+### Další digitální režimy
+
+V režimu **JS8** zvolte rychlost Normal, Slow, Fast nebo JS8 40. V nastavení **Komprimované JS8** přepíná **Dekódovaný text** a **Kód rámce** zobrazení slovníkově komprimovaných zpráv. Výchozí volba zobrazuje text. Kód rámce se použije také při neúplném nebo neplatném komprimovaném obsahu.
+
+Pro **JT9A**, **JT65A/B**, **FST4-60**, **FST4W-120** a **JTTY 3.2 RC1** nastavte audio střed v okolí signálu. U FST4W se zobrazují běžné značky s lokátorem a výkonem. JTTY zprávu zobrazuje po přijatých rámcích. Rozpoznaná synchronizace se v panelu ukáže zeleně během příjmu. Webový export `/digital.tsv` zahrnuje přijaté výsledky.
+
+**MFSK16**, **Olivia 32/1000**, **DominoEX 11/16** a **MT63-1000S/L** zobrazují průběžný text. Nastavte audio střed doprostřed signálu. U MFSK16, Olivia a DominoEX lze obrátit pořadí tónů. DominoEX používá běžnou abecedu bez volitelného FEC. MT63 vyžaduje průchod celého přibližně 1kHz signálu a u dlouhého prokládání se text objeví se zpožděním.
 
 ### Záznam audia během příjmu
 

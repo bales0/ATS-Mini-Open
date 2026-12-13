@@ -3,3 +3,5 @@
 #include "../../ft8/text_decoder.cpp"
 #include "../../ft8/packet_decoder.cpp"
 #include "../../ft8/framed_fsk.cpp"
+#include "../../ft8/keyboard_fsk.cpp"
+#include "../../ft8/mt63_decoder.cpp"

@@ -10,13 +10,27 @@ namespace digital {
 
 enum class Mode : uint8_t {
   Spectrum, Ft8, Ft4, Ft2, Cw, Rtty, RttyDwd, Navtex, Psk31, Psk63, Psk125, Psk250, Dtmf, Sstv, Wefax, Wspr, FeldHell,
-  Packet1200, Js8, Fst4, Fst4w, Back
+  Packet1200, Js8, Jt9, Jt65A, Jt65B, Fst4, Fst4w, Mfsk16, Olivia, Domino11, Domino16, Mt63Short, Mt63Long, Jtty,
+  Back
 };
 inline constexpr bool isFt(Mode mode) {
   return mode == Mode::Ft8 || mode == Mode::Ft4 || mode == Mode::Ft2;
 }
 inline constexpr bool isImage(Mode mode) { return mode == Mode::Sstv || mode == Mode::Wefax; }
-inline constexpr bool isFramedFsk(Mode mode) { return mode == Mode::Js8 || mode == Mode::Fst4 || mode == Mode::Fst4w; }
+inline constexpr bool isFramedFsk(Mode mode) {
+  return mode == Mode::Js8 || mode == Mode::Jt9 || mode == Mode::Jt65A || mode == Mode::Jt65B ||
+         mode == Mode::Fst4 || mode == Mode::Fst4w || mode == Mode::Jtty;
+}
+inline constexpr bool isKeyboardFsk(Mode mode) {
+  return mode == Mode::Mfsk16 || mode == Mode::Olivia || mode == Mode::Domino11 || mode == Mode::Domino16;
+}
+inline constexpr bool isMt63(Mode mode) { return mode == Mode::Mt63Short || mode == Mode::Mt63Long; }
+inline constexpr bool isTunedDecoder(Mode mode) {
+  return (isFramedFsk(mode) && mode != Mode::Js8) || isKeyboardFsk(mode) || isMt63(mode);
+}
+inline constexpr bool isStreamingDecoder(Mode mode) {
+  return isFramedFsk(mode) || isKeyboardFsk(mode) || isMt63(mode);
+}
 inline constexpr bool usesTimeSync(Mode mode) { return isFt(mode) || mode == Mode::Wspr; }
 enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
 enum class Signal : uint8_t { None, Tone, Carrier, Fsk, WsprSync, PacketSync, FramedSync, Data, Sync, Vis, Apt, Phasing, Video, HellTiming };
@@ -31,6 +45,9 @@ struct Config {
   uint16_t pskTone = 1000;
   uint16_t hellTone = 1000;
   uint16_t framedTone = 1500;
+  uint8_t js8Rate = 0;
+  bool expandJs8 = true;
+  bool keyboardReverse = false;
   uint16_t mark = 2125;
   uint16_t shift = 170;
   uint16_t dwdShift = 450;

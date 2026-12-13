@@ -1,4 +1,5 @@
 #include "framed_fsk.h"
+#include "js8_compression.h"
 
 #include "../../third_party/ft8_lib/fft/kiss_fftr.h"
 #include "../../third_party/ft8_lib/ft8/message.h"
@@ -18,7 +19,6 @@
 
 namespace ats {
 namespace framed_detail {
-namespace {
 
 #include "framed_fsk_codes.inc"
 
@@ -57,17 +57,22 @@ struct Plan {
     bool lowToneSync = false;
 };
 
+bool isJs8(FramedFskMode mode) { return mode >= FramedFskMode::Js8Normal && mode <= FramedFskMode::Js8_40; }
+
 Plan makePlan(FramedFskMode mode) {
     Plan plan{};
     plan.sync.fill(noSync);
-    if (mode == FramedFskMode::Js8Normal) {
-        plan.samples = 1920;
+    if (isJs8(mode)) {
+        constexpr int rates[] = {1920, 3840, 1200, 600};
+        plan.samples = rates[int(mode)];
         plan.symbols = 79;
         plan.tones = 8;
         plan.bitsPerTone = 3;
         plan.preamble = plan.preambleTones = 7;
-        constexpr int costas[] = {4, 2, 5, 6, 1, 3, 0};
-        for (const int offset : {0, 36, 72}) std::copy_n(costas, 7, plan.sync.begin() + offset);
+        constexpr int original[] = {4, 2, 5, 6, 1, 3, 0};
+        constexpr int modified[][7] = {{0, 6, 2, 3, 5, 4, 1}, {1, 5, 0, 2, 3, 6, 4}, {2, 5, 0, 6, 4, 1, 3}};
+        for (int group = 0; group < 3; ++group)
+            std::copy_n(mode == FramedFskMode::Js8Normal ? original : modified[group], 7, plan.sync.begin() + group * 36);
     } else if (mode == FramedFskMode::Jtty) {
         plan.samples = 384;
         plan.symbols = 59;
@@ -200,6 +205,42 @@ std::string grid4(unsigned value) {
     return {grid, 4};
 }
 
+std::string legacyGrid(unsigned value) {
+    if (value >= 32400) return {};
+    const unsigned longitude = 179 - value / 180, latitude = value % 180;
+    return grid4((longitude / 10 * 18 + latitude / 10) * 100 + (longitude % 10) * 10 + latitude % 10);
+}
+
+std::string js8Call(unsigned value) {
+    constexpr unsigned maxCall = 37 * 36 * 10 * 27 * 27 * 27;
+    constexpr std::string_view names[] = {
+        "<....>", "@ALLCALL", "@JS8NET", "@DX/NA", "@DX/SA", "@DX/EU", "@DX/AS", "@DX/AF",
+        "@DX/OC", "@DX/AN", "@REGION/1", "@REGION/2", "@REGION/3",
+    };
+    if (value < maxCall) return baseCall(value, true);
+    if (value > maxCall && value <= maxCall + std::size(names)) return std::string(names[value - maxCall - 1]);
+    return {};
+}
+
+std::string compoundJs8Call(const BitBlock& bits) {
+    auto encoded = (std::uint64_t(readBits(bits, 3, 25)) << 25) | readBits(bits, 28, 25);
+    constexpr std::string_view alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ /@";
+    std::string result(11, ' ');
+    for (int i = 10; i >= 0; --i) {
+        if (i == 3 || i == 7) {
+            if (encoded & 1) result[i] = '/';
+            encoded >>= 1;
+            continue;
+        }
+        const unsigned base = i == 0 ? 39 : 38;
+        result[i] = alphabet[encoded % base];
+        encoded /= base;
+    }
+    if (encoded) return {};
+    result.erase(std::remove(result.begin(), result.end(), ' '), result.end());
+    return result;
+}
+
 std::string js8Text(const BitBlock& bits) {
     if (bits[0] && !bits[1]) {
         struct Code { char plain; std::string_view wire; };
@@ -233,15 +274,25 @@ std::string js8Text(const BitBlock& bits) {
         return message;
     }
 
-    if (readBits(bits, 0, 3) == 3) {
+    const auto type = readBits(bits, 0, 3);
+    if (type <= 1) {
+        const auto call = compoundJs8Call(bits);
+        if (call.empty()) return {};
+        const auto extra = readBits(bits, 53, 16);
+        const auto grid = legacyGrid(extra & 32767);
+        auto text = type == 1 ? call : call + (extra & 32768 ? " CQ" : " HB");
+        if (!grid.empty()) text += " " + grid;
+        return text;
+    }
+    if (type == 3) {
         constexpr std::string_view commands[] = {
             "SNR?", "DIT DIT", "NACK", "HEARING?", "GRID?", ">", "STATUS?", "STATUS",
             "HEARING", "MSG", "MSG TO:", "QUERY", "QUERY MSGS", "QUERY CALL", "ACK", "GRID",
             "INFO?", "INFO", "FB", "HW CPY?", "SK", "RR", "QSL?", "QSL",
             "CMD", "SNR", "NO", "YES", "73", "HEARTBEAT SNR", "AGN?", "",
         };
-        auto source = baseCall(readBits(bits, 3, 28), true);
-        auto destination = baseCall(readBits(bits, 31, 28), true);
+        auto source = js8Call(readBits(bits, 3, 28));
+        auto destination = js8Call(readBits(bits, 31, 28));
         if (source.empty() || destination.empty()) return {};
         if (bits[64]) source += "/P";
         if (bits[65]) destination += "/P";
@@ -255,19 +306,28 @@ std::string js8Text(const BitBlock& bits) {
     return {};
 }
 
-std::string js8Message(const Likelihood& input) {
+std::string js8Message(const Likelihood& input, bool expand) {
     BitBlock encoded{}, payload{};
     if (!correct(js8Checks, input, encoded)) return {};
     for (int bit = 0; bit < 87; ++bit) payload[bit] = encoded[js8Order[87 + bit]];
     const unsigned expectedCrc = readBits(payload, 75, 12);
     std::fill(payload.begin() + 75, payload.end(), 0);
     if ((divide(payload, 88, 12, 0xc06) ^ 42) != expectedCrc) return {};
-    auto text = js8Text(payload);
+    const unsigned flags = readBits(payload, 72, 3);
+    const bool headerless = flags & 4;
+    const bool compressed = headerless || (payload[0] && payload[1]);
+    std::string text;
+    if (compressed && expand) {
+        const unsigned start = headerless ? 0 : 2;
+        unsigned end = 71;
+        while (end > start && payload[end]) --end;
+        text = decompressJs8(payload.data() + start, end - start);
+    } else if (!compressed) text = js8Text(payload);
     if (!text.empty()) return text;
     constexpr char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+";
     std::string raw;
     for (unsigned i = 0; i < 72; i += 6) raw += alphabet[readBits(payload, i, 6)];
-    return "JS8[" + std::to_string(readBits(payload, 72, 3)) + "] " + raw;
+    return "JS8[" + std::to_string(flags) + "] " + raw;
 }
 
 std::string fst4Message(const Likelihood& input, bool wspr) {
@@ -326,7 +386,15 @@ std::string legacyMessage(const BitBlock& bits) {
     if (from.empty() || to.empty()) return {};
 
     std::string tail;
-    if (extra < 32400) tail = grid4((179 - extra / 180) * 180 + extra % 180);
+    if (extra < 32400) {
+        tail = legacyGrid(extra);
+        if (tail.substr(0, 2) == "KA" || tail.substr(0, 2) == "LA") {
+            const int report = (tail[2] - '0') * 10 + tail[3] - '0' - 50;
+            char text[8];
+            std::snprintf(text, sizeof(text), "%s%+03d", tail.front() == 'L' ? "R" : "", report);
+            tail = text;
+        }
+    }
     else if (extra >= 32402 && extra <= 32461) {
         char report[8];
         if (extra <= 32431) std::snprintf(report, sizeof(report), "-%02u", extra - 32401);
@@ -598,7 +666,6 @@ struct Ranked {
     float score = 0;
 };
 
-} // namespace
 } // namespace framed_detail
 
 struct FramedFskStream::Impl {
@@ -606,6 +673,7 @@ struct FramedFskStream::Impl {
     const FramedFskMode mode;
     const Sink sink;
     void* const context;
+    const bool expandJs8;
     const framed_detail::Plan plan;
     const int fftSize, step, firstBin, bins, rowCount;
     Storage pcm, fft, window;
@@ -621,13 +689,13 @@ struct FramedFskStream::Impl {
     std::array<Reception, 16> recent{};
     unsigned next = 0;
 
-    Impl(FramedFskMode selected, Sink cb, void* user, float center) :
-        mode(selected), sink(cb), context(user), plan(framed_detail::makePlan(mode)),
+    Impl(FramedFskMode selected, Sink cb, void* user, float center, bool expand) :
+        mode(selected), sink(cb), context(user), expandJs8(expand), plan(framed_detail::makePlan(mode)),
         fftSize(plan.samples * framed_detail::frequencySteps), step(plan.samples / framed_detail::timeSteps),
-        firstBin(std::lround((mode == FramedFskMode::Js8Normal ? 260 : std::max(80.f, center - 190)) *
+        firstBin(std::lround((framed_detail::isJs8(mode) ? 260 : std::max(80.f, center - 190)) *
                             fftSize / plan.rate)),
         bins(std::min(fftSize / 2 - firstBin,
-                      int(std::lround((mode == FramedFskMode::Js8Normal ? 2760 : center + 190) *
+                      int(std::lround((framed_detail::isJs8(mode) ? 2760 : center + 190) *
                                       fftSize / plan.rate)) - firstBin + (plan.tones - 1) * plan.toneBins)),
         rowCount(plan.symbols * framed_detail::timeSteps),
         pcm(framed_detail::allocate<float>(plan.samples)), fft(framed_detail::allocate<float>(fftSize)),
@@ -670,7 +738,7 @@ struct FramedFskStream::Impl {
         ++rows;
     }
 
-    float score(std::uint64_t start, int frequency, int symbols) const {
+    float score(std::uint64_t start, int frequency, int symbols, int* matches = nullptr) const {
         float result = 0;
         for (int s = 0; s < symbols; ++s) {
             const auto expected = plan.sync[s];
@@ -687,7 +755,9 @@ struct FramedFskStream::Impl {
             for (int t = 0; t < plan.tones; ++t) {
                 if (t != expected) other = std::max(other, int(spectrum[t * framed_detail::frequencySteps]));
             }
-            result += std::clamp(int(spectrum[expected * framed_detail::frequencySteps]) - other, -30, 30);
+            const auto contrast = int(spectrum[expected * framed_detail::frequencySteps]) - other;
+            if (matches && contrast > 1) ++*matches;
+            result += std::clamp(contrast, -30, 30);
         }
         return result;
     }
@@ -696,7 +766,15 @@ struct FramedFskStream::Impl {
         const auto span = (plan.preamble - 1) * framed_detail::timeSteps + 1;
         if (rows < unsigned(span)) return;
         for (int f = 2; f + (plan.tones - 1) * plan.toneBins < bins - 2; ++f) {
-            if (score(rows - span, f, plan.preamble) < plan.preambleTones * (plan.lowToneSync ? 16 : 19)) continue;
+            int matches = 0;
+            const auto evidence = score(rows - span, f, plan.preamble, &matches);
+            if (plan.lowToneSync) {
+                if (evidence < plan.preambleTones * 16) continue;
+            } else {
+                const bool jtty = mode == FramedFskMode::Jtty;
+                if (evidence < plan.preambleTones * (jtty ? 10 : 8) ||
+                    matches + (jtty ? 0 : 1) < plan.preambleTones) continue;
+            }
             syncUntil = clock + plan.rate * 2;
             break;
         }
@@ -740,7 +818,7 @@ struct FramedFskStream::Impl {
         }
         if (mode == FramedFskMode::Jt9) return jt9Message(soft);
         if (mode == FramedFskMode::Jtty) return jttyMessage(soft);
-        return mode == FramedFskMode::Js8Normal ? js8Message(soft) :
+        return isJs8(mode) ? js8Message(soft, expandJs8) :
                fst4Message(soft, mode == FramedFskMode::Fst4w_120);
     }
 
@@ -751,7 +829,7 @@ struct FramedFskStream::Impl {
         const auto start = rows - span - 1;
         const auto sample = start * step;
         std::array<Ranked, 4> selected{};
-        const float minimum = mode == FramedFskMode::Js8Normal || mode == FramedFskMode::Jtty ? 115 : 170;
+        const float minimum = isJs8(mode) || mode == FramedFskMode::Jtty ? 115 : 170;
         float priorScore = 0, currentScore = score(start, 2, plan.symbols);
         for (int f = 2; f + (plan.tones - 1) * plan.toneBins < bins - 2; ++f) {
             const auto followingScore = score(start, f + 1, plan.symbols);
@@ -775,10 +853,21 @@ struct FramedFskStream::Impl {
                        std::abs(candidate.frequency - output.frequency) <= 2;
             });
             if (duplicate) continue;
-            const auto payload = decode(start, candidate.frequency);
+            auto payload = decode(start, candidate.frequency);
+            int decodedBin = candidate.frequency;
+            if (plan.tones == 66 && payload.empty()) {
+                for (const int offset : {-1, 1}) {
+                    if (candidate.frequency + offset < 2) continue;
+                    payload = decode(start, candidate.frequency + offset);
+                    if (!payload.empty()) {
+                        decodedBin += offset;
+                        break;
+                    }
+                }
+            }
             if (payload.empty()) continue;
-            recent[next++ % recent.size()] = {sample, candidate.frequency};
-            const float hz = float((firstBin + candidate.frequency) * plan.rate) / fftSize;
+            recent[next++ % recent.size()] = {sample, decodedBin};
+            const float hz = float((firstBin + decodedBin) * plan.rate) / fftSize;
             sink(context, {sample * sampleRate / plan.rate, hz, candidate.score, payload});
         }
     }
@@ -807,9 +896,9 @@ struct FramedFskStream::Impl {
     }
 };
 
-FramedFskStream::FramedFskStream(FramedFskMode mode, Sink sink, void* context, float centerHz) {
+FramedFskStream::FramedFskStream(FramedFskMode mode, Sink sink, void* context, float centerHz, bool expandJs8) {
     if (!sink || !(centerHz >= 250 && centerHz <= 5000)) throw std::invalid_argument("invalid framed FSK settings");
-    impl_ = std::make_unique<Impl>(mode, sink, context, centerHz);
+    impl_ = std::make_unique<Impl>(mode, sink, context, centerHz, expandJs8);
 }
 
 FramedFskStream::~FramedFskStream() = default;

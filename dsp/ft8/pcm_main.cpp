@@ -1,6 +1,7 @@
 #include "ft8_decoder.h"
 #include "framed_fsk.h"
 #include "keyboard_fsk.h"
+#include "mt63_decoder.h"
 #include "pcm_history.h"
 #include "image_decoder.h"
 #include "packet_decoder.h"
@@ -503,10 +504,13 @@ void decodePacket(int rate, const Replay& replay) {
               << " malformed_candidates=" << stats.malformed << '\n';
 }
 
-void decodeFramedFsk(std::string_view mode, int rate, float center, const Replay& replay) {
+void decodeFramedFsk(std::string_view mode, int rate, float center, bool expandJs8, const Replay& replay) {
     if (rate != ats::FramedFskStream::sampleRate) throw std::invalid_argument("framed FSK requires 12 kHz PCM");
     using Mode = ats::FramedFskMode;
     const auto selected = mode == "js8" ? Mode::Js8Normal :
+                          mode == "js8-slow" ? Mode::Js8Slow :
+                          mode == "js8-fast" ? Mode::Js8Fast :
+                          mode == "js8-40" ? Mode::Js8_40 :
                           mode == "jtty" ? Mode::Jtty :
                           mode == "jt9" ? Mode::Jt9 :
                           mode == "jt65a" ? Mode::Jt65A :
@@ -518,7 +522,7 @@ void decodeFramedFsk(std::string_view mode, int rate, float center, const Replay
         const auto& rx = *static_cast<const Reception*>(data);
         std::cout << rx.epoch << '\t' << rx.offset + double(result.startSample) / ats::FramedFskStream::sampleRate
                   << '\t' << result.audioHz << '\t' << result.syncScore << '\t' << result.text << '\n';
-    }, &reception, center);
+    }, &reception, center, expandJs8);
     replayPcm(replay, [&](const auto* pcm, auto size, auto offset, bool gap) {
         if (gap) {
             decoder.reset();
@@ -529,13 +533,22 @@ void decodeFramedFsk(std::string_view mode, int rate, float center, const Replay
     });
 }
 
-void decodeKeyboardFsk(std::string_view mode, int rate, float center, const Replay& replay) {
+void decodeKeyboardFsk(std::string_view mode, int rate, float center, bool reverse, const Replay& replay) {
     if (rate != ats::KeyboardFskStream::sampleRate) throw std::invalid_argument("keyboard FSK requires 12 kHz PCM");
     using Mode = ats::KeyboardFskMode;
     const auto selected = mode == "mfsk16" ? Mode::Mfsk16 :
                           mode == "olivia" ? Mode::Olivia32_1000 :
                           mode == "domino11" ? Mode::Domino11 : Mode::Domino16;
-    ats::KeyboardFskStream decoder(selected, center, [](void*, char value) { std::cout << value; }, nullptr);
+    ats::KeyboardFskStream decoder(selected, center, [](void*, char value) { std::cout << value; }, nullptr, reverse);
+    replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
+        if (gap) decoder.reset();
+        decoder.push({pcm, size, rate});
+    });
+}
+
+void decodeMt63(std::string_view mode, int rate, float center, const Replay& replay) {
+    if (rate != ats::Mt63Stream::sampleRate) throw std::invalid_argument("MT63 needs 12 kHz PCM");
+    ats::Mt63Stream decoder(center, mode == "mt63-1000l", [](void*, char value) { std::cout << value; }, nullptr);
     replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
         if (gap) decoder.reset();
         decoder.push({pcm, size, rate});
@@ -617,15 +630,21 @@ int main(int argc, char** argv) {
             if (replay) replayFt(protocol, rate, *replay);
             else decodeFt(protocol, rate);
         }
+        else if (mode == "mt63-1000s" || mode == "mt63-1000l") {
+            if (argc != 4) throw std::invalid_argument("usage: mt63-1000s|mt63-1000l RATE CENTER_HZ");
+            decodeMt63(mode, std::stoi(argv[2]), std::stof(argv[3]),
+                       replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
+        }
         else if (mode == "mfsk16" || mode == "olivia" || mode == "domino11" || mode == "domino16") {
-            if (argc != 4) throw std::invalid_argument("usage: mfsk16|olivia|domino11|domino16 RATE CENTER_HZ");
-            decodeKeyboardFsk(mode, std::stoi(argv[2]), std::stof(argv[3]),
+            if (argc != 4 && argc != 5) throw std::invalid_argument("usage: keyboard mode requires RATE CENTER_HZ [REVERSE]");
+            decodeKeyboardFsk(mode, std::stoi(argv[2]), std::stof(argv[3]), argc == 5 && std::stoi(argv[4]) != 0,
                               replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
         }
-        else if (mode == "js8" || mode == "fst4" || mode == "fst4w" ||
+        else if (mode == "js8" || mode == "js8-slow" || mode == "js8-fast" || mode == "js8-40" ||
+                 mode == "fst4" || mode == "fst4w" ||
                  mode == "jt9" || mode == "jt65a" || mode == "jt65b" || mode == "jtty") {
-            if (argc != 4) throw std::invalid_argument("usage: js8|jt9|jt65a|jt65b|fst4|fst4w|jtty RATE CENTER_HZ");
-            decodeFramedFsk(mode, std::stoi(argv[2]), std::stof(argv[3]),
+            if (argc != 4 && argc != 5) throw std::invalid_argument("usage: framed mode requires RATE CENTER_HZ [RAW_JS8]");
+            decodeFramedFsk(mode, std::stoi(argv[2]), std::stof(argv[3]), argc != 5 || std::stoi(argv[4]) == 0,
                             replay.value_or(Replay{1500, std::nullopt, ats::FtDepth::Normal}));
         }
         else if (mode == "packet1200") {

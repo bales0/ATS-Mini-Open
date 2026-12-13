@@ -491,7 +491,7 @@ size_t windowSize(Mode mode) {
   if(usesTimeSync(mode) || mode == Mode::Dtmf) return StreamSamples;
   if(isRtty(mode)) return Rate / 2;
   if(mode == Mode::Packet1200) return PacketWindowSamples;
-  if(isFramedFsk(mode)) return StreamSamples;
+  if(isStreamingDecoder(mode)) return StreamSamples;
   if(isImage(mode) || mode == Mode::FeldHell) return ImageWindowSamples;
   return isTextWindow(mode) ? ats::textWindowPlan(Rate, isPsk(mode)).capacity() : 0;
 }
@@ -1406,6 +1406,47 @@ struct FramedReception {
   }
 };
 
+struct KeyboardReception {
+  std::string text;
+  int64_t lastPublish = 0;
+
+  static void report(void *context, char value) {
+    auto &reception = *static_cast<KeyboardReception *>(context);
+    if(reception.text.size() < 160) reception.text += value;
+  }
+
+  void update(const Window &window, float center) {
+    const auto now = window.sampleUs + int64_t(window.size) * Microseconds / Rate;
+    if(text.empty() || (now - lastPublish < Microseconds && text.size() < 34 && text.back() != '\n')) return;
+    publishText(window, {std::move(text), center, 0, NAN});
+    text.clear();
+    lastPublish = now;
+  }
+};
+
+ats::FramedFskMode framedMode(Mode mode, unsigned js8Rate) {
+  using Profile = ats::FramedFskMode;
+  switch(mode) {
+    case Mode::Jt9: return Profile::Jt9;
+    case Mode::Jt65A: return Profile::Jt65A;
+    case Mode::Jt65B: return Profile::Jt65B;
+    case Mode::Fst4: return Profile::Fst4_60;
+    case Mode::Fst4w: return Profile::Fst4w_120;
+    case Mode::Jtty: return Profile::Jtty;
+    default: return static_cast<Profile>(std::min(js8Rate, 3U));
+  }
+}
+
+ats::KeyboardFskMode keyboardMode(Mode mode) {
+  using Profile = ats::KeyboardFskMode;
+  switch(mode) {
+    case Mode::Olivia: return Profile::Olivia32_1000;
+    case Mode::Domino11: return Profile::Domino11;
+    case Mode::Domino16: return Profile::Domino16;
+    default: return Profile::Mfsk16;
+  }
+}
+
 void updateWspr(const ats::WsprStream &decoder, uint32_t workUs = 0) {
   const auto seconds = decoder.collectedSeconds();
   const auto expired = decoder.expiredStarts();
@@ -1428,6 +1469,9 @@ void decoderTask(void *) {
   PacketReception packetReception;
   std::unique_ptr<ats::FramedFskStream> framed;
   FramedReception framedReception;
+  std::unique_ptr<ats::KeyboardFskStream> keyboard;
+  std::unique_ptr<ats::Mt63Stream> mt63;
+  KeyboardReception keyboardReception;
   FtFollowUp followUp;
   std::unique_ptr<ats::DtmfDecoder> dtmf;
   std::unique_ptr<ats::RttyStream> rtty;
@@ -1466,9 +1510,14 @@ void decoderTask(void *) {
     } else if(cfg.mode == Mode::Packet1200) {
       packets = std::make_unique<ats::PacketStream>(Rate, PacketReception::report, &packetReception);
     } else if(isFramedFsk(cfg.mode)) {
-      const auto mode = cfg.mode == Mode::Js8 ? ats::FramedFskMode::Js8Normal :
-                        cfg.mode == Mode::Fst4 ? ats::FramedFskMode::Fst4_60 : ats::FramedFskMode::Fst4w_120;
-      framed = std::make_unique<ats::FramedFskStream>(mode, FramedReception::report, &framedReception, cfg.framedTone);
+      framed = std::make_unique<ats::FramedFskStream>(framedMode(cfg.mode, cfg.js8Rate), FramedReception::report,
+                                                    &framedReception, cfg.framedTone, cfg.expandJs8);
+    } else if(isKeyboardFsk(cfg.mode)) {
+      keyboard = std::make_unique<ats::KeyboardFskStream>(keyboardMode(cfg.mode), cfg.framedTone,
+                                                        KeyboardReception::report, &keyboardReception, cfg.keyboardReverse);
+    } else if(isMt63(cfg.mode)) {
+      mt63 = std::make_unique<ats::Mt63Stream>(std::max(600U, unsigned(cfg.framedTone)), cfg.mode == Mode::Mt63Long,
+                                            KeyboardReception::report, &keyboardReception);
     } else if(cfg.mode == Mode::Dtmf) {
       dtmf = std::make_unique<ats::DtmfDecoder>(Rate);
     } else if(isRtty(cfg.mode)) {
@@ -1584,6 +1633,20 @@ void decoderTask(void *) {
           framed->push({session.buffers[window.index], window.size, Rate});
           if(framed->syncing())
             reportSignal(window.generation, Signal::FramedSync, esp_timer_get_time(), 650000);
+        } else if(keyboard || mt63) {
+          if(!continuous) {
+            keyboardReception = {};
+            reportSignal(window.generation, Signal::None, 0, 0);
+          }
+          const ats::AudioView audio{session.buffers[window.index], window.size, Rate};
+          const auto receive = [&](auto &decoder) {
+            if(!continuous) decoder->reset();
+            decoder->push(audio);
+            return decoder->syncing();
+          };
+          if(keyboard ? receive(keyboard) : receive(mt63))
+            reportSignal(window.generation, Signal::FramedSync, esp_timer_get_time(), 650000);
+          keyboardReception.update(window, cfg.framedTone);
         } else if(packets) {
           if(!continuous) {
             packets->reset();
@@ -1646,6 +1709,8 @@ void decoderTask(void *) {
   hellDecoder.reset();
   packets.reset();
   framed.reset();
+  keyboard.reset();
+  mt63.reset();
   ft.reset();
   session.decoding = false;
   vTaskDelete(nullptr);
@@ -1811,7 +1876,7 @@ bool start(const Config &config) {
   takeOverflow();
   session.stamps = xQueueCreate(32, sizeof(int64_t));
   const size_t samples = windowSize(config.mode);
-  session.bufferCount = usesTimeSync(config.mode) || isFramedFsk(config.mode) ||
+  session.bufferCount = usesTimeSync(config.mode) || isStreamingDecoder(config.mode) ||
                         config.mode == Mode::Dtmf || config.mode == Mode::Packet1200 ?
                         StreamBuffers : WindowBuffers;
   bool buffersReady = true;

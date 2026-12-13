@@ -36,6 +36,8 @@ WSPR drží spektrální historii o 433 920 B v PSRAM. Jeden záznam po 565 B 
 
 Packet/APRS používá osm 40ms bloků PCM o celkové velikosti 7 680 B v PSRAM. Export posledních osmi rámců drží dalších 2 624 B v PSRAM a běží i po zastavení příjmu.
 
+Režimy JS8, JT9, JT65, FST4, FST4W a JTTY drží historii kvantovaných spekter pouze pro právě zvolený režim. Pracovní FFT a spektra jsou v PSRAM. JS8 Slow má přibližně 0,5 MB spekter. FST4W-120 omezuje spektrum na okolí zvoleného audiostředu. MFSK16, Olivia, DominoEX a MT63 ukládají do PSRAM pracovní vzorky nebo prokládané symboly. Každý z těchto režimů sdílí rozpočet 61 440 B na osm PCM bloků. Dobu zpracování na 80 MHz a rezervu PSRAM je třeba změřit na přijímači.
+
 Feld Hell používá dva 125ms PCM bloky po 3 000 B a 4 256 B pro 304 sloupců po 14 pixelech v PSRAM. BMP potřebuje nejvýše 8 512 B pro jeden souběžný snímek. Náhled drží 2 128 B. PSK250 používá stejné PCM bloky jako pomalejší PSK a nejvýše přibližně 38,5 kB pro časové fáze v jednom 2,4s okně při 12 kHz.
 
 - 320 × 170 × 2 B je 108 800 B na jeden 16bitový sprite. Upstream jej žádá v PSRAM. Skutečné režie alokátoru a počet souběžných bufferů bude nutné měřit.

@@ -5,10 +5,12 @@
 #include <cmath>
 #include <cstdint>
 #include <stdexcept>
+#ifdef ARDUINO_ARCH_ESP32
+#include <esp_heap_caps.h>
+#endif
 
 namespace ats {
 namespace keyboard_detail {
-namespace {
 
 #include "keyboard_fsk_codes.inc"
 
@@ -18,6 +20,17 @@ constexpr int symbolMax = 1115;
 constexpr int historyLength = 31;
 constexpr int traceback = 42;
 using SoftBits = std::array<float, 4>;
+
+template<typename T>
+struct Psram {
+#ifdef ARDUINO_ARCH_ESP32
+    static void* operator new(std::size_t bytes) {
+        if (auto* ptr = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)) return ptr;
+        throw std::bad_alloc();
+    }
+    static void operator delete(void* ptr) { heap_caps_free(ptr); }
+#endif
+};
 
 unsigned parity(unsigned x) {
     x ^= x >> 4;
@@ -40,6 +53,10 @@ struct MfskFec {
     std::array<Path, 64> paths{};
     unsigned position = 0, count = 0;
     unsigned pending = 1;
+    float confidence = 0;
+    unsigned valid = 0;
+    unsigned buffered = 0;
+    std::array<char, 64> staging{};
 
     int step(float first, float second) {
         std::array<Path, 64> current;
@@ -58,6 +75,8 @@ struct MfskFec {
                                            [](const Path& a, const Path& b) { return a.score < b.score; });
         const auto value = best->history;
         const auto scale = best->score;
+        const auto limit = std::abs(first) + std::abs(second);
+        confidence += .025f * ((limit > .1f ? std::max(0.f, scale) / limit : 0) - confidence);
         for (auto& path : current) path.score -= scale;
         paths = current;
         if (count < traceback) { ++count; return -1; }
@@ -121,33 +140,39 @@ struct OliviaLane {
     }
 };
 
-} // namespace
+template<typename T>
+struct Lanes : Psram<Lanes<T>> {
+    std::array<T, phases> values{};
+};
 } // namespace keyboard_detail
 
-struct KeyboardFskStream::Impl {
+struct KeyboardFskStream::Impl : keyboard_detail::Psram<KeyboardFskStream::Impl> {
     const Sink sink;
     void* const context;
     const bool mfsk, olivia;
     const int tones, symbol, width, step;
     std::array<float, keyboard_detail::tonesMax> coefficients{};
     std::array<float, 2 * keyboard_detail::symbolMax> pcm{};
-    keyboard_detail::MfskFec fec;
-    std::unique_ptr<std::array<keyboard_detail::OliviaLane, keyboard_detail::phases>> oliviaLanes;
+    std::unique_ptr<keyboard_detail::Lanes<keyboard_detail::OliviaLane>> oliviaLanes;
+    std::unique_ptr<keyboard_detail::Lanes<keyboard_detail::MfskFec>> mfskLanes;
+    int mfskLock = -1;
     unsigned code = 0, nibbles = 0, active = 0;
     int head = 0, tone = -1, last = -1, poor = 0;
     std::uint64_t cursor = 0, rows = 0, next = 0, lastEdge = 0;
     std::uint64_t oliviaOutput = 0;
 
-    Impl(KeyboardFskMode mode, float center, Sink cb, void* user) :
+    Impl(KeyboardFskMode mode, float center, Sink cb, void* user, bool reverse) :
         sink(cb), context(user), mfsk(mode == KeyboardFskMode::Mfsk16),
         olivia(mode == KeyboardFskMode::Olivia32_1000),
         tones(olivia ? 32 : mfsk ? 16 : 18), symbol(olivia ? 384 : mode == KeyboardFskMode::Domino11 ? 1115 : 768),
         width(symbol * 3 / 4), step(symbol / keyboard_detail::phases) {
         const float spacing = olivia ? 31.25f : mode == KeyboardFskMode::Domino11 ? 11025.f / 1024 : 15.625f;
-        if (olivia) oliviaLanes = std::make_unique<std::array<keyboard_detail::OliviaLane, keyboard_detail::phases>>();
+        if (olivia) oliviaLanes = std::make_unique<keyboard_detail::Lanes<keyboard_detail::OliviaLane>>();
+        if (mfsk) mfskLanes = std::make_unique<keyboard_detail::Lanes<keyboard_detail::MfskFec>>();
         constexpr float tau = 6.28318530718f;
         for (int i = 0; i < tones; ++i)
-            coefficients[i] = 2 * std::cos(tau * (center + (i - .5f * (tones - 1)) * spacing) / sampleRate);
+            coefficients[i] = 2 * std::cos(tau * (center + (i - .5f * (tones - 1)) *
+                                                 (reverse ? -spacing : spacing)) / sampleRate);
     }
 
     void oliviaSymbol(const std::array<float, keyboard_detail::tonesMax>& energy, bool signal) {
@@ -165,7 +190,7 @@ struct KeyboardFskStream::Impl {
                 soft[i] = std::clamp(std::log((highest[0] + .02f) / (highest[1] + .02f)), -5.f, 5.f);
             }
         }
-        auto& lane = (*oliviaLanes)[rows % keyboard_detail::phases];
+        auto& lane = oliviaLanes->values[rows % keyboard_detail::phases];
         lane.add(soft);
         if (oliviaOutput && rows - oliviaOutput < 62 * keyboard_detail::phases) return;
         std::array<int, 5> result{};
@@ -179,10 +204,10 @@ struct KeyboardFskStream::Impl {
         else if (value == '\r' || value == '\n') sink(context, '\n');
     }
 
-    void decode(int winner, const std::array<float, keyboard_detail::tonesMax>& energy) {
+    void mfskSymbol(const std::array<float, keyboard_detail::tonesMax>& energy, bool signal) {
         using namespace keyboard_detail;
-        if (mfsk) {
-            SoftBits soft;
+        SoftBits soft{};
+        if (signal) {
             for (unsigned i = 0; i < soft.size(); ++i) {
                 std::array<float, 2> highest{};
                 for (int bin = 0; bin < tones; ++bin) {
@@ -192,10 +217,25 @@ struct KeyboardFskStream::Impl {
                 }
                 soft[i] = std::clamp(std::log((highest[0] + .1f) / (highest[1] + .1f)), -5.f, 5.f);
             }
-            if (active >= 3) {
-                for (const int value : fec.push(soft)) emit(value);
+        }
+        const auto phase = int(rows % phases);
+        auto& lane = mfskLanes->values[phase];
+        for (const int value : lane.push(soft)) {
+            if (mfskLock == phase) emit(value);
+            if (mfskLock < 0 && ((value >= 32 && value < 127) || value == 10 || value == 13)) {
+                if (lane.buffered < lane.staging.size()) lane.staging[lane.buffered++] = char(value);
+                ++lane.valid;
             }
-        } else if (last >= 0) {
+        }
+        if (mfskLock < 0 && signal && lane.valid >= 3 && lane.confidence > .86f) {
+            mfskLock = phase;
+            for (unsigned i = 0; i < lane.buffered; ++i) emit(lane.staging[i]);
+        }
+    }
+
+    void decodeDomino(int winner) {
+        using namespace keyboard_detail;
+        if (last >= 0) {
             const auto nibble = (winner - last + tones - 2) % tones;
             if (nibble >= 0 && nibble < 8) {
                 if (nibbles && nibbles <= 3 && active >= 3)
@@ -214,7 +254,10 @@ struct KeyboardFskStream::Impl {
         tone = last = -1;
         next = lastEdge = 0;
         active = code = nibbles = 0;
-        fec = {};
+        mfskLock = -1;
+        if (mfskLanes) {
+            for (auto& lane : mfskLanes->values) lane = {};
+        }
     }
 
     void analyze() {
@@ -243,23 +286,28 @@ struct KeyboardFskStream::Impl {
             oliviaSymbol(energy, present);
             return;
         }
+        if (mfsk) {
+            if (present) poor = 0;
+            else if (++poor == 18 * keyboard_detail::phases) loseLock();
+            mfskSymbol(energy, present);
+            return;
+        }
         if (!present) {
             if (++poor >= 3 * keyboard_detail::phases && tone >= 0) loseLock();
             return;
         }
         poor = 0;
         if (winner != tone && peak > 1.15f * second) {
-            const bool realChange = tone < 0 || mfsk || std::abs(winner - tone) > 1;
+            const bool realChange = tone < 0 || std::abs(winner - tone) > 1;
             if (realChange && (!lastEdge || rows - lastEdge >= 4)) {
                 tone = winner;
                 lastEdge = rows;
-                const auto requested = rows + (active ? 3 : 1);
-                if (!mfsk || !next || (next + 2 >= requested && requested + 2 >= next)) next = requested;
+                next = rows + (active ? 3 : 1);
                 active = std::min(active + 1, 4U);
             }
         }
         if (next && rows >= next) {
-            decode(winner, energy);
+            decodeDomino(winner);
             next += keyboard_detail::phases;
         }
     }
@@ -271,9 +319,9 @@ struct KeyboardFskStream::Impl {
     }
 };
 
-KeyboardFskStream::KeyboardFskStream(KeyboardFskMode mode, float centerHz, Sink sink, void* context) {
+KeyboardFskStream::KeyboardFskStream(KeyboardFskMode mode, float centerHz, Sink sink, void* context, bool reverse) {
     if (!sink || !(centerHz >= 250 && centerHz <= 4800)) throw std::invalid_argument("invalid keyboard FSK settings");
-    impl_ = std::make_unique<Impl>(mode, centerHz, sink, context);
+    impl_ = std::make_unique<Impl>(mode, centerHz, sink, context, reverse);
 }
 
 KeyboardFskStream::~KeyboardFskStream() = default;
@@ -289,11 +337,14 @@ void KeyboardFskStream::reset() {
     impl_->head = impl_->poor = 0;
     impl_->cursor = impl_->rows = 0;
     impl_->oliviaOutput = 0;
-    if (impl_->oliviaLanes) *impl_->oliviaLanes = {};
+    if (impl_->oliviaLanes) {
+        for (auto& lane : impl_->oliviaLanes->values) lane = {};
+    }
 }
 
 bool KeyboardFskStream::syncing() const {
     if (impl_->olivia) return impl_->oliviaOutput && impl_->rows - impl_->oliviaOutput < keyboard_detail::phases * 70;
+    if (impl_->mfsk) return impl_->mfskLock >= 0 && impl_->poor < 8 * keyboard_detail::phases;
     return impl_->active >= 3 && impl_->poor < 8;
 }
 

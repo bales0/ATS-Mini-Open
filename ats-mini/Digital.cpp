@@ -34,7 +34,11 @@ constexpr int FaxRepairField = 25;
 constexpr int DwdShiftField = 26;
 constexpr int HellToneField = 27;
 constexpr int FramedToneField = 28;
-constexpr int LastField = FramedToneField;
+constexpr int Js8RateField = 29;
+constexpr int KeyboardPolarityField = 30;
+constexpr int Js8CompressionField = 31;
+constexpr int LastField = Js8CompressionField;
+constexpr const char *js8Rates[] = {"Normal", "Slow", "Fast", "JS8 40"};
 constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
 constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 12, 44, 40, 60, 56, 95, 96, 94};
 constexpr int ChartX = 8;
@@ -63,9 +67,19 @@ const char *modeName(Mode mode) {
     case Mode::Wspr: return "WSPR";
     case Mode::FeldHell: return "Feld Hell";
     case Mode::Packet1200: return "Packet/APRS";
-    case Mode::Js8: return "JS8 Normal";
+    case Mode::Js8: return "JS8";
+    case Mode::Jt9: return "JT9A";
+    case Mode::Jt65A: return "JT65A";
+    case Mode::Jt65B: return "JT65B";
     case Mode::Fst4: return "FST4-60";
     case Mode::Fst4w: return "FST4W-120";
+    case Mode::Mfsk16: return "MFSK16";
+    case Mode::Olivia: return "Olivia 32/1000";
+    case Mode::Domino11: return "DominoEX 11";
+    case Mode::Domino16: return "DominoEX 16";
+    case Mode::Mt63Short: return "MT63-1000S";
+    case Mode::Mt63Long: return "MT63-1000L";
+    case Mode::Jtty: return "JTTY 3.2 RC1";
     case Mode::Back: return tr("Back", "Zpet");
   }
   return "";
@@ -145,7 +159,10 @@ const char *fieldName(int index) {
     case FaxRepairField: return tr("WEFAX row repair", "WEFAX oprava radku");
     case DwdShiftField: return tr("DWD shift", "DWD zdvih");
     case HellToneField: return tr("Feld Hell tone", "Ton Feld Hell");
-    case FramedToneField: return tr("FST audio center", "Audio stred FST");
+    case FramedToneField: return tr("Receive audio center", "Audio stred prijmu");
+    case Js8RateField: return tr("JS8 speed", "Rychlost JS8");
+    case KeyboardPolarityField: return tr("MFSK polarity", "Polarita MFSK");
+    case Js8CompressionField: return tr("Compressed JS8", "Komprimovane JS8");
   }
   return "";
 }
@@ -195,6 +212,11 @@ void fieldValue(int index, char *out, size_t size) {
     case DwdShiftField: snprintf(out, size, "%u Hz", settings.dwdShift); break;
     case HellToneField: snprintf(out, size, "%u Hz", settings.hellTone); break;
     case FramedToneField: snprintf(out, size, "%u Hz", settings.framedTone); break;
+    case Js8RateField: snprintf(out, size, "%s", js8Rates[settings.js8Rate]); break;
+    case KeyboardPolarityField: snprintf(out, size, "%s", settings.keyboardReverse ?
+                                        tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
+    case Js8CompressionField: snprintf(out, size, "%s", settings.expandJs8 ?
+                                       tr("Decoded text", "Dekodovany text") : tr("Frame code", "Kod ramce")); break;
   }
 }
 
@@ -259,7 +281,12 @@ void adjust(int amount) {
     case FaxRepairField: settings.faxRepair = !settings.faxRepair; break;
     case DwdShiftField: settings.dwdShift = settings.dwdShift == 450 ? 85 : 450; break;
     case HellToneField: settings.hellTone = std::clamp(settings.hellTone + 10 * amount, 300, 2900); break;
-    case FramedToneField: settings.framedTone = std::clamp(settings.framedTone + 10 * amount, 300, 2700); break;
+    case FramedToneField:
+      settings.framedTone = std::clamp(settings.framedTone + amount, digital::isMt63(settings.mode) ? 600 : 300, 2700);
+      break;
+    case Js8RateField: settings.js8Rate = std::clamp(settings.js8Rate + amount, 0, 3); break;
+    case KeyboardPolarityField: settings.keyboardReverse = !settings.keyboardReverse; break;
+    case Js8CompressionField: settings.expandJs8 = !settings.expandJs8; break;
   }
 }
 
@@ -301,7 +328,7 @@ void drawResults(const digital::Snapshot &data) {
     }
   } else if(data.mode == Mode::Packet1200) {
     snprintf(meta, sizeof(meta), "%s", tr("AX.25 FCS OK   /packets.tsv", "AX.25 FCS OK   /packets.tsv"));
-  } else if(digital::isFramedFsk(data.mode)) {
+  } else if(digital::isStreamingDecoder(data.mode)) {
     snprintf(meta, sizeof(meta), "%s  %.1f Hz", modeName(data.mode), active.hz);
   } else if(data.mode == Mode::Dtmf) {
     snprintf(meta, sizeof(meta), "%s", tr("Detected keys", "Rozpoznane klavesy"));
@@ -431,7 +458,7 @@ void openSetup() {
   setupMenu = true;
   editing = false;
   option = digital::usesTimeSync(settings.mode) ? TimeSyncField :
-           settings.mode == Mode::Fst4 || settings.mode == Mode::Fst4w ? FramedToneField :
+           settings.mode == Mode::Js8 ? Js8RateField : digital::isTunedDecoder(settings.mode) ? FramedToneField :
            settings.mode == Mode::FeldHell ? HellToneField :
            settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? 16 : 0;
 }

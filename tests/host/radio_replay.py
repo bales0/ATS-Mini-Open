@@ -574,14 +574,58 @@ def run_packet():
     print(f"Packet/APRS: {len(cases)} cases match across five block lengths")
 
 
+def run_r7(reference):
+    phrase = "HELLO WORLD DE ATS MINI"
+    fixtures = [
+        *((mode, f"{mode}-known.wav", 1500, ("HELLO WORLD",)) for mode in ("js8", "js8-slow", "js8-fast", "js8-40")),
+        ("jt9", "jt9-guide.wav", 1500, ("G0XYZ K1ABC FN42",)),
+        ("jt9", "jt9-130418.wav", 1500, ("K1JT N5KDV EM41", "G7CNF N4HFA EL89", "JA1KAU PD0JAC -23")),
+        ("jt65a", "jt65-guide-12k.wav", 1500, ("G0XYZ K1ABC FN42",)),
+        ("jt65a", "jt65-reference-12k.wav", 1500, ("HELLO WORLD",)),
+        ("jt65b", "jt65b-guide-12k.wav", 1500, ("G0XYZ K1ABC FN42",)),
+        ("fst4", "fst4-210115.wav", 1500, ("CQ K9KFR EN71",)),
+        ("fst4w", "fst4w-reference.wav", 1500, ("K1ABC FN42 30",)),
+        ("mfsk16", "mfsk16-reference.wav", 1500, (phrase,)),
+        ("olivia", "bartg-olivia-12k.wav", 1697, ("LUCK QSO NUMBER",)),
+        ("domino11", "bartg-dominoex-12k.wav", 1626, ("CQ CQ CQ DE...GU0SUP",)),
+        ("domino16", "domino16-reference.wav", 1500, (phrase,)),
+        ("mt63-1000s", "bartg-mt63-12k.wav", 1006, ("64 BPSK tones, 10 baud", "CQ CQ CQ de EA2BAJ")),
+        ("mt63-1000l", "mt63-long-reference.wav", 1000, (phrase,)),
+        ("jtty", "260807_134110.wav", 1500, ("RAN A", "GHT O", "ECODE", "S!")),
+    ]
+    report = []
+    for mode, name, center, expected in fixtures:
+        fixture = reference / name
+        rate, samples = wav(fixture)
+        outputs = []
+        for block in (383, 1500, 3840):
+            result, _ = decode(REPLAY, ["replay", block, "-", "normal", mode, rate, center], samples)
+            if result.returncode:
+                raise SystemExit(result.stderr.decode(errors="replace"))
+            outputs.append(result.stdout.decode("ascii"))
+        if outputs[0] != outputs[1] or outputs[0] != outputs[2]:
+            raise SystemExit(f"R7 block length changed the result for {mode} on {name}")
+        if any(text not in outputs[0] for text in expected):
+            raise SystemExit(f"R7 expected text missing for {mode} on {name}: {outputs[0]}")
+        silent, _ = decode(REPLAY, ["replay", 3840, "-", "normal", mode, rate, center], bytes(len(samples)))
+        if silent.returncode or silent.stdout.rstrip().count(b"\n") or (
+                silent.stdout and not silent.stdout.startswith(b"epoch\t")):
+            raise SystemExit(f"R7 silence produced a result for {mode}")
+        report.append({"mode": mode, "fixture": name, "sha256": digest(fixture), "center_hz": center,
+                       "expected": expected, "output": outputs[0]})
+    (OUT / "r7-results.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(f"R7: {len(report)} reference replays match across three block lengths")
+
+
 def main():
     global BASELINE, REPLAY, OUT, SLOT_SSTV_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoder", required=True, type=pathlib.Path, help="path to ats-ft8-pcm from CMake")
     parser.add_argument("--slot-decoder", type=pathlib.Path, help="optional older binary for one-shot reference trials")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory for reports and rasters")
-    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet"),
+    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7"),
                         default="all")
+    parser.add_argument("--r7-reference", type=pathlib.Path, help="directory with prepared R7 reference WAV files")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="FFmpeg path for native-rate audio fixtures")
     args = parser.parse_args()
     BASELINE = (args.slot_decoder or args.decoder).resolve(strict=True)
@@ -593,6 +637,8 @@ def main():
     needs_ffmpeg = args.suite in ("all", "audio", "supplemental", "r7a")
     if not args.ffmpeg and needs_ffmpeg:
         parser.error("provide FFmpeg to run the audio or supplemental suites")
+    if args.suite == "r7" and not args.r7_reference:
+        parser.error("--suite r7 requires --r7-reference")
     OUT.mkdir(parents=True, exist_ok=True)
     metadata = {"decoder_sha256": digest(REPLAY), "slot_decoder_sha256": digest(BASELINE), "suite": args.suite}
     if needs_ffmpeg:
@@ -615,6 +661,8 @@ def main():
         run_r7a(args.ffmpeg)
     if args.suite in ("all", "packet"):
         run_packet()
+    if args.suite in ("all", "r7") and args.r7_reference:
+        run_r7(args.r7_reference.resolve(strict=True))
 
 
 if __name__ == "__main__":

@@ -56,7 +56,8 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
 | PSK250 | `verified` hostitelský DSP, `implemented-unverified` na zařízení, P1 | BPSK při 250 Bd, Varicode, korekce nosné a výstup TSV. | Obě s ADC1_MOD |
 | Feld Hell | `verified` rastr na WAV, `implemented-unverified` na zařízení, P1 | Průběžný dvojitý rastr, indikace časování a export BMP. | Obě s ADC1_MOD |
-| Pokročilé audio DSP, JT/JS8/FST4, MFSK/Olivia, JTTY | `planned`, P2 | Kandidáti dle protokolu, licence, měření CPU a paměti. | Obě podmíněně |
+| JS8, JT9A, JT65A/B, FST4-60 a FST4W-120 | `implemented-unverified` na zařízení, P2 | Synchronizace a nativní příjem ve zvoleném profilu. JS8 přepíná čitelný text a kód komprimovaných rámců. | Obě s ADC1_MOD |
+| MFSK16, Olivia 32/1000, DominoEX 11/16, MT63-1000S/L a JTTY 3.2 RC1 | `implemented-unverified` na zařízení, P2 | Příjem textu a indikace synchronizace. [Rozsah profilů](AUDIO_ADC.md#další-digitální-režimy) | Obě s ADC1_MOD |
 | Diagnostika internetového streamu | `verified` hostitelský MP3 a PCM, `implemented-unverified` na zařízení | HTTP(S), tři uložené stanice a test MP3 až po PCM. [Local FM](LOCAL_FM.md) | Obě univerzální sestavení |
 | Local FM přes Si4732 | `implemented-unverified` | Laboratorní přehrání MP3. Ověřit modulaci, emise, stabilitu DMA a obnovu na V4/V4B. | Laboratorní sestavení N8R2 a N16R8 |
 | Bluetooth Classic/A2DP, IPTV, IP kamera a povinný dualboot | `unsupported` v aktuálním rozsahu | ESP32‑S3 podporuje BLE. Ostatní položky jsou mimo cíl první verze. | — |
@@ -81,8 +82,7 @@ U všech implementovaných režimů níže je zdroj `implemented-unverified` pro
 
 | Režim | Rozsah pro příští ověření |
 | --- | --- |
-| MFSK/Olivia, DominoEX, MT63 | `planned`. Každý režim potřebuje vlastní synchronizaci, referenční modulátor a měření chyb při rušení. |
-| JS8, JT65/JT9, FST4/FST4W, JTTY a rychlejší PSK | `planned`. Nejprve ověřit konkrétní variantu rámce, dostupný referenční WAV a vlastní kódování; společný frontend může sdílet PCM. |
+| Další rychlosti a typy rámců | `planned`. Další periody FST4/FST4W, další varianty MFSK, Olivia, DominoEX a MT63, pokročilé typy zpráv JT65/FST4W/JTTY a rychlejší PSK. |
 
 ## Funkční reference
 

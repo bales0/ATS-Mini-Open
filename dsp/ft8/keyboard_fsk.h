@@ -13,7 +13,7 @@ public:
     static constexpr int sampleRate = 12000;
     using Sink = void (*)(void*, char);
 
-    KeyboardFskStream(KeyboardFskMode mode, float centerHz, Sink sink, void* context);
+    KeyboardFskStream(KeyboardFskMode mode, float centerHz, Sink sink, void* context, bool reverse = false);
     ~KeyboardFskStream();
     void push(AudioView audio);
     void reset();

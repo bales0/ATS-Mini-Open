@@ -35,6 +35,8 @@ Před přenosem prošly oba běžné i oba laboratorní profily PlatformIO. Ardu
 | `local-fm-lab-n16r8` | 3 096 608 B | 49 120 B | 78 408 B | `fae91b00cd2723c247f9282a5ba0cd3e316e824b3190d0b1688b0b7a92e4c34b` |
 | STOCK `esp32s3-ospi` | 1 830 576 B | 1 315 152 B | 63 120 B | `812005c8fec54b457f231ce8b1509a824abf20edfc86ad48cc349ae6f4d46b13` |
 
+Po začlenění R8 a změn dekodérů do `main` prošel z kořene projektu příkaz `pio run --jobs 8`. Obraz N8R2 má 3 070 560 B a obraz N16R8 má 3 072 832 B. Ověřeny byly kontrolní součty, varianty paměti a obě 3MiB OTA pozice. Protokol a SHA-256 jsou v `build/r8-pcm/platformio-main.log` a `build/r8-pcm/main-firmware-images.json`.
+
 ## Etapa A zadání AUTO DEEP
 
 Výchozí revize `9f2cb2d6838d61c947025fcfe83e0f5d869a9b16`. Rozšířený host CLI používá stejné DSP jako firmware a umí zadat délku PCM bloku i hranici epochy. Běh na PC neověřuje FreeRTOS, ADC ani chování při souběhu s Wi-Fi. V korpusu `tests/fixtures/radio` bylo 789 WAV. Všech 724 rozbalených WAV ze sad FT souhlasilo s archivy. Vlastní ADC záznam měl 178 200 vzorků při 12 kHz a CRC32 `4f166fd6`. [Přehrání na PC](docs/open/DSP_REFERENCE.md#průběžné-přehrání)
@@ -92,6 +94,49 @@ Základ je `c5b13ceebdfd5532c24777c9e433f5f6fdfce9b5`. Digitální panel rozsví
 - `implemented-unverified` na přijímači. Ověřit odezvu indikace na slabé a rušené signály, zatížení FT fronty, rozměry a barvy BMP, úsporný režim PD a přerušený WEFAX na obou variantách. Nativní WSPR a další plánované režimy zůstávají otevřené. [Matice funkcí](docs/open/FEATURE_MATRIX.md#zbývající-dekodéry)
 
 Lokální protokoly, ověřené obrazy, rastry a diff jsou v ignorované složce `build/digital-signal-c5b13ce/`.
+
+## Nastavení komprimovaných zpráv JS8
+
+- `verified` na PC. Výchozí volba **Dekódovaný text** rozbalí starší slovníkově komprimovaný rámec i nový datový rámec bez aplikační hlavičky. **Kód rámce** ponechá původní řetězec a příznaky. Na dvou referenčních WAV se obě varianty zobrazily přesně při blocích 383 a 3 840 vzorků. Neúplný obsah se zobrazí jako kód rámce.
+- `verified` všech 262 144 indexů proti původní mapě JSC. Zkomprimovaná data zabírají 914 405 B před započtením indexu, tabulek a zarovnání. Slovník je z revize `657a6eceb7af9aca816d1350aac12a473fbf0343` vydané pod MIT. Údržbový generátor slouží pouze k reprodukci kontrolovaného souboru se slovníkem. [Referenční JSC](https://github.com/js8call/jsc/tree/657a6eceb7af9aca816d1350aac12a473fbf0343)
+- `verified` celé přehrání host korpusu na rozbalených WAV. Dvanáct výstupních protokolů souhlasí s R7 bez započtení času běhu. Nastavení na přijímači je `implemented-unverified`.
+
+| Profil | Aplikační obraz | Rezerva v 3MiB OTA slotu | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 3 001 344 B | 144 384 B | 77 228 B | `e331b609b9506d78d67880245a3aa0359463f946558506c99096fd92b66d2b67` |
+| `universal-n16r8` | 3 003 600 B | 142 128 B | 77 608 B | `e16262e3b5af373f958a695806330200b3e33cd2373f88aee7af657cad7ec2f6` |
+| STOCK `esp32s3-ospi` | 1 830 576 B | 1 315 152 B | 63 120 B | `d24f5e3178975d339aafccf3db2fcb0c7eb82a01537fe3efaffb7c85644f6d37` |
+
+Obrazy, protokoly a obnovovací diff jsou v `build/js8-text/`. Sestavení používá stávající profily `pio run --jobs 8` a `arduino-cli compile --jobs 8 --warnings all ats-mini`. Hardware `NOT RUN`.
+
+## R7c–R7h Příjem dalších digitálních režimů
+
+Záloha rozpracované etapy je `4e3a0770` nad původním stavem `a6e0bce9`. Upstream `esp32-si4732/ats-mini` má nadále pin `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Příjem používá 12kHz PCM ze stávající cesty ADC1_MOD na V4/V4B. DSP, validace rámců, indikace synchronizace a webový export jsou součástí programu.
+
+| Skupina | Ověření na PC | Rozsah |
+| --- | --- | --- |
+| R7c JS8 | `verified` čtyři rychlosti. Nezávisle sestavený signál se zprávou `HELLO WORLD` prošel v režimech Normal, Slow, Fast i JS8 40. | Čitelný Huffman text, základní adresované a složené rámce. Slovníkové rámce pokrývá doplněk výše. JS8 60 je `planned`. [Referenční JS8Call](https://js8call.com/downloads/JS8Call_User_Guide.pdf) |
+| R7d JT9 a JT65 | `verified` JT9 přečetl přesný text tří zpráv z `130418_1742.wav`, které potvrdil samostatný WSJT-X. JT65A/B přečetly předlohu z dokumentace WSJT-X. Reed–Solomon opravil pět poškozených symbolů v syntetickém JT65A. | JT9A a JT65A/B se standardním textem a volným textem. Další varianty a složené značky jsou `planned`. [Referenční vektory WSJT-X](https://wsjtx.github.io/wsjtx/guide-full.html) |
+| R7e FST4 a FST4W | `verified` FST4-60 z WAV `210115_0058.wav` přečetl `CQ K9KFR EN71`. FST4W-120 přečetl syntetický `K1ABC FN42 30` s referenčním kódováním. | Zvolené periody 60 a 120 sekund. FST4W zobrazuje běžné zprávy se značkou, lokátorem a výkonem. [Referenční WAV](https://github.com/WSJTX/wsjtx/blob/v3.0.2/samples/FST4%2BFST4W/210115_0058.wav) |
+| R7f MFSK a Olivia | `verified` syntetický MFSK16 s přesným textem a veřejná ukázka Olivia s úsekem `LUCK QSO NUMBER`. MFSK16 z krátkého BARTG klipu nemá potvrzený přepis. | MFSK16 s konvoluční korekcí, Olivia 32/1000 s Walshovým kódem a volba polarity. [Olivia](https://www.arrl.org/olivia) · [Ukázky BARTG](https://bartg.org.uk/mode-samples/) |
+| R7g DominoEX a MT63 | `verified` DominoEX 11 a MT63-1000S přečetly část veřejných WAV. DominoEX 16 a MT63-1000L přečetly známý text ze syntetických WAV. Syntetický MT63-1000L měl na začátku nadbytečné znaky `@`. | DominoEX 11 a 16 používají základní Varicode bez volitelného FEC. MT63 podporuje 1 kHz s krátkým nebo dlouhým prokládáním. [DominoEX](https://www.qsl.net/z/zl1bpu/MFSK/Technical.htm) · [MT63](https://www.arrl.org/mt-63) |
+| R7h JTTY | `verified` osm platných rámců z veřejného vzorku `260807_134110.wav`. Výsledek poskytuje čitelnou část testovacího textu. | Rámcování WSJT-X 3.2.0-rc1, TEXT5, základní volací a výměnné rámce. Zbývající typy výměn a kompatibilita s novějšími revizemi jsou `planned`. [Protokol JTTY RC1](https://github.com/WSJTX/wsjtx/blob/v3.2.0-rc1/lib/jtty/jtty_design.md) |
+
+Osmnáct přehrání R7 dalo stejné výsledky po 383, 1 500 a 3 840 vzorcích a kontrolní ticho nedalo zprávu. Přehrání lze zopakovat pomocí `tests/host/radio_replay.py --suite r7 --r7-reference build/r7-a6e0bce9/reference` s běžnými argumenty `--decoder` a `--out`.
+
+Ve 320ms blocích se první indikace JS8 objevila v čase 2,56 s a první zpráva v čase 14,40 s. V ukázce JTTY přišla indikace v čase 3,84 s a první výsledek v čase 5,12 s. Ve třech 120s úsecích bílého šumu se u JS8 Normal ani u JTTY indikace neobjevila. Shoda s R7b pokrývá 1 456 FT průchodů, 1 448 AUTO DEEP průchodů, 109 přehrání ostatních režimů a samostatné zkoušky WSPR, Feld Hell, PSK250 a Packet/APRS. Prošly čtyři parserové testy, dva host testy audio FFT a manifest se 789 rozbalenými WAV.
+
+Po umělé mezeře se správná zpráva načetla v nové epoše u JS8, JT9, JT65A, FST4 a FST4W. První verze indikace JTTY měla jeden falešný záchyt synchronizace v šumu. Po zpřesnění prahu prošly všechny tři šumové zkoušky bez záchytu synchronizace a bez dekódované zprávy.
+
+`verified` standardní kompilace `pio run --jobs 8` obou univerzálních profilů a závěrečné sestavení N8R2 se stejnou revizí DSP. Prošel také `arduino-cli compile --jobs 8 --warnings all ats-mini` pro STOCK. Ověřeny hlavičky ESP32‑S3, interní kontrolní součty, rozložení obrazů a generace OTA 130 u univerzálních profilů a 1 u STOCK.
+
+| Profil | Program | Aplikační obraz | Statická RAM | SHA-256 aplikace |
+| --- | ---: | ---: | ---: | --- |
+| `universal-n8r2` | 1 978 347 B | 2 028 160 B | 77 228 B | `5d35026b40f8875164ca29a8deb297a29e5b7e1876b452250dda664248e3d3d8` |
+| `universal-n16r8` | 1 980 587 B | 2 030 400 B | 77 608 B | `31fab9df4b6997ac56712d7610fa641cd8006d44c289d765fca0fa1b3feac27b` |
+| STOCK `esp32s3-ospi` | 1 830 319 B | 1 830 576 B | 63 120 B | `d24f5e3178975d339aafccf3db2fcb0c7eb82a01537fe3efaffb7c85644f6d37` |
+
+Měření, sestavené obrazy a obnovovací diff jsou v `build/r7-a6e0bce9/`. Na zařízení jsou režimy ve stavu `implemented-unverified`. Čas dekódování, špičku využití paměti, odezvu displeje, citlivost a souběh s Wi-Fi je třeba změřit na obou variantách. Hardware `NOT RUN`. [Plán zkoušek](docs/open/TEST_PLAN.md)
 
 ## R7b Packet/APRS 1200
 
