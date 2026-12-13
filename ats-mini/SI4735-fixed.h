@@ -59,6 +59,31 @@ class SI4735_fixed: public SI4735
     }
 
   public:
+#ifdef ATS_LOCAL_FM_DIAG
+    struct FmDiagnosticReply {
+      uint8_t error = 0, count = 0;
+      uint8_t bytes[8]{};
+    };
+
+    FmDiagnosticReply diagnosticFmStatus(uint8_t command)
+    {
+      FmDiagnosticReply result;
+      Wire.beginTransmission(deviceAddress);
+      Wire.write(command);
+      Wire.write(uint8_t(0)); // Preserve interrupts and do not cancel tuning.
+      result.error = Wire.endTransmission();
+      if(result.error) return result;
+      for(unsigned attempt = 0; attempt < 3; ++attempt)
+      {
+        result.count = Wire.requestFrom(static_cast<uint8_t>(deviceAddress), uint8_t(sizeof(result.bytes)));
+        for(unsigned i = 0; i < result.count; ++i) result.bytes[i] = Wire.read();
+        if(result.count != sizeof(result.bytes) || (result.bytes[0] & 0x80)) break;
+        delayMicroseconds(150);
+      }
+      return result;
+    }
+#endif
+
     uint16_t readTunedFrequency()
     {
       getStatus(0, 0);

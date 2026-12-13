@@ -34,6 +34,9 @@ LabAudioStatus labAudioStatus();
 bool ownsRadio();
 void tickLab();
 bool stopForPower();
+#ifdef ATS_LOCAL_FM_DIAG
+void noteLabPreferenceWrite();
+#endif
 #endif
 
 } // namespace internetRadio

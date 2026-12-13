@@ -200,6 +200,9 @@ bool prefsLoadMemory(uint8_t idx, bool openPrefs)
 
 void prefsSave(uint32_t items)
 {
+#ifdef ATS_LOCAL_FM_DIAG
+  internetRadio::noteLabPreferenceWrite();
+#endif
   if(items & SAVE_SETTINGS)
   {
     // Will be saving to settings

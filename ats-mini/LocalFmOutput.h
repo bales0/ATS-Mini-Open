@@ -26,6 +26,10 @@ public:
   bool done() const { return done_.load(); }
   std::uint32_t played() const { return played_.load(); }
   bool backlightReady() const { return backlightReady_.load(); }
+#ifdef ATS_LOCAL_FM_DIAG
+  static void resetDiagnostics();
+  static void printDiagnostics(unsigned session);
+#endif
 
 private:
   static void task(void* arg);
