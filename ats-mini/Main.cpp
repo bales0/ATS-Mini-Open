@@ -729,7 +729,7 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
     {
 #ifdef ATS_UNIVERSAL
       case CMD_STREAM_DIAG:
-        changed = rotateInternetRadioDuration(enc);
+        changed = rotateInternetRadioHeld(enc);
         break;
 #endif
 #ifdef ATS_ADC1_MOD

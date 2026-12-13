@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "Digital.h"
 #include "InternetRadio.h"
+#include "LocalFmOutput.h"
 #include "Themes.h"
 #include "Utils.h"
 #include "Draw.h"
@@ -1491,7 +1492,7 @@ static bool labArmed()
 bool internetRadioPhysical(bool shortPress)
 {
   if(currentCmd != CMD_STREAM_DIAG || sleepOn()) return false;
-  if(shortPress && !internetRadio::busy()) {
+  if(shortPress && !internetRadio::busy() && !internetRadio::ownsRadio()) {
     if(labArmed()) {
       internetLabArmed = false;
       return false;
@@ -1512,12 +1513,29 @@ bool internetRadioPhysical(bool shortPress)
 void internetRadioDisarm() { internetLabArmed = false; }
 #endif
 
-bool rotateInternetRadioDuration(int16_t enc)
+bool rotateInternetRadioHeld(int16_t enc)
 {
-#ifdef ATS_LOCAL_FM_LAB
-  if(labArmed()) return false;
-#endif
   if(internetRadio::busy()) return false;
+#ifdef ATS_LOCAL_FM_LAB
+  if(labArmed())
+  {
+    if(currentMode != FM) return false;
+    using ats::localfm::FmOutput;
+    constexpr int lastChannel = (FmOutput::maximumHz - FmOutput::minimumHz) / FmOutput::stepHz;
+    const int direction = scrollDirection * enc;
+    int channel = direction > 0 ? 0 : lastChannel;
+    if(currentFrequency >= FmOutput::minimumHz && currentFrequency <= FmOutput::maximumHz)
+    {
+      const auto offset = currentFrequency - FmOutput::minimumHz;
+      const int currentChannel = offset / FmOutput::stepHz;
+      const int rounding = direction < 0 && offset % FmOutput::stepHz ? 1 : 0;
+      channel = wrap_range(currentChannel + rounding, direction, 0, lastChannel);
+    }
+    if(!updateFrequency(FmOutput::minimumHz + channel * FmOutput::stepHz, false)) return false;
+    internetLabArmedAt = millis();
+    return true;
+  }
+#endif
   internetTestDuration = wrap_range(internetTestDuration, scrollDirection * enc, 0,
                                     ITEM_COUNT(internetTestSeconds) - 1);
   return true;
@@ -1873,8 +1891,8 @@ static void drawStreamDiagnostic(int x, int y)
   char line[24];
 #ifdef ATS_LOCAL_FM_LAB
   const bool lab = labArmed() || internetRadio::ownsRadio();
-  if(lab && internetRadio::ownsRadio()) {
-    const auto khz = internetRadio::labChannel() / 1000;
+  if(lab && currentMode == FM) {
+    const auto khz = (internetRadio::ownsRadio() ? internetRadio::labChannel() : currentFrequency) / 1000;
     snprintf(line, sizeof(line), "LAB %lu.%lu MHz", static_cast<unsigned long>(khz / 1000),
              static_cast<unsigned long>((khz % 1000) / 100));
   }
@@ -1888,15 +1906,22 @@ static void drawStreamDiagnostic(int x, int y)
              seconds < 60 ? "s" : "min");
   }
   drawMenuText(line, center, y + 27, FONT_DEFAULT);
+#ifdef ATS_LOCAL_FM_LAB
+  if(labArmed()) drawMenuText(currentMode == FM ? (czech ? "Stisk+otoc: FM" : "Hold+turn: FM")
+                                             : (czech ? "Prepnete do FM" : "Switch to FM"),
+                             center, y + 49, FONT_DEFAULT);
+  else
+#endif
   drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
+#ifdef ATS_LOCAL_FM_LAB
+  if(labArmed() && internetLabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
+  else if(labArmed()) snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
+                               static_cast<unsigned>(internetStation + 1));
+  else
+#endif
   if(auto rate = internetRadio::bitrate())
     snprintf(line, sizeof(line), "%lu s / %u kbps", static_cast<unsigned long>(internetRadio::secondsDecoded()), rate);
   else if(auto status = internetRadio::httpStatus(); status > 0) snprintf(line, sizeof(line), "HTTP %d", status);
-#ifdef ATS_LOCAL_FM_LAB
-  else if(labArmed() && internetLabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
-  else if(labArmed()) snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
-                               static_cast<unsigned>(internetStation + 1));
-#endif
   else snprintf(line, sizeof(line), "/internet-radio");
   drawMenuText(line, center, y + 68, FONT_DEFAULT);
   if(internetRadio::busy()) internetRadio::copyStationName(line, 19);

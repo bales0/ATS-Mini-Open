@@ -43,7 +43,7 @@ Remove-Item Env:PLATFORMIO_BUILD_FLAGS
 
 U modulu N16R8 použijte `universal-n16r8`.
 
-Po samostatném schválení zkoušky a přípravě pracoviště využije firmware aktuální ručně naladěný volný FM kanál. Laboratorní ovladač používá rozsah 87,5–99,9 MHz na rastru 200 kHz. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
+Po samostatném schválení zkoušky a přípravě pracoviště přepněte přijímač do FM. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Panel ukáže aktuální frekvenci. Stiskem a otočením nalaďte volný kanál v rozsahu 87,5–99,9 MHz na rastru 200 kHz. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením bez stisku lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
 
 ## Diagnostika internetového streamu
 

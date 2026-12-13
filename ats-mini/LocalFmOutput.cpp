@@ -107,7 +107,7 @@ struct Channel {
 
 bool FmOutput::supports(std::uint32_t hz)
 {
-  return hz >= 87500000 && hz <= 99900000 && (hz - 87500000) % 200000 == 0;
+  return hz >= minimumHz && hz <= maximumHz && (hz - minimumHz) % stepHz == 0;
 }
 
 bool FmOutput::start(std::uint32_t hz)

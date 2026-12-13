@@ -12,6 +12,9 @@ namespace ats::localfm {
 class FmOutput {
 public:
   enum class Result { Idle, Buffering, Ready, Playing, Finished, Stopped, Underrun, HardwareError };
+  static constexpr std::uint32_t minimumHz = 87500000;
+  static constexpr std::uint32_t maximumHz = 99900000;
+  static constexpr std::uint32_t stepHz = 200000;
   static bool supports(std::uint32_t hz);
   bool start(std::uint32_t hz);
   std::size_t push(const std::int16_t* samples, std::size_t frames);

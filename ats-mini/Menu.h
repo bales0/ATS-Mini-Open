@@ -179,7 +179,7 @@ void doRDSMode(int16_t enc);
 void doBandwidth(int16_t enc);
 void doVolume(int16_t enc);
 #ifdef ATS_UNIVERSAL
-bool rotateInternetRadioDuration(int16_t enc);
+bool rotateInternetRadioHeld(int16_t enc);
 #endif
 #ifdef ATS_LOCAL_FM_LAB
 bool internetRadioPhysical(bool shortPress);
