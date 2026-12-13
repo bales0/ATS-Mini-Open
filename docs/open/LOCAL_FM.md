@@ -29,15 +29,19 @@ Veřejný strom referenční revize Extended Edition obsahuje README a snímky o
 
 Laboratorní ovladač používá pro 40 MHz dva 32bitové sloty při 625 kHz, osm DMA bloků po 4 000 B a frontu 32 KiB PCM v PSRAM. Datový proud spotřebuje 1,25 milionu slov za sekundu. Při CPU 80 MHz připadá teoreticky 64 cyklů na slovo před započtením Wi-Fi, dekódování, obsluhy DMA a výpadků cache. DMA maže odvysílané bloky. Při výpadku fronty nebo chybě běh končí a další pokus vyžaduje ruční volbu. [Hodiny a DMA v ESP-IDF](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/peripherals/i2s.html#i2s-clock)
 
-## Laboratorní profil
+## Laboratorní ovladač
 
-Ve VS Code jsou v PlatformIO k dispozici `local-fm-lab-n8r2` a `local-fm-lab-n16r8`. Ve standardních univerzálních profilech je k dispozici PCM diagnostika.
+PlatformIO nabízí dva univerzální profily s PCM diagnostikou. Zdroj laboratorního ovladače je podmíněný příznakem `ATS_LOCAL_FM_LAB` pro samostatně schválenou hardwarovou zkoušku.
 
 Po samostatném schválení zkoušky a přípravě pracoviště využije firmware aktuální ručně naladěný volný FM kanál. Laboratorní ovladač používá rozsah 87,5–99,9 MHz na rastru 200 kHz. Podržení ovladače od 0,5 do 2 sekund v **Settings → Internet radio** zpřístupní **Local FM LAB** na 15 sekund. Pro první měření je předvolený třísekundový tón 1 kHz bez sítě. Otočením lze zvolit MP3 z dříve vybrané paměti. Krátký klik potvrdí spuštění. Další klik výstup zastaví.
 
 ## Diagnostika internetového streamu
 
-Při připojené Wi-Fi otevřete stránku `/internet-radio` na adrese přijímače. Vyberte jednu ze tří pamětí a uložte URL stanice. Na přijímači otevřete **Settings → Internet radio**. Otočením vyberte paměť a kliknutím spusťte PCM test. Další kliknutí test zastaví. Podržením ovladače od 0,5 do 2 sekund se vrátíte do nastavení. Pro HTTPS musí mít přijímač nastavený čas.
+1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete `http://<IP-přijímače>/internet-radio`.
+2. Vyberte jednu ze tří pamětí, vložte přímou adresu HTTP(S) MP3 streamu a klikněte na **Uložit URL**. Pro HTTPS musí mít přijímač nastavený čas.
+3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť a kliknutím spusťte test. Další klik test zastaví. Podržením ovladače od 0,5 do 2 sekund se vrátíte do nastavení.
+
+Úspěšný test zobrazí **PCM decoded** / **PCM ověřeno**.
 
 Test potvrzuje dekódování až deseti sekund audia a ukazuje přijatý datový tok. Výstup PCM končí v diagnostickém čítači. Při ztrátě spojení následují nejvýše tři pokusy s čekáním 0,5, 1 a 2 sekundy. Síť běží mimo úlohu displeje. Stop přeruší navázané spojení. Během DNS a TLS před navázáním spojení se uplatní timeout klienta. Odezva a maximální spotřeba paměti s TLS čekají na ověření na desce. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
 

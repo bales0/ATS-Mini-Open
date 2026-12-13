@@ -25,7 +25,7 @@ Balík pioarduino si při instalaci spravuje také vlastní pomocné prostředí
 
 Stejné cíle lze sestavit z terminálu PlatformIO v kořeni projektu. Samotné `pio run` sestaví obě varianty.
 
-Ve stejném projektu jsou v **Project Tasks** také `local-fm-lab-n8r2` a `local-fm-lab-n16r8` pro schválenou laboratorní zkoušku Local FM. [Laboratorní režim](LOCAL_FM.md#laboratorní-profil)
+Oba univerzální profily obsahují [diagnostiku internetového streamu](LOCAL_FM.md#diagnostika-internetového-streamu).
 
 ```sh
 pio run -e universal-n8r2
