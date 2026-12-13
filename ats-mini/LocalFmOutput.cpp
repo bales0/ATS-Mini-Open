@@ -2,6 +2,7 @@
 
 #ifdef ATS_LOCAL_FM_LAB
 #include "Common.h"
+#include "../dsp/local_fm/model/fm_channels.h"
 #include "../dsp/local_fm/model/fm_waveform.cpp"
 
 #include <algorithm>
@@ -57,6 +58,10 @@ struct OutputTrace {
   uint32_t prefill = 0, stack = 0, internal = 0, largest = 0, psram = 0, dmaHeap = 0;
   int64_t enabledAt = 0, stoppedAt = 0;
 } trace;
+OutputTrace savedTrace;
+struct DmaTrace {
+  uint32_t blocks, bytes, overflows, sampled, nonzero, signature;
+} savedDma;
 esp_err_t record(Api api, esp_err_t result)
 {
   const auto bit = 1u << static_cast<unsigned>(api);
@@ -185,8 +190,17 @@ void FmOutput::resetDiagnostics()
   dma.reset();
 }
 
+void FmOutput::saveDiagnostics()
+{
+  savedTrace = trace;
+  portENTER_CRITICAL(&dma.lock);
+  savedDma = {dma.sent, dma.bytes, dma.overflow, dma.sampled, dma.nonzero, dma.signature};
+  portEXIT_CRITICAL(&dma.lock);
+}
+
 void FmOutput::printDiagnostics(unsigned session)
 {
+  const auto& trace = savedTrace;
   const auto printPin = [session](const char* stage, PinState state) {
     Serial.printf("LFM_DIAG id=%u gpio=%s mux=%08" PRIx32 " matrix=%08" PRIx32 " oe=%" PRIu32 "\n",
                   session, stage, state.mux, state.matrix, state.enable);
@@ -202,10 +216,7 @@ void FmOutput::printDiagnostics(unsigned session)
   printPin("routed", trace.routed);
   printPin("active", trace.active);
   printPin("restored", trace.restored);
-  portENTER_CRITICAL(&dma.lock);
-  const auto blocks = dma.sent, bytes = dma.bytes, overflows = dma.overflow;
-  const auto sampled = dma.sampled, nonzero = dma.nonzero, signature = dma.signature;
-  portEXIT_CRITICAL(&dma.lock);
+  const auto& [blocks, bytes, overflows, sampled, nonzero, signature] = savedDma;
   Serial.printf("LFM_DIAG id=%u dma blocks=%" PRIu32 " bytes=%" PRIu32 " overflow=%" PRIu32
                 " sampled=%" PRIu32 " nonzero=%" PRIu32 " signature=%08" PRIx32 " active_us=%" PRId64
                 " starvation=%" PRIu32 " short_write=%" PRIu32 "\n",
@@ -225,7 +236,7 @@ void FmOutput::printDiagnostics(unsigned session)
 
 bool FmOutput::supports(std::uint32_t hz)
 {
-  return hz >= minimumHz && hz <= maximumHz && (hz - minimumHz) % stepHz == 0;
+  return channelCarrier(hz).hz != 0;
 }
 
 bool FmOutput::start(std::uint32_t hz)
@@ -278,7 +289,8 @@ FmOutput::Result FmOutput::output()
   std::unique_ptr<std::uint32_t, decltype(&heap_caps_free)> words(static_cast<std::uint32_t*>(
       heap_caps_malloc(wordBlock * sizeof(std::uint32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)), heap_caps_free);
   FmWaveform waveform;
-  if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, frequency_ - 80000000, 25000))
+  const auto carrier = channelCarrier(frequency_);
+  if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, 25000, carrier.inverted))
     return Result::HardwareError;
   while(xStreamBufferBytesAvailable(queue_) < prefillBytes && !finished_ && !stop_) vTaskDelay(1);
 #ifdef ATS_LOCAL_FM_DIAG

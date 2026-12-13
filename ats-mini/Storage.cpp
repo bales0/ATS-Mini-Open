@@ -1,5 +1,8 @@
 #include "Common.h"
 #include "InternetRadio.h"
+#ifdef ATS_LOCAL_FM_LAB
+#include "../dsp/local_fm/model/fm_channels.h"
+#endif
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
@@ -215,7 +218,9 @@ void prefsSave(uint32_t items)
     prefs.putUChar("Band",     bandIdx);           // Current band
     prefs.putUChar("WiFiMode", wifiModeIdx);       // WiFi connection mode
 #ifdef ATS_LOCAL_FM_LAB
-    prefs.putUInt("LocalFmHz", internetRadio::labChannel());
+    prefs.putUInt("LocalFmHz", internetRadio::labChannel(false));
+    prefs.putUInt("LocalFmOirtHz", internetRadio::labChannel(true));
+    prefs.putBool("LocalFmOirt", internetRadio::labOirt());
 #endif
 
     // Save additional global settings
@@ -312,7 +317,12 @@ bool prefsLoad(uint32_t items)
     bandIdx        = prefs.getUChar("Band", bandIdx);           // Current band
     wifiModeIdx    = prefs.getUChar("WiFiMode", wifiModeIdx);   // WiFi connection mode
 #ifdef ATS_LOCAL_FM_LAB
-    internetRadio::setLabChannel(prefs.getUInt("LocalFmHz", internetRadio::labChannel()));
+    using ats::localfm::defaultChannel;
+    if(!internetRadio::setLabChannel(prefs.getUInt("LocalFmHz", defaultChannel(false)), false))
+      internetRadio::setLabChannel(defaultChannel(false), false);
+    const bool validOirt = internetRadio::setLabChannel(prefs.getUInt("LocalFmOirtHz", 0), true);
+    if(!validOirt) internetRadio::setLabChannel(defaultChannel(true), true);
+    internetRadio::setLabBand(validOirt && prefs.getBool("LocalFmOirt", false));
 #endif
     currentBrt     = prefs.getUShort("Brightness", currentBrt); // Brightness
     FmAgcIdx       = prefs.getUChar("FmAGC", FmAgcIdx);         // FM AGC/ATTN

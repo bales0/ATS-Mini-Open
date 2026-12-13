@@ -59,15 +59,17 @@ class SI4735_fixed: public SI4735
     }
 
   public:
-#ifdef ATS_LOCAL_FM_DIAG
-    struct FmDiagnosticReply {
+#ifdef ATS_LOCAL_FM_LAB
+    struct FmStatusReply {
       uint8_t error = 0, count = 0;
       uint8_t bytes[8]{};
+      bool valid() const { return error == 0 && count == sizeof(bytes) && (bytes[0] & 0xc0) == 0x80; }
+      uint16_t frequency() const { return (uint16_t(bytes[2]) << 8) | bytes[3]; }
     };
 
-    FmDiagnosticReply diagnosticFmStatus(uint8_t command)
+    FmStatusReply readFmStatus(uint8_t command)
     {
-      FmDiagnosticReply result;
+      FmStatusReply result;
       Wire.beginTransmission(deviceAddress);
       Wire.write(command);
       Wire.write(uint8_t(0)); // Preserve interrupts and do not cancel tuning.

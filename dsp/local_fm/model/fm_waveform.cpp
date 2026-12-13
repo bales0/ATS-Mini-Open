@@ -13,12 +13,14 @@ std::uint32_t advance(unsigned hz) {
 
 } // namespace
 
-bool FmWaveform::configure(std::uint32_t* table, std::size_t capacity, unsigned carrier, unsigned deviation) {
+bool FmWaveform::configure(std::uint32_t* table, std::size_t capacity, unsigned carrier, unsigned deviation,
+                           bool inverted) {
     table_ = nullptr;
     if (!table || capacity < tableWords || carrier >= serialRate / 2 || deviation >= carrier ||
         deviation >= serialRate / 2 - carrier) return false;
     centerAdvance_ = advance(carrier);
-    deviationAdvance_ = advance(deviation);
+    const auto deviationStep = static_cast<std::int32_t>(advance(deviation));
+    deviationAdvance_ = inverted ? -deviationStep : deviationStep;
     phase_ = remainder_ = 0;
     constexpr int half = (deviationBins - 1) / 2;
     for (int bin = -half; bin <= half; ++bin) {

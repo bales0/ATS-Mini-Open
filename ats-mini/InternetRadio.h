@@ -28,7 +28,10 @@ struct LabAudioStatus {
 };
 void startLab(unsigned slot, bool tone);
 std::uint32_t labChannel();
-bool setLabChannel(std::uint32_t hz);
+std::uint32_t labChannel(bool oirt);
+bool setLabChannel(std::uint32_t hz, bool oirt);
+bool labOirt();
+bool setLabBand(bool oirt);
 // Read on the receiver task, alongside tuning and audio controls.
 LabAudioStatus labAudioStatus();
 bool ownsRadio();

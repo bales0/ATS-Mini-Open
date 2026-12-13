@@ -6,6 +6,7 @@
 #include "Digital.h"
 #include "DigitalEngine.h"
 #include "LocalFmOutput.h"
+#include "../dsp/local_fm/model/fm_channels.h"
 #include "Menu.h"
 #include "Storage.h"
 #include "Utils.h"
@@ -35,7 +36,7 @@ using namespace ats::localfm;
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, HttpStatus, Format, Ended,
                    LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
-                   LabRestoreFailed };
+                   LabRestoreFailed, LabTunerError };
 constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
 
 struct Job {
@@ -69,7 +70,9 @@ std::atomic<bool> radioOwned{false};
 std::atomic<State> labFailure{State::Idle};
 std::atomic<bool> labStarted{false};
 std::atomic<std::uint32_t> labFrequency{0};
-std::uint32_t labSelectedFrequency = 99100000;
+std::uint32_t labCcirFrequency = defaultChannel(false);
+std::uint32_t labOirtFrequency = defaultChannel(true);
+bool labUseOirt;
 std::uint16_t labPreviousFrequency;
 bool labRestoreNeeded;
 std::uint32_t labReportFrequency;
@@ -84,15 +87,18 @@ struct ReceiverTrace {
   struct Sample {
     const char* stage = nullptr;
     uint32_t us = 0;
-    SI4735_fixed::FmDiagnosticReply tune{}, rsq{};
+    SI4735_fixed::FmStatusReply tune{}, rsq{};
     uint8_t audio = 0, volume = 0;
   };
   unsigned id = 0, count = 0, preferenceWrites = 0;
   uint32_t requested = 0, previous = 0;
   int64_t started = 0;
-  bool tone = false;
+  bool tone = false, oirt = false;
   std::array<Sample, 8> samples{};
 } labTrace;
+ReceiverTrace savedLabTrace;
+State savedLabState;
+FmOutput::Result savedTxResult;
 
 void sampleReceiver(const char* stage)
 {
@@ -100,8 +106,8 @@ void sampleReceiver(const char* stage)
   auto& value = labTrace.samples[labTrace.count++];
   value.stage = stage;
   value.us = esp_timer_get_time() - labTrace.started;
-  value.tune = rx.diagnosticFmStatus(FM_TUNE_STATUS);
-  value.rsq = rx.diagnosticFmStatus(FM_RSQ_STATUS);
+  value.tune = rx.readFmStatus(FM_TUNE_STATUS);
+  value.rsq = rx.readFmStatus(FM_RSQ_STATUS);
   value.volume = volume;
   value.audio = (muteOn(MUTE_MAIN) ? 1 : 0) | (muteOn(MUTE_SQUELCH) ? 2 : 0) |
                 (muteOn(MUTE_FORCE) ? 4 : 0) | (muteOn(MUTE_TEMP) ? 8 : 0) |
@@ -111,18 +117,18 @@ void sampleReceiver(const char* stage)
 
 void printLabTrace()
 {
+  const auto& labTrace = savedLabTrace;
   Serial.printf("LFM_DIAG id=%u build=%s %s flash=%" PRIu32 " psram=%" PRIu32 " cpu_mhz=%" PRIu32
-                " requested_hz=%" PRIu32 " previous_hz=%" PRIu32 " tone=%u state=%u tx_result=%u prefs_writes=%u\n",
+                " requested_hz=%" PRIu32 " previous_hz=%" PRIu32 " oirt=%u tone=%u state=%u tx_result=%u prefs_writes=%u\n",
                 labTrace.id, __DATE__, __TIME__, ESP.getFlashChipSize(), ESP.getPsramSize(),
                 getCpuFrequencyMhz(), labTrace.requested, labTrace.previous,
-                labTrace.tone, static_cast<unsigned>(state.load()), static_cast<unsigned>(fmOutput.result()),
+                labTrace.oirt, labTrace.tone, static_cast<unsigned>(savedLabState), static_cast<unsigned>(savedTxResult),
                 labTrace.preferenceWrites);
   const auto reply = [](unsigned id, const char* stage, const char* type, uint32_t us,
-                       const SI4735_fixed::FmDiagnosticReply& value) {
+                       const SI4735_fixed::FmStatusReply& value) {
     const auto* b = value.bytes;
-    const bool valid = value.error == 0 && value.count == sizeof(value.bytes) && (b[0] & 0xc0) == 0x80;
     Serial.printf("LFM_DIAG id=%u stage=%s us=%" PRIu32 " %s valid_io=%u err=%u bytes=%u raw=%02x%02x%02x%02x%02x%02x%02x%02x\n",
-                  id, stage, us, type, valid, value.error, value.count, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
+                  id, stage, us, type, value.valid(), value.error, value.count, b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]);
   };
   for(unsigned i = 0; i < labTrace.count; ++i)
   {
@@ -138,6 +144,15 @@ void printLabTrace()
 
 bool labChannelQuiet()
 {
+  if(labUseOirt)
+  {
+    const auto reply = rx.readFmStatus(FM_RSQ_STATUS);
+    if(!reply.valid()) {
+      labFailure = State::LabTunerError;
+      return false;
+    }
+    return reply.bytes[4] <= 12 && reply.bytes[5] <= 3;
+  }
   rx.getCurrentReceivedSignalQuality();
   return rx.getCurrentRSSI() <= 12 && rx.getCurrentSNR() <= 3;
 }
@@ -419,7 +434,7 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
     if(currentMode != FM) { state = State::LabChannel; return; }
     if(!digital::idle()) { state = State::Busy; return; }
     if(!fmOutput.backlightReady()) { state = State::LabOutput; return; }
-    labFrequency = labSelectedFrequency;
+    labFrequency = labChannel();
     labPreviousFrequency = getReceiverFrequency(currentFrequency);
     labRestoreNeeded = false;
     previousSquelch = muteOn(MUTE_SQUELCH);
@@ -475,21 +490,30 @@ void startLab(unsigned slot, bool tone)
   static unsigned session;
   labTrace = {};
   labTrace.id = ++session;
-  labTrace.requested = labSelectedFrequency;
+  labTrace.requested = labChannel();
   labTrace.previous = currentFrequency;
   labTrace.tone = tone;
+  labTrace.oirt = labUseOirt;
   labTrace.started = esp_timer_get_time();
   FmOutput::resetDiagnostics();
   sampleReceiver("start");
 #endif
-  labReportFrequency = labSelectedFrequency;
+  labReportFrequency = labChannel();
   startSession(slot, 0, true, tone);
 }
-std::uint32_t labChannel() { return labSelectedFrequency; }
-bool setLabChannel(std::uint32_t hz)
+std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
+std::uint32_t labChannel() { return labChannel(labUseOirt); }
+bool setLabChannel(std::uint32_t hz, bool oirt)
 {
-  if(ownsRadio() || !FmOutput::supports(hz)) return false;
-  labSelectedFrequency = hz;
+  if(ownsRadio() || !channelGrid(oirt).contains(hz)) return false;
+  (oirt ? labOirtFrequency : labCcirFrequency) = hz;
+  return true;
+}
+bool labOirt() { return labUseOirt; }
+bool setLabBand(bool oirt)
+{
+  if(ownsRadio() || busy()) return false;
+  labUseOirt = oirt;
   return true;
 }
 LabAudioStatus labAudioStatus() { return labAudio; }
@@ -503,16 +527,28 @@ void noteLabPreferenceWrite()
 
 static void checkLabChannel()
 {
+  const auto readFrequency = []() -> uint16_t {
+    if(!labUseOirt) return rx.readTunedFrequency();
+    const auto reply = rx.readFmStatus(FM_TUNE_STATUS);
+    if(reply.valid()) return reply.frequency();
+    labFailure = State::LabTunerError;
+    return 0;
+  };
+  const auto reject = [](State reason) {
+    if(labFailure == State::Idle) labFailure = reason;
+    stop();
+  };
   switch(labCheck)
   {
     case LabCheck::Tune: {
       const auto frequency = getReceiverFrequency(labFrequency.load());
       const bool inFm = currentMode == FM;
-      const bool needsTune = inFm && rx.readTunedFrequency() != frequency;
+      const auto actual = inFm ? readFrequency() : 0;
+      if(!inFm || (labUseOirt && !actual)) { reject(State::LabTuneFailed); return; }
+      const bool needsTune = actual != frequency;
       labRestoreNeeded = inFm && (needsTune || frequency != labPreviousFrequency);
       if(!inFm || (needsTune && !rx.setFrequencyConfirmed(frequency))) {
-        labFailure = State::LabTuneFailed;
-        stop();
+        reject(State::LabTuneFailed);
         return;
       }
       labTunedAt = millis();
@@ -525,26 +561,19 @@ static void checkLabChannel()
     case LabCheck::Settle:
       if(millis() - labTunedAt < 100) return;
       if(labChannelQuiet()) labCheck = LabCheck::WaitOutput;
-      else {
-        labFailure = State::LabOccupied;
-        stop();
-      }
+      else reject(State::LabOccupied);
       return;
     case LabCheck::WaitOutput:
       if(fmOutput.result() != FmOutput::Result::Ready || millis() - labTunedAt < 175) return;
 #ifdef ATS_LOCAL_FM_DIAG
       sampleReceiver("before_allow");
 #endif
-      if(currentMode != FM || rx.readTunedFrequency() != getReceiverFrequency(labFrequency.load())) {
-        labFailure = State::LabTuneFailed;
-        stop();
+      if(currentMode != FM || readFrequency() != getReceiverFrequency(labFrequency.load())) {
+        reject(State::LabTuneFailed);
       } else if(labChannelQuiet()) {
         labCheck = LabCheck::Allowed;
         fmOutput.allowOutput();
-      } else {
-        labFailure = State::LabOccupied;
-        stop();
-      }
+      } else reject(State::LabOccupied);
       return;
     case LabCheck::Allowed:
       return;
@@ -556,8 +585,17 @@ void tickLab()
   if(ownsRadio() && !busy())
   {
     muteOn(MUTE_TEMP, true, true);
-    if(labRestoreNeeded && currentMode == FM && rx.readTunedFrequency() != labPreviousFrequency &&
-       !rx.setFrequencyConfirmed(labPreviousFrequency)) state = State::LabRestoreFailed;
+    if(labRestoreNeeded && currentMode == FM)
+    {
+      uint16_t frequency;
+      if(labUseOirt) {
+        const auto reply = rx.readFmStatus(FM_TUNE_STATUS);
+        frequency = reply.valid() ? reply.frequency() : 0;
+      } else frequency = rx.readTunedFrequency();
+      if((!frequency && labUseOirt) ||
+         (frequency != labPreviousFrequency && !rx.setFrequencyConfirmed(labPreviousFrequency)))
+        state = State::LabRestoreFailed;
+    }
     muteOn(MUTE_SQUELCH, previousSquelch);
     muteOn(MUTE_TEMP, false, true);
     transitionMute = false;
@@ -568,6 +606,14 @@ void tickLab()
   }
   if(labReportFrequency && !ownsRadio() && !busy())
   {
+#ifdef ATS_LOCAL_FM_DIAG
+    if(!savedLabTrace.id) {
+      savedLabTrace = labTrace;
+      savedLabState = state.load();
+      savedTxResult = labStarted ? fmOutput.result() : FmOutput::Result::Idle;
+      FmOutput::saveDiagnostics();
+    }
+#endif
     if(usbModeIdx == USB_OFF && Serial)
     {
       char line[64];
@@ -575,12 +621,15 @@ void tickLab()
                                    static_cast<unsigned long>(labReportFrequency / 1000), description());
       if(length > 0 && length < int(sizeof(line)) && Serial.availableForWrite() >= length)
         Serial.write(reinterpret_cast<const uint8_t*>(line), length);
-#ifdef ATS_LOCAL_FM_DIAG
-      printLabTrace();
-#endif
     }
     labReportFrequency = 0;
   }
+#ifdef ATS_LOCAL_FM_DIAG
+  if(savedLabTrace.id && !ownsRadio() && !busy() && usbModeIdx == USB_OFF && Serial && Serial.availableForWrite() > 0) {
+    printLabTrace();
+    savedLabTrace.id = 0;
+  }
+#endif
   if(!ownsRadio() || !busy()) return;
   if(!canceled.requested()) checkLabChannel();
   const bool mute = canceled.requested() || fmOutput.result() != FmOutput::Result::Playing;
@@ -598,9 +647,20 @@ void tickLab()
 #ifdef ATS_LOCAL_FM_DIAG
     if(labAudio.measured && labTrace.count < labTrace.samples.size() - 1) sampleReceiver("running");
 #endif
-    rx.getCurrentReceivedSignalQuality();
-    labAudio = {true, volume == 0 || muteOn(MUTE_MAIN) || muteOn(MUTE_TEMP),
-                rx.getCurrentRSSI(), rx.getCurrentSNR()};
+    const bool audioMuted = volume == 0 || muteOn(MUTE_MAIN) || muteOn(MUTE_TEMP);
+    if(labUseOirt) {
+      const auto reply = rx.readFmStatus(FM_RSQ_STATUS);
+      if(!reply.valid()) {
+        labAudio = {};
+        labFailure = State::LabTunerError;
+        stop();
+        return;
+      }
+      labAudio = {true, audioMuted, reply.bytes[4], reply.bytes[5]};
+    } else {
+      rx.getCurrentReceivedSignalQuality();
+      labAudio = {true, audioMuted, rx.getCurrentRSSI(), rx.getCurrentSNR()};
+    }
     labLastQualityAt = millis();
   }
 }
@@ -655,6 +715,7 @@ const char* description(bool czech)
     case State::LabPlaying: return czech ? "Hraje Local FM" : "Local FM playing";
     case State::LabFinished: return czech ? "Local FM dohralo" : "Local FM finished";
     case State::LabRestoreFailed: return czech ? "Obnova ladeni selhala" : "Could not retune back";
+    case State::LabTunerError: return czech ? "Chyba cteni tuneru" : "Tuner read error";
   }
   return "";
 }

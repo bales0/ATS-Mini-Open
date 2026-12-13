@@ -20,13 +20,15 @@ public:
         std::size_t words;
     };
 
-    bool configure(std::uint32_t* table, std::size_t capacity, unsigned carrierHz, unsigned deviationHz);
+    bool configure(std::uint32_t* table, std::size_t capacity, unsigned carrierHz, unsigned deviationHz,
+                   bool inverted = false);
     // Packs 32 serial bits per word, most significant bit first. A PCM frame is consumed atomically.
     Packed pack(const std::int16_t* pcm, std::size_t frames, std::uint32_t* output, std::size_t capacity);
 
 private:
     const std::uint32_t* table_ = nullptr;
-    std::uint32_t centerAdvance_ = 0, deviationAdvance_ = 0, phase_ = 0;
+    std::uint32_t centerAdvance_ = 0, phase_ = 0;
+    std::int32_t deviationAdvance_ = 0;
     unsigned remainder_ = 0;
 };
 
