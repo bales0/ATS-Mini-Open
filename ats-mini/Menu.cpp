@@ -7,9 +7,11 @@
 #include "Utils.h"
 #include "Draw.h"
 #include "EIBI.h"
-#include "Ota.h"
 #include "BleMode.h"
 #include "Menu.h"
+#include "DxStations.h"
+#include "DxConditions.h"
+#include "DxLog.h"
 #include "Memories.h"
 #include "Patches.h"
 #include "Storage.h"
@@ -174,7 +176,7 @@ static const char *menu[] =
 #define MENU_CALIBRATION  16
 #define MENU_DSP_PATCHES  17
 #define MENU_LOADEIBI     18
-#define MENU_UPDATEFW     19
+#define MENU_STATION_INFO 19
 #define MENU_USBMODE      20
 #define MENU_TCPMODE      21
 #define MENU_BLEMODE      22
@@ -189,8 +191,6 @@ static const char *menu[] =
 #endif
 
 
-static uint8_t updateFwIdx = 0;
-static const char *const updateFwActions[] = {"Check", "Update"};
 
 int8_t settingsIdx = MENU_BRIGHTNESS;
 
@@ -215,7 +215,7 @@ static const char *settings[] =
   "Calibration",
   "DSP Patches",
   "Load EiBi",
-  "Update FW",
+  "Station Info",
   "USB Port",
   "TCP Port",
   "Bluetooth",
@@ -228,7 +228,15 @@ static const char *settings[] =
 #ifdef ATS_LOCAL_FM_LAB
   "Local FM LAB",
 #endif
+  "ETM",
+  "Weather",
+  "HF conditions",
+  "RX DX log",
 };
+static constexpr int MENU_ETM = ITEM_COUNT(settings) - 4;
+static constexpr int MENU_WEATHER = MENU_ETM + 1;
+static constexpr int MENU_HF_CONDITIONS = MENU_ETM + 2;
+static constexpr int MENU_RX_LOG = MENU_ETM + 3;
 
 //
 // FM Region Menu
@@ -1499,13 +1507,18 @@ static bool labArmed()
 
 bool internetRadioPhysical(bool shortPress)
 {
+  if(internetRadio::ownsRadio() && !sleepOn()) {
+    if(!shortPress && internetRadio::labRestoreFailed()) internetRadio::retryLabRestore();
+    else internetRadio::stop();
+    return true;
+  }
   if(currentCmd != CMD_LOCAL_FM_LAB || sleepOn()) return false;
   if(shortPress && !internetRadio::busy() && !internetRadio::ownsRadio()) {
     if(labArmed()) {
       internetLabArmed = false;
       return false;
     }
-    if(currentMode != FM || internetLabItem == LabBand) return true;
+    if(internetLabItem == LabBand) return true;
     internetLabArmed = true;
     internetLabArmedAt = millis();
     return true;
@@ -1520,6 +1533,21 @@ bool internetRadioPhysical(bool shortPress)
 }
 
 void internetRadioDisarm() { internetLabArmed = false; }
+
+bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz)
+{
+  bandIdx = index;
+  currentMode = mode;
+  auto& band = bands[index];
+  const Band saved = band;
+  band.bandMode = mode;
+  band.currentFreq = hz;
+  const bool configured = loadDSPPatch(getCurrentBandwidth()->idx, false) && useBand(&band, true);
+  if(configured) setBandwidth();
+  band = saved;
+  clearStationInfo();
+  return configured;
+}
 #endif
 
 bool rotateInternetRadioHeld(int16_t enc)
@@ -1630,10 +1658,18 @@ static void clickSettings(int cmd, bool shortPress)
       currentCmd = CMD_LOCAL_FM_LAB;
       break;
 #endif
-    case MENU_UPDATEFW:
-      updateFwIdx = 0;
-      currentCmd = CMD_UPDATEFW;
+    case MENU_STATION_INFO:
+      dx::openInfo();
+      currentCmd = CMD_STATION_INFO;
       break;
+
+    case MENU_ETM: currentCmd = CMD_ETM; break;
+    case MENU_WEATHER:
+    case MENU_HF_CONDITIONS:
+      dx::openConditions(cmd == MENU_WEATHER);
+      currentCmd = cmd == MENU_WEATHER ? CMD_WEATHER : CMD_HF_CONDITIONS;
+      break;
+    case MENU_RX_LOG: currentCmd = CMD_RX_LOG; break;
 
     case MENU_LOADEIBI:
       WiFi.setSleep(false);
@@ -1687,6 +1723,8 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_ANTCAP:     doAntennaCapacitor();break;
     case CMD_AMP_CLASS:  doAmpClass();break;
     case CMD_DSP_PATCHES: doDspPatches(scrollDirection * enc);break;
+    case CMD_STATION_INFO: dx::rotateInfo(scrollDirection * enc);break;
+    case CMD_ETM:         etmRotate(scrollDirection * enc);break;
     case CMD_SETTINGS:   doSettings(scrollDirection * enc);break;
     case CMD_BRT:        doBrt(enca);break;
     case CMD_CAL:        doCal(enca);break;
@@ -1707,7 +1745,6 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_UTCOFFSET:  doUTCOffset(scrollDirection * enc);break;
     case CMD_DATETIME:   doDateTime(enc);break;
     case CMD_SQUELCH:    doSquelch(enca);break;
-    case CMD_UPDATEFW:   updateFwIdx = wrap_range(updateFwIdx, scrollDirection * enc, 0, LAST_ITEM(updateFwActions));break;
     case CMD_ABOUT:      doAbout(enc);break;
     default:             return(false);
   }
@@ -1724,6 +1761,20 @@ bool clickHandler(uint16_t cmd, bool shortPress)
     case CMD_DIGITAL:  return digitalClick(shortPress);
 #endif
     case CMD_MENU:     clickMenu(menuIdx, shortPress);break;
+    case CMD_STATION_INFO:
+      if(shortPress) dx::toggleRadar();
+      else currentCmd = CMD_SETTINGS;
+      break;
+    case CMD_ETM: etmClick(shortPress); break;
+    case CMD_WEATHER:
+    case CMD_HF_CONDITIONS:
+      if(shortPress) dx::refreshConditions();
+      else currentCmd = CMD_SETTINGS;
+      break;
+    case CMD_RX_LOG:
+      if(shortPress) dx::logReceived();
+      else currentCmd = CMD_SETTINGS;
+      break;
     case CMD_SETTINGS: clickSettings(settingsIdx, shortPress);break;
 #ifdef ATS_UNIVERSAL
     case CMD_HW_WIRING: clickHardwareWiring(shortPress); break;
@@ -1743,7 +1794,6 @@ bool clickHandler(uint16_t cmd, bool shortPress)
       else currentCmd = CMD_SETTINGS;
       break;
 #endif
-    case CMD_UPDATEFW: otaRequestLatest(updateFwIdx == 1);break;
     case CMD_MEMORY:   clickMemory(memoryIdx, shortPress);break;
     case CMD_BLEMODE:  clickBleMode(bleModeMenuIdx, shortPress);break;
     case CMD_WIFIMODE: clickWiFiMode(wifiModeIdx, shortPress);break;
@@ -1938,13 +1988,19 @@ static void drawLocalFmLab(int x, int y)
   const int center = x + MENU_WIDTH / 2;
   char line[32];
   const bool busy = internetRadio::busy();
-  const auto khz = internetRadio::labChannel() / 1000;
+  const bool owns = internetRadio::ownsRadio();
+  const bool restoreFailed = internetRadio::labRestoreFailed();
+  const auto tune = internetRadio::labTuning();
+  const bool confirmed = owns && tune.confirmed && millis() - tune.measuredAt < 1200;
+  const auto khz = (confirmed ? tune.confirmed : internetRadio::labChannel()) / 1000;
   snprintf(line, sizeof(line), "%s %lu.%02lu MHz", internetRadio::labOirt() ? "OIRT" : "CCIR",
            static_cast<unsigned long>(khz / 1000),
            static_cast<unsigned long>((khz % 1000) / 10));
   drawMenuText(line, center, y + 27, FONT_DEFAULT);
 
-  if(busy || (internetLabAttempted && !labArmed()))
+  if(restoreFailed)
+    drawMenuText(czech ? "Chyba obnovy" : "Restore failed", center, y + 49, FONT_DEFAULT);
+  else if(busy || (internetLabAttempted && !labArmed()))
     drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
   else if(internetLabItem == LabBand)
     drawMenuText(czech ? "Stisk+otoc: pasmo" : "Hold+turn: band", center, y + 49, FONT_DEFAULT);
@@ -1952,7 +2008,7 @@ static void drawLocalFmLab(int x, int y)
     drawMenuText(czech ? "Stisk+otoc: kanal" : "Hold+turn: channel", center, y + 49, FONT_DEFAULT);
 
   const auto audio = internetRadio::labAudioStatus();
-  if(audio.measured && (busy || (internetLabAttempted && !labArmed())))
+  if(audio.measured && ((busy && confirmed) || (!owns && internetLabAttempted && !labArmed())))
     snprintf(line, sizeof(line), "%lu s R%u S%u%s", static_cast<unsigned long>(internetRadio::secondsDecoded()),
              audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
   else if(busy)
@@ -1963,9 +2019,9 @@ static void drawLocalFmLab(int x, int y)
                 static_cast<unsigned>(internetStation + 1));
   drawMenuText(line, center, y + 68, FONT_DEFAULT);
 
-  const char* action = busy ? (czech ? "Klik: Stop" : "Click: Stop")
+  const char* action = restoreFailed ? (czech ? "Klik: obnovit" : "Click: retry")
+                     : busy ? (czech ? "Klik: Stop" : "Click: Stop")
                      : internetLabItem == LabBand ? (czech ? "Otoc: zdroj" : "Turn: source")
-                     : currentMode != FM ? (czech ? "Prepnete do FM" : "Switch to FM")
                      : labArmed() ? (czech ? "Klik: FM start" : "Click: FM start")
                                   : (czech ? "Podrzet: LAB" : "Hold: arm LAB");
   drawMenuText(action, center, y + 89, FONT_DEFAULT);
@@ -2121,16 +2177,6 @@ static void drawBleMode(int x, int y)
     }
 
     drawOptionRow(bleModeDesc[abs((bleModeMenuIdx+count+i)%count)], x, y, i);
-  }
-}
-
-static void drawUpdateFW(int x, int y)
-{
-  drawCommon(settings[MENU_UPDATEFW], x, y, true);
-
-  for(int i=0 ; i<ITEM_COUNT(updateFwActions) ; i++)
-  {
-    drawOptionRow(updateFwActions[i], x, y, i - updateFwIdx);
   }
 }
 
@@ -2620,6 +2666,11 @@ void drawSideBar(uint16_t cmd, int x, int y)
   switch(cmd)
   {
     case CMD_MENU:       drawMenu(x, y);       break;
+    case CMD_STATION_INFO: dx::drawInfo(x, y, MENU_WIDTH); break;
+    case CMD_ETM:        etmDraw(x, y, MENU_WIDTH); break;
+    case CMD_WEATHER:
+    case CMD_HF_CONDITIONS: dx::drawConditions(x, y, MENU_WIDTH); break;
+    case CMD_RX_LOG:     dx::drawLog(x, y, MENU_WIDTH); break;
     case CMD_SETTINGS:   drawSettings(x, y);   break;
 #ifdef ATS_UNIVERSAL
     case CMD_HW_WIRING:  drawHardwareWiring(x, y); break;
@@ -2656,7 +2707,6 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_TCPMODE:    drawTCPMode(x, y);    break;
     case CMD_BLEMODE:    drawBleMode(x, y);    break;
     case CMD_WIFIMODE:   drawWiFiMode(x, y);   break;
-    case CMD_UPDATEFW:   drawUpdateFW(x, y);   break;
     case CMD_ZOOM:       drawToggle(settings[MENU_ZOOM], zoomMenu, x, y);       break;
     case CMD_ENC_ACCEL:  drawToggle(settings[MENU_ENC_ACCEL], encoderAcceleration, x, y);break;
     case CMD_SCROLL:     drawScrollDir(x, y);  break;

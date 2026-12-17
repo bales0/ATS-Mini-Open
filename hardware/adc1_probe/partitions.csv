@@ -1,4 +1,4 @@
-# Keep identical to ats-mini/partitions.csv. Recheck before any device write.
+# Bench sketch retains its own legacy layout. Recheck before any device write.
 # Name,   Type, SubType,  Offset,   Size,     Flags
 nvs,      data, nvs,      0x9000,   0x5000,
 otadata,  data, ota,      0xe000,   0x2000,

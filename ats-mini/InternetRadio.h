@@ -34,6 +34,20 @@ bool labOirt();
 bool setLabBand(bool oirt);
 // Read on the receiver task, alongside tuning and audio controls.
 LabAudioStatus labAudioStatus();
+struct LabTuning { std::uint32_t requested, confirmed, measuredAt; bool tone; };
+LabTuning labTuning();
+bool labRestoreFailed();
+void retryLabRestore();
+bool takeLabFlash(bool receiver);
+void releaseLabFlash(bool receiver);
+class FlashWriteGuard {
+  bool held = takeLabFlash(false);
+public:
+  FlashWriteGuard() = default;
+  FlashWriteGuard(const FlashWriteGuard&) = delete;
+  ~FlashWriteGuard() { if(held) releaseLabFlash(false); }
+  explicit operator bool() const { return held; }
+};
 bool ownsRadio();
 void tickLab();
 bool stopForPower();

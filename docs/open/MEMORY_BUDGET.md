@@ -2,12 +2,12 @@
 
 | Modul | Flash | PSRAM | App slot | LittleFS |
 | --- | ---: | ---: | ---: | ---: |
-| ESP32‑S3‑WROOM‑1‑N8R2 | 8 MiB QSPI | 2 MiB QSPI | 3 MiB × 2 | 1 900 544 B |
-| ESP32‑S3‑WROOM‑1‑N16R8 | 16 MiB QSPI | 8 MiB OPI | 3 MiB × 2 | 1 900 544 B |
+| ESP32‑S3‑WROOM‑1‑N8R2 | 8 MiB QSPI | 2 MiB QSPI | 4,5 MiB | 3 473 408 B |
+| ESP32‑S3‑WROOM‑1‑N16R8 | 16 MiB QSPI | 8 MiB OPI | 6 MiB | 10 289 152 B |
 
-Tabulka oddílů je shodná pro oba sketche. V N16R8 končí na hranici 8 MiB. Naplánovaný větší prostor může vyžadovat samostatnou migrační etapu. [Datasheet modulu](https://documentation.espressif.com/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf)
+Tabulka uvádí prostředí PlatformIO. Při prvním přechodu na nové oddíly použijte [USB migraci](RECOVERY.md). LittleFS je hrubá kapacita před režií souborového systému.
 
-## Výsledky lokální kompilace
+## Historická kompilace před USB migrací
 
 | Cíl | App `.bin` [B] | Rezerva v jednom OTA slotu [B] | Statická RAM dle Arduino CLI [B] |
 | --- | ---: | ---: | ---: |

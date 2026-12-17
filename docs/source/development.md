@@ -148,10 +148,10 @@ Once you are happy, add the resulting colors to `Theme.cpp`.
 ## Release process
 
 1. Bump the `VER_APP` constant in the `Common.h` file
-2. If the new version has a different preferences layout, bump `VER_SETTINGS`, `VER_BANDS` (bands and VFO slots), `VER_MEMORIES`, or `VER_STORAGE` as well (it will force the corresponding preferences section reset)
+2. If the new version has a different preferences layout, bump `VER_SETTINGS`, `VER_BANDS` (bands and VFO slots), `VER_MEMORIES` as well (it will force the corresponding preferences section reset)
 3. Generate the CHANGELOG.md by running `uv run towncrier build --version X.XX`
 4. Add and commit the changes with a message like "Release X.XX", then push them to the repository
 5. Once the build is complete, download, flash and test it!
 6. Tag the release and push the tag `git tag -a vX.XX -m 'Version X.XX' && git push --follow-tags` (the tag should start with `v`!)
 
-Increase `VER_OTA` in `Common.h` when a release requires USB flashing, such as after a partition-table or bootloader change. Keep the increased value in subsequent releases so users who skip versions still receive the USB requirement. Updates between different `VER_OTA` values require USB, including downgrades.
+Build ATS Mini Open in VS Code with **PlatformIO IDE** using `universal-n8r2` or `universal-n16r8`. Follow the [USB migration guide](https://github.com/bales0/ATS-Mini-Open/blob/main/docs/open/RECOVERY.md) for partition changes.

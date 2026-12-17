@@ -1,0 +1,5 @@
+hz,name,site,country,id,lat,lon,pi,erp_w,polarization
+99100000,Example One,West site,CZ,synthetic-01,50.0,14.4,AB01,1750,V
+99100000,Example One,East site,CZ,synthetic-02,50.0,16.0,AB01,1000,H
+99100000,Example Two,Border site,DE,synthetic-03,51.0,13.7,AB02,,
+99200000,Neighbor channel,Unknown site,CZ,synthetic-04,,,,,

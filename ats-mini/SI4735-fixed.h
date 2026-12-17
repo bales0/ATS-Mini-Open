@@ -67,30 +67,49 @@ class SI4735_fixed: public SI4735
       uint16_t frequency() const { return (uint16_t(bytes[2]) << 8) | bytes[3]; }
     };
 
-    FmStatusReply readFmStatus(uint8_t command)
+    FmStatusReply readLabTuneStatus(bool fm)
+    {
+      auto reply = readLabStatus(fm ? FM_TUNE_STATUS : AM_TUNE_STATUS);
+      if(reply.valid()) for(unsigned i = 0; i < sizeof(reply.bytes); ++i) currentStatus.raw[i] = reply.bytes[i];
+      return reply;
+    }
+
+    FmStatusReply readLabSignalStatus()
+    {
+      auto reply = readLabStatus(FM_RSQ_STATUS);
+      if(reply.valid()) for(unsigned i = 0; i < sizeof(reply.bytes); ++i) currentRqsStatus.raw[i] = reply.bytes[i];
+      return reply;
+    }
+
+  private:
+    // The PU2CLR status commands use this receiver address and response layout.
+    // Local FM needs a bounded response and must distinguish a short read.
+    FmStatusReply readLabStatus(uint8_t command)
     {
       FmStatusReply result;
+      const auto address = static_cast<uint8_t>(deviceAddress);
+      const auto waitCts = [&](bool response) {
+        for(unsigned attempt = 0; attempt < 8; ++attempt) {
+          if(Wire.requestFrom(address, uint8_t(1)) != 1) return false;
+          const auto status = Wire.read();
+          if(response && (status & 0x40)) return false;
+          if(status & 0x80) return true;
+          delayMicroseconds(250);
+        }
+        return false;
+      };
+      if(!waitCts(false)) return result;
       Wire.beginTransmission(deviceAddress);
       Wire.write(command);
       Wire.write(uint8_t(0)); // Preserve interrupts and do not cancel tuning.
       result.error = Wire.endTransmission();
-      if(result.error) return result;
-      for(unsigned attempt = 0; attempt < 3; ++attempt)
-      {
-        result.count = Wire.requestFrom(static_cast<uint8_t>(deviceAddress), uint8_t(sizeof(result.bytes)));
-        for(unsigned i = 0; i < result.count; ++i) result.bytes[i] = Wire.read();
-        if(result.count != sizeof(result.bytes) || (result.bytes[0] & 0x80)) break;
-        delayMicroseconds(150);
-      }
+      if(result.error || !waitCts(true)) return result;
+      result.count = Wire.requestFrom(address, uint8_t(sizeof(result.bytes)));
+      for(unsigned i = 0; i < result.count; ++i) result.bytes[i] = Wire.read();
       return result;
     }
+  public:
 #endif
-
-    uint16_t readTunedFrequency()
-    {
-      getStatus(0, 0);
-      return (uint16_t(currentStatus.resp.READFREQH) << 8) | currentStatus.resp.READFREQL;
-    }
 
     bool pollTuneStatus(bool cancel = false)
     {

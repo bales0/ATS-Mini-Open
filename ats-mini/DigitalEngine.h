@@ -87,6 +87,11 @@ struct Result {
   int64_t signalUs;
   float quality;
   float driftHz;
+  uint32_t rfHz = 0;
+  uint32_t sequence = 0;
+  char sender[12]{};
+  char grid[5]{};
+  char report[8]{};
 };
 
 struct Snapshot {
@@ -202,6 +207,8 @@ bool idle();
 void poll(bool validUtc);
 void invalidate();
 void setRfBusy(bool busy);
+void setDial(uint32_t hz, int sideband);
 void snapshot(Snapshot &output);
+unsigned ft8ResultsSince(uint32_t &sequence, Result *results, unsigned capacity);
 
 } // namespace digital

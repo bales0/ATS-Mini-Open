@@ -47,7 +47,7 @@
 #define CMD_BLEMODE    0x2F00 // |
 #define CMD_WIFIMODE   0x3000 // |
 #define CMD_DATETIME   0x3100 // |
-#define CMD_UPDATEFW   0x3200 // |
+#define CMD_STATION_INFO 0x3200
 #define CMD_FM_STEREO  0x3300 // |
 #define CMD_DSP_PATCHES 0x3400 // |
 #define CMD_ABOUT      0x3500 // |
@@ -62,6 +62,10 @@
 #ifdef ATS_LOCAL_FM_LAB
 #define CMD_LOCAL_FM_LAB 0x3C00
 #endif
+#define CMD_ETM          0x3D00
+#define CMD_WEATHER      0x3E00
+#define CMD_HF_CONDITIONS 0x3F00
+#define CMD_RX_LOG       0x4000
 
 // UI Layouts
 #define UI_DEFAULT  0
@@ -187,6 +191,7 @@ bool rotateInternetRadioHeld(int16_t enc);
 #ifdef ATS_LOCAL_FM_LAB
 bool internetRadioPhysical(bool shortPress);
 void internetRadioDisarm();
+bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz);
 #endif
 void doSquelch(int16_t enc);
 void doBrt(int16_t enc);

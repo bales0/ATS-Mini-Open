@@ -10,6 +10,9 @@
 #include "Rotary.h"
 #include "Button.h"
 #include "Menu.h"
+#include "DxStations.h"
+#include "DxConditions.h"
+#include "DxLog.h"
 #include "Memories.h"
 #include "Patches.h"
 #include "Draw.h"
@@ -169,11 +172,9 @@ void setup()
   spr.setTextColor(TH.text, TH.bg);
 
   // Press and hold Encoder button to force an preferences reset
-  // Note: preferences reset is recommended after firmware updates
   if(digitalRead(ENCODER_PUSH_BUTTON)==LOW)
   {
     nvsErase();
-    diskInit(true);
 
     ledcWrite(PIN_LCD_BL, 255);       // Default value 255 = 100%
     tft.setTextSize(2);
@@ -186,7 +187,17 @@ void setup()
   }
 
   // Initialize flash file system
-  diskInit();
+  dx::logInit();
+  if(!diskInit())
+  {
+    Serial.println("LittleFS unavailable. Back up files before USB recovery.");
+    ledcWrite(PIN_LCD_BL, 255);
+    tft.setTextSize(1);
+    tft.setTextColor(TH.text_warn, TH.bg);
+    tft.println("LittleFS unavailable");
+    tft.println("See USB recovery guide");
+    delay(1500);
+  }
 #ifdef ATS_UNIVERSAL
   loadHardwareProfile();
   batteryFactor = defaultBatteryFactor();
@@ -402,7 +413,7 @@ static void applyBFO()
 //
 // Switch radio to given band
 //
-void useBand(Band *band)
+bool useBand(Band *band, bool confirmFm)
 {
 #ifdef ATS_ADC1_MOD
   DigitalRfChange audioChange;
@@ -421,6 +432,7 @@ void useBand(Band *band)
   {
     // rx.setMaxDelaySetFrequency(60);
     rx.setFM(minFreq, maxFreq, receiverFreq, freqFromHz(getCurrentStep()->step, currentMode));
+    if(confirmFm && !rx.waitFrequencyConfirmed(receiverFreq)) return false;
     // rx.setTuneFrequencyAntennaCapacitor(0);
     rx.setSeekFmLimits(minFreq, maxFreq);
 
@@ -463,7 +475,7 @@ void useBand(Band *band)
     bool changed = rx.configureAntennaCapacitor(automatic);
     bool tuned = changed ? rx.setFrequencyConfirmed(receiverFreq)
                          : rx.waitFrequencyConfirmed(receiverFreq);
-    if(!tuned) return;
+    if(!tuned) return false;
     if(isSSB()) applyBFO();
 
     // G8PTN: Enable GPIO1 as output
@@ -487,6 +499,7 @@ void useBand(Band *band)
   // Clear signal strength readings
   rssi = 0;
   snr  = 0;
+  return true;
 }
 
 //
@@ -877,7 +890,10 @@ void loop()
 
   // Each source executes independently, so simultaneous inputs are not lost.
 #ifdef ATS_LOCAL_FM_LAB
+  const bool labWasActive = internetRadio::ownsRadio();
   internetRadio::tickLab();
+  needRedraw |= labWasActive != internetRadio::ownsRadio();
+  receiverPowerTick();
 #endif
   needRedraw |= usbLoop(usbModeIdx);
   needRedraw |= bleLoop(bleModeIdx);
@@ -919,6 +935,7 @@ void loop()
   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
   {
     if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY
+       && currentCmd != CMD_ETM
 #ifdef ATS_ADC1_MOD
        && currentCmd != CMD_DIGITAL
 #endif
@@ -945,7 +962,8 @@ void loop()
     elapsedSleep = elapsedCommand = currentTime = millis();
   }
 
-  if((currentTime - elapsedRSSI) > MIN_ELAPSED_RSSI_TIME
+  needRedraw |= etmTick();
+  if((currentTime - elapsedRSSI) > MIN_ELAPSED_RSSI_TIME && !etmActive()
 #ifdef ATS_LOCAL_FM_LAB
      && !internetRadio::ownsRadio()
 #endif
@@ -956,7 +974,7 @@ void loop()
   }
 
   // Periodically check received RDS information
-  if((currentTime - lastRDSCheck) > RDS_CHECK_TIME
+  if((currentTime - lastRDSCheck) > RDS_CHECK_TIME && !etmActive()
 #ifdef ATS_LOCAL_FM_LAB
      && !internetRadio::ownsRadio()
 #endif
@@ -981,14 +999,20 @@ void loop()
 #ifdef ATS_LOCAL_FM_LAB
   if(!internetRadio::ownsRadio())
 #endif
+  {
     needRedraw |= webTick();
-  needRedraw |= netTickTime();
+    needRedraw |= netTickTime();
+  }
 
   // Update clock display
   needRedraw |= clockUpdate();
 #ifdef ATS_ADC1_MOD
   needRedraw |= digitalTick();
 #endif
+
+  needRedraw |= dx::tick(currentCmd == CMD_STATION_INFO && !sleepOn());
+  needRedraw |= dx::conditionsTick(currentCmd == CMD_WEATHER || currentCmd == CMD_HF_CONDITIONS);
+  needRedraw |= dx::logTick() && currentCmd == CMD_RX_LOG;
 
   // Periodically refresh the main screen
   // This covers the case where there is nothing else triggering a refresh

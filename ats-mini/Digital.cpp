@@ -7,6 +7,9 @@
 #include <new>
 #include "Common.h"
 #include "Digital.h"
+#include "DxStations.h"
+#include "DxConditions.h"
+#include "DxLog.h"
 #include "DigitalEngine.h"
 #include "Menu.h"
 #include "Themes.h"
@@ -24,6 +27,8 @@ bool monochrome = false;
 int option = 0;
 int row = 0;
 unsigned rfDepth = 0;
+dx::Location dxHome;
+bool ft8Radar;
 
 constexpr int TimeSyncField = 20;
 constexpr int DepthField = 21;
@@ -357,13 +362,27 @@ void drawResults(const digital::Snapshot &data) {
     snprintf(meta, sizeof(meta), "%.0f Hz  %.2f Bd", active.hz, active.metric);
   }
   if(!cw) drawText(meta, ChartX, 107, FONT_DEFAULT);
-  for(int i = 0; i < 3 && selected + i < data.count; ++i) {
+  const bool ft8Details = data.mode == Mode::Ft8;
+  for(int i = 0; i < (ft8Details ? 2 : 3) && selected + i < data.count; ++i) {
     const auto &entry = historyAt(data, selected + i);
     char line[51];
     snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
     drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
   }
-  if(!cw && active.hz >= 0 && active.hz < 3000) {
+  if(ft8Details) {
+    dx::Location point;
+    const bool grid = active.grid[0] && dx::locator(active.grid, point);
+    const auto bearing = dx::direction(dxHome, point);
+    char rf[21] = "";
+    if(active.rfHz) snprintf(rf, sizeof(rf), "RF %lu Hz", (unsigned long)active.rfHz);
+    if(grid && std::isfinite(bearing.azimuth))
+      snprintf(meta, sizeof(meta), "%s %.0f km %.0f deg  %s", active.grid,
+               bearing.kilometres, bearing.azimuth, rf);
+    else if(grid) snprintf(meta, sizeof(meta), "%s  %s", active.grid, rf);
+    else snprintf(meta, sizeof(meta), "%s  %s", tr("No locator", "Bez lokatoru"), rf);
+    drawText(meta, ChartX, 140, FONT_DEFAULT);
+  }
+  if(!cw && !(ft8Details && ft8Radar) && active.hz >= 0 && active.hz < 3000) {
     const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
     spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
   }
@@ -493,6 +512,7 @@ void digitalDiscontinuity() { digital::invalidate(); }
 void digitalSetRfBusy(bool busy) {
   if(busy) ++rfDepth;
   else if(rfDepth) --rfDepth;
+  if(!rfDepth) digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
   digital::setRfBusy(rfDepth != 0);
 }
 
@@ -506,6 +526,21 @@ bool digitalTick() {
   if(currentCmd != CMD_DIGITAL && digitalRunning()) digitalStop();
   digital::poll(clockAvailable());
   if(!digitalRunning()) receiverCaptureAudio(false);
+  static uint32_t logAt, logSequence;
+  static bool autoWasEnabled = false;
+  const bool autoEnabled = dx::autoLog();
+  if(autoEnabled && !autoWasEnabled) digital::ft8ResultsSince(logSequence, nullptr, 0);
+  autoWasEnabled = autoEnabled;
+  if(autoEnabled && millis() - logAt >= 500) {
+    logAt = millis();
+    digital::Result rows[4];
+    const unsigned count = digital::ft8ResultsSince(logSequence, rows, 4);
+    for(unsigned i = 0; i < count; ++i) {
+      const auto &row = rows[i];
+      dx::logFt8(row.utcUs / 1000000, row.rfHz, row.hz, row.snrDb, row.dt,
+                 row.sender, row.grid, row.report, dxHome);
+    }
+  }
   static uint32_t lastDraw;
   if(currentCmd != CMD_DIGITAL || millis() - lastDraw < 180) return false;
   lastDraw = millis();
@@ -536,8 +571,11 @@ bool digitalClick(bool shortPress) {
     else editing = !editing;
   } else if(shortPress) openSetup();
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
-  else if(!rfDepth) {
+  else if(!rfDepth && !dx::conditionsBusy() && !etmActive()) {
     row = 0;
+    ft8Radar = false;
+    if(settings.mode == Mode::Ft8) dxHome = dx::home();
+    digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
     if(digital::start(settings)) receiverCaptureAudio(true);
   }
   return true;
@@ -553,6 +591,7 @@ bool digitalPhysicalShortPress() {
 bool digitalLongPress() {
   if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
   if(!digitalRunning()) openSetup();
+  else if(settings.mode == Mode::Ft8) ft8Radar = !ft8Radar;
   return true;
 }
 
@@ -597,6 +636,22 @@ void digitalDraw() {
   snprintf(line, sizeof(line), "%s  %s  %s  %s", stateName(data.state), clockLabel, wspr ? wsprLabel : depthLabel,
            quiet ? tr("listen off", "poslech vyp") : "");
   drawText(line, ChartX, 22, FONT_DEFAULT);
+  if(settings.mode == Mode::Ft8 && ft8Radar) {
+    drawText(tr("FT8 locator radar    Hold: waterfall", "Radar lokatoru FT8    Drzet: spektrum"), ChartX, 39, FONT_DEFAULT);
+    if(dxHome.valid()) {
+      constexpr int RadarX = 129, RadarY = 76, Radius = 27;
+      constexpr double ScaleKm = 10000;
+      dx::radarGrid(RadarX, RadarY, Radius);
+      const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
+      for(int i = data.count - 1; i >= 0; --i) {
+        dx::Location point;
+        if(dx::locator(historyAt(data, i).grid, point))
+          dx::radarPoint(dx::direction(dxHome, point), RadarX, RadarY, Radius, ScaleKm, i == selected);
+      }
+    } else drawText(tr("Set location on DX web page", "Nastavte polohu na webu DX"), ChartX, 63, FONT_DEFAULT);
+    drawResults(data);
+    return;
+  }
   for(int i = 0; i < digital::SpectrumBins; ++i) {
     const uint8_t level = data.waterfall[0][i];
     if(level) spr.drawFastVLine(ChartX + 2 * i, ChartY + 19 - level * 19 / 255, 1 + level * 19 / 255, TFT_CYAN);
@@ -632,7 +687,9 @@ void digitalDraw() {
     drawText(line, 270, 79, FONT_DEFAULT);
   }
   drawResults(data);
-  drawText(tr("Click: stop   Short: mute   Hold+turn: volume", "Klik: stop   Kratky: ztlumit   Drzet+otocit: hlasitost"), ChartX, 155, FONT_DEFAULT);
+  drawText(settings.mode == Mode::Ft8 ? tr("Click: stop   Short: mute   Hold 2s: radar", "Klik: stop   Kratky: ztlumit   Drzet 2s: radar") :
+           tr("Click: stop   Short: mute   Hold+turn: volume", "Klik: stop   Kratky: ztlumit   Drzet+otocit: hlasitost"),
+           ChartX, 155, FONT_DEFAULT);
 }
 
 String digitalExport() {

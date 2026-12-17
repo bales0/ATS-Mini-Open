@@ -7,7 +7,7 @@
 3. Sestavit host dekodéry. Porovnat FT8, FT4, FT2 a WSPR s referenčními daty. U textových režimů ověřit přesný text, ticho a chybný WAV. U obrazů zkontrolovat rozměry, vzorové pixely, VIS nebo phasing a neúplný signál. [Výsledky](DSP_REFERENCE.md#dekódování-na-pc)
 4. U budoucích dekodérů porovnat s referenčním SW. V tabulce uložit počet správných/chybných výsledků, frekvenční chybu, DT, čas, peak CPU/paměti a reprodukovatelné vstupy.
 5. Přehrát syntetický přenos `PCM1` s referenčním CW do host zapisovače. Ověřit shodu WAV po vzorcích a očekávaný text v existujícím dekodéru. Při chybné délce, CRC, hlavičce nebo chybě ADC nesmí vzniknout výstupní WAV. U FT plánovače ověřit hranice všech tří period a odmítnutí časového skoku před příkazem.
-6. Sestavit pro oba typy paměti univerzální firmware a pevné profily ADC1_MOD a STOCK. Porovnat jejich velikost, tabulky oddílů a oddělené generace OTA. V host DSP posunout PSK přes hranici překryvných oken. U stavového CW a RTTY změnit velikost bloků a přidat hranici epochy. Ověřit čistý text, zdvihy DWD 85 a 450 Hz a prázdný výstup na šumu. U FT4 ověřit pokles odhadu SNR při přidávání referenčního šumu.
+6. Sestavit pro oba typy paměti univerzální firmware a pevné profily ADC1_MOD a STOCK. Porovnat jejich velikost a tabulky oddílů. V host DSP posunout PSK přes hranici překryvných oken. U stavového CW a RTTY změnit velikost bloků a přidat hranici epochy. Ověřit čistý text, zdvihy DWD 85 a 450 Hz a prázdný výstup na šumu. U FT4 ověřit pokles odhadu SNR při přidávání referenčního šumu.
 
 ## Fyzický hardware
 

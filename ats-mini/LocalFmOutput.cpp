@@ -11,11 +11,11 @@
 #include <driver/i2s_std.h>
 #include <esp_attr.h>
 #include <esp_heap_caps.h>
+#include <esp_timer.h>
 #include <freertos/task.h>
 #include <memory>
 #ifdef ATS_LOCAL_FM_DIAG
 #include <cinttypes>
-#include <esp_timer.h>
 #include <soc/gpio_reg.h>
 #include <soc/io_mux_reg.h>
 #include <soc/soc.h>
@@ -60,7 +60,8 @@ struct OutputTrace {
 } trace;
 OutputTrace savedTrace;
 struct DmaTrace {
-  uint32_t blocks, bytes, overflows, sampled, nonzero, signature;
+  uint32_t blocks, overflows, sampled, nonzero, signature;
+  uint64_t bytes;
 } savedDma;
 esp_err_t record(Api api, esp_err_t result)
 {
@@ -84,17 +85,21 @@ struct DmaStatus {
   portMUX_TYPE lock = portMUX_INITIALIZER_UNLOCKED;
   std::uint32_t sent = 0;
   bool starved = false;
+  uint64_t bytes = 0;
+  uint32_t sampled = 0, nonzero = 0, firstWord = 0, nextProbe = 1;
 #ifdef ATS_LOCAL_FM_DIAG
-  uint32_t bytes = 0, overflow = 0, sampled = 0, nonzero = 0, signature = 0, nextProbe = 1;
+  uint32_t overflow = 0, signature = 0;
 #endif
   void reset()
   {
     portENTER_CRITICAL(&lock);
     sent = 0;
     starved = false;
-#ifdef ATS_LOCAL_FM_DIAG
-    bytes = overflow = sampled = nonzero = signature = 0;
+    bytes = 0;
+    sampled = nonzero = firstWord = 0;
     nextProbe = 1;
+#ifdef ATS_LOCAL_FM_DIAG
+    overflow = signature = 0;
 #endif
     portEXIT_CRITICAL(&lock);
   }
@@ -116,21 +121,20 @@ bool IRAM_ATTR dmaBlockSent(i2s_chan_handle_t, i2s_event_data_t* event, void* co
   auto& dma = *static_cast<DmaStatus*>(context);
   portENTER_CRITICAL_ISR(&dma.lock);
   ++dma.sent;
-#ifdef ATS_LOCAL_FM_DIAG
   dma.bytes += event->size;
   if(dma.sent == dma.nextProbe) {
     dma.nextProbe += 257; // Walk across the descriptor ring over successive probes.
     if(event->dma_buf && event->size >= 4 * sizeof(uint32_t)) {
       // Sample only while the driver still owns the completed descriptor.
       const auto* words = static_cast<const uint32_t*>(event->dma_buf);
+      if(!dma.sampled) dma.firstWord = words[0];
       ++dma.sampled;
       dma.nonzero += (words[0] | words[1] | words[2] | words[3]) != 0;
+#ifdef ATS_LOCAL_FM_DIAG
       dma.signature = (dma.signature << 1) ^ words[0] ^ words[1] ^ words[2] ^ words[3];
+#endif
     }
   }
-#else
-  (void)event;
-#endif
   portEXIT_CRITICAL_ISR(&dma.lock);
   return false;
 }
@@ -194,7 +198,7 @@ void FmOutput::saveDiagnostics()
 {
   savedTrace = trace;
   portENTER_CRITICAL(&dma.lock);
-  savedDma = {dma.sent, dma.bytes, dma.overflow, dma.sampled, dma.nonzero, dma.signature};
+  savedDma = {dma.sent, dma.overflow, dma.sampled, dma.nonzero, dma.signature, dma.bytes};
   portEXIT_CRITICAL(&dma.lock);
 }
 
@@ -216,8 +220,8 @@ void FmOutput::printDiagnostics(unsigned session)
   printPin("routed", trace.routed);
   printPin("active", trace.active);
   printPin("restored", trace.restored);
-  const auto& [blocks, bytes, overflows, sampled, nonzero, signature] = savedDma;
-  Serial.printf("LFM_DIAG id=%u dma blocks=%" PRIu32 " bytes=%" PRIu32 " overflow=%" PRIu32
+  const auto& [blocks, overflows, sampled, nonzero, signature, bytes] = savedDma;
+  Serial.printf("LFM_DIAG id=%u dma blocks=%" PRIu32 " bytes=%" PRIu64 " overflow=%" PRIu32
                 " sampled=%" PRIu32 " nonzero=%" PRIu32 " signature=%08" PRIx32 " active_us=%" PRId64
                 " starvation=%" PRIu32 " short_write=%" PRIu32 "\n",
                 session, blocks, bytes, overflows, sampled, nonzero, signature,
@@ -234,6 +238,14 @@ void FmOutput::printDiagnostics(unsigned session)
 }
 #endif
 
+FmOutput::Summary FmOutput::summary() const
+{
+  portENTER_CRITICAL(&dma.lock);
+  const Summary result{bclkHz_, dma.sent, dma.sampled, dma.nonzero, dma.firstWord, dma.bytes, activeUs_};
+  portEXIT_CRITICAL(&dma.lock);
+  return result;
+}
+
 bool FmOutput::supports(std::uint32_t hz)
 {
   return channelCarrier(hz).hz != 0;
@@ -242,6 +254,9 @@ bool FmOutput::supports(std::uint32_t hz)
 bool FmOutput::start(std::uint32_t hz)
 {
   if(!supports(hz) || !done() || storage_ || !backlightReady()) return false;
+  bclkHz_ = 0;
+  activeUs_ = 0;
+  dma.reset();
   storage_ = static_cast<std::uint8_t*>(heap_caps_malloc(queueBytes + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   if(!storage_) return false;
   queue_ = xStreamBufferCreateStatic(queueBytes + 1, sizeof(std::int16_t), storage_, &queueControl_);
@@ -304,7 +319,7 @@ FmOutput::Result FmOutput::output()
 
   Channel channel;
   PinLease lease;
-  dma.reset();
+  int64_t enabledAt = 0;
   const auto run = [&]() {
     i2s_chan_config_t config = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_AUTO, I2S_ROLE_MASTER);
     config.dma_desc_num = dmaBuffers;
@@ -326,9 +341,13 @@ FmOutput::Result FmOutput::output()
     format.gpio_cfg.dout = pin;
     if(LFM_CALL(Init, i2s_channel_init_std_mode(channel.handle, &format)) != ESP_OK) return Result::HardwareError;
     if(LFM_CALL(Drive, gpio_set_drive_capability(pin, GPIO_DRIVE_CAP_0)) != ESP_OK) return Result::HardwareError;
+    i2s_chan_info_t info{};
+    const auto infoError = i2s_channel_get_info(channel.handle, &info);
+    if(infoError == ESP_OK) bclkHz_ = info.bclk_hz;
 #ifdef ATS_LOCAL_FM_DIAG
     trace.routed = pinState();
-    trace.infoError = i2s_channel_get_info(channel.handle, &trace.info);
+    trace.infoError = infoError;
+    trace.info = info;
 #endif
     i2s_event_callbacks_t callbacks{};
     callbacks.on_sent = dmaBlockSent;
@@ -338,12 +357,13 @@ FmOutput::Result FmOutput::output()
 
     const auto enable = [&]() {
       const auto result = LFM_CALL(Enable, i2s_channel_enable(channel.handle));
-#ifdef ATS_LOCAL_FM_DIAG
       if(result == ESP_OK) {
-        trace.enabledAt = esp_timer_get_time();
+        enabledAt = esp_timer_get_time();
+#ifdef ATS_LOCAL_FM_DIAG
+        trace.enabledAt = enabledAt;
         trace.active = pinState();
-      }
 #endif
+      }
       return result == ESP_OK;
     };
     std::array<std::int16_t, sampleBlock> pcm{};
@@ -445,9 +465,11 @@ FmOutput::Result FmOutput::output()
   };
   const auto result = run();
   const auto closed = channel.close();
+  const auto stoppedAt = esp_timer_get_time();
+  if(enabledAt) activeUs_ = stoppedAt - enabledAt;
   const auto restored = LFM_CALL(Restore, lease.restore() ? ESP_OK : ESP_FAIL) == ESP_OK;
 #ifdef ATS_LOCAL_FM_DIAG
-  trace.stoppedAt = esp_timer_get_time();
+  trace.stoppedAt = stoppedAt;
   trace.restored = pinState();
   trace.stack = uxTaskGetStackHighWaterMark(nullptr);
   trace.internal = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);

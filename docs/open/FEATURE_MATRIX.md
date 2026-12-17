@@ -19,7 +19,7 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | Enkodér, alternativní LCD, motivy, S‑meter layout, screenshot | `Display.h`, `Layout-*.cpp`, `Themes.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, test displeje a zátěže |
 | Čas/UTC, EiBi a plán stanic | `EIBI.cpp`, `Station.cpp`, `Network.cpp` | `implemented-unverified`, P0 | Obě, čas a platný stažený rozpis |
 | USB CDC adhoc/Kenwood/FM‑DX, TCP, BLE/UART/HID, síťové a webové nastavení | `Remote*.cpp`, `UsbMode.cpp`, `TcpMode.cpp`, `Ble*.cpp`, `Web.cpp` | `verified` na hostu jen syntaktické parsery, P0 | Obě, CAT příkazy a Wi‑Fi/BLE souběh |
-| Boot, režimy spánku, vypnutí, OTA, export diagnostiky | `Utils.cpp`, `Ota.cpp`, `Web.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, boot a recovery podle oddílů |
+| Boot, režimy spánku, vypnutí, USB aktualizace, export diagnostiky | `Utils.cpp`, `Web.cpp`, `Screenshot.cpp` | `implemented-unverified`, P0 | Obě, boot a recovery podle oddílů |
 | ADC1 GPIO4 a ADC2 GPIO12 bench | `hardware/adc1_probe`, ESP-IDF ADC API | `implemented-unverified`, P0 | Obě s ADC1_MOD, měření a Wi‑Fi |
 | Záznam ADC1 do WAV přes USB | `hardware/adc1_probe`, `scripts/record_adc1.py` | `verified` převod protokolu a plánování FT na PC. Oba obrazy sestaveny, `implemented-unverified` na zařízení, P0 | Obě s ADC1_MOD, 15 s, zkoušky PCM‑1 a PCM‑2 |
 | Referenční audio FFT z mono WAV | `tests/host/audio_spectrum.py`, Python standardní knihovna | `verified` na hostu, P0 | PC, syntetický tón a validace vstupů |
@@ -53,7 +53,8 @@ Licence STOCK kódu je MIT. Závislosti mají vlastní licence podle [auditu](LI
 | FT2 | `implemented-unverified`, P1 | Průběžný příjem a volitelné přiřazení ke 3,75s UTC slotům. Zopakovat s nezávislým WAV a manifestem CE3TSK. | Obě s ADC1_MOD |
 | FT8/4/2 AUTO DEEP | `verified` hostitelský DSP, `implemented-unverified` provoz na přijímači | Oprava časové fáze a driftu ze spektrálních dat, volitelné zpřesnění audio frekvence z konce rámce. Párované výsledky R2 jsou v předání. Změřit přínos v živém RF, latenci a souběh se záznamem a Wi-Fi. | Obě s ADC1_MOD |
 | USB Audio a CAT, síťový PCM, REST/WebSocket, autentizace | `planned`, P1 | TinyUSB a baseline CAT. USB kombinace, reconnect, backpressure a validace. | Obě |
-| SWL log, ADIF, mapy, propagace, DXCC/QTH, opt‑in reportování, MQTT | `planned`, P1 | Audit formátů/dat. Limity historie, export a práce offline. | Obě podmíněně |
+| RX DX log, radar, ETM, počasí a HF podmínky | `implemented-unverified` | [Ovládání a zdroje](DX.md). Parser formátu a FT8 DSP ověřeny na hostu. | Obě varianty, zkouška v přijímači čeká |
+| ADIF, DXCC/QTH dle prefixu, opt‑in reportování, MQTT | `planned` | Audit formátů a zdrojů. | Obě podmíněně |
 | PSK63/125, DTMF | `implemented-unverified` na zařízení, P1 | PSK s posunutou nosnou, DTMF s opakováním kláves a tóny přes hranice PCM bloků. | Obě s ADC1_MOD |
 | PSK250 | `verified` hostitelský DSP, `implemented-unverified` na zařízení, P1 | BPSK při 250 Bd, Varicode, korekce nosné a výstup TSV. | Obě s ADC1_MOD |
 | Feld Hell | `verified` rastr na WAV, `implemented-unverified` na zařízení, P1 | Průběžný dvojitý rastr, indikace časování a export BMP. | Obě s ADC1_MOD |

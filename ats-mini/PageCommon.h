@@ -45,8 +45,8 @@ static void webNavigation(String &out, const char *activePage)
 #ifdef ATS_UNIVERSAL
     {"Internet radio / Internetové rádio", "/internet-radio"},
 #endif
-    {"Update", "/update"},
     {"Patches", "/patches"},
+    {"DX", "/dx"},
   };
   out += R"HTML(<P ALIGN="CENTER">)HTML";
   for(size_t i = 0; i < sizeof(pages) / sizeof(pages[0]); i++)

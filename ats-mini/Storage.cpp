@@ -49,6 +49,9 @@ void prefsRequestSave(uint32_t what, bool now)
 
 void prefsTickTime()
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) return;
+#endif
   // Save configuration if requested
   if(itIsTimeToSave && ((millis() - storeTime) >= STORE_TIME))
   {
@@ -203,6 +206,12 @@ bool prefsLoadMemory(uint8_t idx, bool openPrefs)
 
 void prefsSave(uint32_t items)
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) {
+    prefsRequestSave(items, true);
+    return;
+  }
+#endif
 #ifdef ATS_LOCAL_FM_DIAG
   internetRadio::noteLabPreferenceWrite();
 #endif
@@ -428,43 +437,15 @@ bool prefsLoad(uint32_t items)
   return(true);
 }
 
-bool diskInit(bool force)
+static bool diskMounted = false;
+
+bool diskInit()
 {
-  if(!force)
-  {
-    prefs.begin("storage", true, STORAGE_PARTITION);
-    force = prefs.getUChar("Version", 0) != VER_STORAGE;
-    prefs.end();
-  }
-
-  if(force)
-  {
-    LittleFS.end();
-    LittleFS.format();
-  }
-
-  bool mounted = LittleFS.begin(false, "/littlefs", 10, "littlefs");
-
-  if(!mounted)
-  {
-    if(!LittleFS.format())
-    {
-      return(false);
-    }
-
-    mounted = LittleFS.begin(false, "/littlefs", 10, "littlefs");
-    if(!mounted)
-    {
-      return(false);
-    }
-  }
-
-  prefs.begin("storage", false, STORAGE_PARTITION);
-  prefs.putUChar("Version", VER_STORAGE);
-  prefs.end();
-
-  return(true);
+  diskMounted = LittleFS.begin(false, "/littlefs", 10, "littlefs");
+  return diskMounted;
 }
+
+bool diskAvailable() { return diskMounted; }
 
 bool nvsErase()
 {

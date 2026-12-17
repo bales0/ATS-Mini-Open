@@ -290,6 +290,26 @@ std::size_t Ft8Decoder::bufferedSamples() const {
     return state_->samples;
 }
 
+static Ft8Message receivedMessage(float hz, float dt, int score, const char* text,
+                                 float snr, const ftx_message_offsets_t& fields) {
+    Ft8Message message{hz, dt, score, text, snr};
+    auto copy = [](auto& out, const char* field) {
+        const auto count = std::strcspn(field, " ");
+        if (count < out.size()) std::memcpy(out.data(), field, count);
+    };
+    if (fields.offsets[1] >= 0 && fields.types[1] == FTX_FIELD_CALL) {
+        const char* sender = text + fields.offsets[1];
+        if (*sender != '<') copy(message.sender, sender);
+    }
+    if (fields.offsets[2] >= 0) {
+        const char* extra = text + fields.offsets[2];
+        if (fields.types[2] == FTX_FIELD_GRID)
+            copy(message.grid, std::strncmp(extra, "R ", 2) == 0 ? extra + 2 : extra);
+        else if (fields.types[2] == FTX_FIELD_RST) copy(message.report, extra);
+    }
+    return message;
+}
+
 std::optional<Ft8Message> FtDriftRetry::decode(bool (*cancel)(void*), void* context) {
     ftx_message_t payload{};
     ftx_decode_status_t status{};
@@ -298,7 +318,7 @@ std::optional<Ft8Message> FtDriftRetry::decode(bool (*cancel)(void*), void* cont
     char text[FTX_MAX_MESSAGE_LENGTH]{};
     ftx_message_offsets_t offsets{};
     if (ftx_message_decode(&payload, nullptr, text, &offsets) != FTX_MESSAGE_RC_OK) return std::nullopt;
-    return Ft8Message{audioHz, offsetSeconds, syncScore, text, snrDb};
+    return receivedMessage(audioHz, offsetSeconds, syncScore, text, snrDb, offsets);
 }
 
 std::vector<Ft8Message> Ft8Decoder::search(FtDepth depth, bool enabled, FtDriftRetries* retries) {
@@ -422,7 +442,7 @@ std::vector<Ft8Message> Ft8Decoder::analyze(bool estimateSnr, FtDepth depth, boo
         }
         *decodedEnd++ = payload;
         const float snr = estimateSnr ? snrIn2500Hz(monitor, candidate) : std::numeric_limits<float>::quiet_NaN();
-        messages.push_back({hz, seconds, candidate.score, text, snr});
+        messages.push_back(receivedMessage(hz, seconds, candidate.score, text, snr, offsets));
     }
     if (retries) {
         auto& job = retries->jobs[retries->count];

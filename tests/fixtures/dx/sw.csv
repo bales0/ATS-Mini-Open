@@ -1,0 +1,4 @@
+hz,name,site,country,id,lat,lon,start_utc,end_utc,days,language,target
+6000000,Example Overnight,North site,NO,synthetic-sw-01,60,10,23:00,01:00,Fr,EN,Europe
+6000000,Example Daily,Unknown site,ZZ,synthetic-sw-02,,,00:00,24:00,,CS,Europe
+6000500,Example Offset,Dateline site,FJ,synthetic-sw-03,-18,179.5,04:00,08:00,Sa Su,EN,Pacific

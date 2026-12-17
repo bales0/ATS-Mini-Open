@@ -1,6 +1,13 @@
 #include "Common.h"
 #include "Utils.h"
 #include "Menu.h"
+#include "Digital.h"
+#include "DxConditions.h"
+#include "DxStations.h"
+#include "InternetRadio.h"
+#include "Themes.h"
+
+#include <ctime>
 
 #define SCAN_POINTS      200 // Number of frequencies to scan
 
@@ -137,4 +144,209 @@ void scanRun(uint32_t centerFreq, uint32_t step)
   updateFrequency(savedFrequency, false);
   muteOn(MUTE_TEMP, false);
   scanDataReady = scanCount != 0;
+}
+
+namespace {
+
+enum class EtmPhase { Idle, Tuning, Settling };
+struct EtmPoint {
+  uint32_t hz;
+  uint8_t rssi, snr;
+};
+
+EtmPoint etmPoints[64];
+unsigned etmCount = 0;
+int etmSelected = -1;
+EtmPhase etmPhase = EtmPhase::Idle;
+uint32_t etmOriginal, etmFrequency, etmEnd, etmStep, etmStarted, etmPoll;
+uint32_t etmLastRedraw;
+uint8_t etmBand, etmMode, etmRssi;
+bool etmCancel = false;
+time_t etmUtc = 0;
+const char *etmStatus = "Hold: scan this band";
+char etmName[dx::maxTextSize]{};
+
+bool etmUnavailable()
+{
+  if(dx::conditionsBusy()) return true;
+#ifdef ATS_UNIVERSAL
+  if(internetRadio::busy()) return true;
+#endif
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) return true;
+#endif
+#ifdef ATS_ADC1_MOD
+  if(digitalRunning()) return true;
+#endif
+  return false;
+}
+
+void etmTune()
+{
+  rx.setFrequency(freqFromHz(etmFrequency, etmMode));
+  etmStarted = etmPoll = millis();
+  etmPhase = EtmPhase::Tuning;
+}
+
+void etmFinish(const char *message)
+{
+  // The receiver's saved frequency and VFO were left intact during measurements.
+  // A concurrent remote retune takes precedence over the original dial.
+  const bool restored = updateFrequency(currentFrequency, false);
+  muteOn(MUTE_TEMP, false);
+  etmPhase = EtmPhase::Idle;
+  etmStatus = restored ? message : "Restore error";
+}
+
+void etmStart()
+{
+  if(etmUnavailable()) { etmStatus = "Receiver busy"; return; }
+  if(currentMode != AM && currentMode != FM) { etmStatus = "Select AM or FM"; return; }
+  const auto *band = getCurrentBand();
+  const uint32_t unit = currentMode == FM ? 10000 : 1000;
+  etmStep = getCurrentStep()->step;
+  if(etmStep < unit) etmStep = unit;
+  etmStep = (etmStep + unit - 1) / unit * unit;
+  const uint32_t interval = (band->maximumFreq - band->minimumFreq + 1023) / 1024;
+  const uint32_t minimumStep = (interval + unit - 1) / unit * unit;
+  if(etmStep < minimumStep) etmStep = minimumStep;
+  etmFrequency = (band->minimumFreq + unit - 1) / unit * unit;
+  etmEnd = band->maximumFreq;
+  if(etmFrequency > etmEnd) { etmStatus = "Invalid band"; return; }
+  etmCount = 0;
+  etmSelected = -1;
+  etmCancel = false;
+  etmBand = bandIdx;
+  etmMode = currentMode;
+  etmOriginal = currentFrequency;
+  etmUtc = clockAvailable() ? time(nullptr) : 0;
+  etmRssi = currentSquelch[currentMode] > 12 ? currentSquelch[currentMode] : 12;
+  etmStatus = "Scanning";
+  muteOn(MUTE_TEMP, true);
+  etmTune();
+}
+
+} // namespace
+
+bool etmActive() { return etmPhase != EtmPhase::Idle; }
+
+bool etmTick()
+{
+  if(!etmActive()) return false;
+  if(etmCancel || currentCmd != CMD_ETM || currentFrequency != etmOriginal ||
+     bandIdx != etmBand || currentMode != etmMode || sleepOn() || etmUnavailable())
+  {
+    etmFinish("Scan cancelled");
+    return true;
+  }
+  const uint32_t now = millis();
+  if(etmPhase == EtmPhase::Tuning)
+  {
+    if(now - etmStarted >= TUNE_TIMEOUT_MS)
+    {
+      etmFinish("Tune timeout");
+      return true;
+    }
+    if(now - etmPoll < TUNE_POLL_INTERVAL_MS) return false;
+    etmPoll = now;
+    if(!rx.pollTuneStatus()) return false;
+    etmPhase = EtmPhase::Settling;
+    return false;
+  }
+  if(now - etmPoll < 25) return false;
+  if(rx.getCurrentFrequency() != freqFromHz(etmFrequency, etmMode))
+  {
+    etmFinish("Tune mismatch");
+    return true;
+  }
+  rx.getCurrentReceivedSignalQuality();
+  const uint8_t level = rx.getCurrentRSSI(), noise = rx.getCurrentSNR();
+  if(level >= etmRssi && noise >= 4) etmPoints[etmCount++] = {etmFrequency, level, noise};
+  if(etmCount == ITEM_COUNT(etmPoints)) etmFinish("Result limit reached");
+  else if(etmEnd - etmFrequency < etmStep) etmFinish("Scan complete");
+  else
+  {
+    etmFrequency += etmStep;
+    etmTune();
+    if(now - etmLastRedraw < 250) return false;
+    etmLastRedraw = now;
+  }
+  return true;
+}
+
+void etmClick(bool shortPress)
+{
+  if(etmActive()) { etmCancel = true; return; }
+  if(shortPress) { etmStart(); return; }
+  if(etmSelected < 0 || !etmCount)
+  {
+    currentCmd = CMD_SETTINGS;
+    return;
+  }
+  if(bandIdx != etmBand || currentMode != etmMode || etmUnavailable())
+  {
+    etmStatus = "Return to scanned band";
+    return;
+  }
+  if(updateFrequency(etmPoints[etmSelected].hz, false))
+  {
+    clearStationInfo();
+    identifyFrequency(currentFrequency);
+    currentCmd = CMD_NONE;
+  }
+  else etmStatus = "Tune error";
+}
+
+void etmRotate(int amount)
+{
+  if(etmActive()) { etmCancel = true; return; }
+  if(etmCount)
+  {
+    const int choices = int(etmCount) + 1;
+    etmSelected = ((etmSelected + 1 + amount % choices + choices) % choices) - 1;
+    etmName[0] = 0;
+    if(etmSelected >= 0)
+      dx::channelName(etmPoints[etmSelected].hz, etmMode == FM ? dx::Kind::Fm : dx::Kind::Shortwave, etmName);
+  }
+}
+
+void etmDraw(int x, int y, int width)
+{
+  spr.fillRoundRect(x, y, width, 110, 4, TH.menu_bg);
+  spr.drawRoundRect(x, y, width, 110, 4, TH.menu_border);
+  spr.setTextDatum(MC_DATUM);
+  spr.setTextColor(TH.menu_hdr);
+  const int cx = x + width / 2;
+  spr.drawString("ETM", cx, y + 10, FONT_SMALL);
+  spr.setTextColor(TH.menu_item);
+  spr.drawString(etmStatus, cx, y + 28, FONT_DEFAULT);
+  char line[35];
+  if(etmCount && etmSelected >= 0)
+  {
+    const auto &point = etmPoints[etmSelected];
+    snprintf(line, sizeof(line), "%lu kHz  R%u S%u", (unsigned long)(point.hz / 1000), point.rssi, point.snr);
+    spr.drawString(line, cx, y + 46, FONT_DEFAULT);
+    snprintf(line, sizeof(line), "%d/%u  %.17s", etmSelected + 1, etmCount, etmName);
+    spr.drawString(line, cx, y + 59, FONT_DEFAULT);
+  }
+  else if(etmActive())
+  {
+    spr.drawString("Click or turn: cancel", cx, y + 46, FONT_DEFAULT);
+    snprintf(line, sizeof(line), "%lu kHz  Found %u", (unsigned long)(etmFrequency / 1000), etmCount);
+    spr.drawString(line, cx, y + 59, FONT_DEFAULT);
+  }
+  else spr.drawString("Click: back", cx, y + 46, FONT_DEFAULT);
+  if(etmUtc)
+  {
+    struct tm utc{};
+    gmtime_r(&etmUtc, &utc);
+    strftime(line, sizeof(line), "%m-%d %H:%M UTC", &utc);
+    spr.drawString(line, cx, y + 73, FONT_DEFAULT);
+  }
+  else if(etmCount) spr.drawString("UTC unknown", cx, y + 73, FONT_DEFAULT);
+  if(!etmActive())
+  {
+    if(etmSelected >= 0) spr.drawString("Click: tune", cx, y + 88, FONT_DEFAULT);
+    spr.drawString("Hold: new scan", cx, y + 100, FONT_DEFAULT);
+  }
 }

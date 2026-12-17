@@ -31,6 +31,10 @@ inline uint8_t scaleLevel(uint8_t level, uint8_t sourceMax, uint8_t targetMax)
 // Set, reset, toggle, or query switches
 bool sleepOn(int x = 2);
 bool muteOn(uint8_t mode, int x = 2, bool muteAmp = false);
+#ifdef ATS_LOCAL_FM_LAB
+bool muteRequested(uint8_t mode);
+void receiverPowerTick();
+#endif
 void receiverShutdown();
 void enableAmp();
 #ifdef ATS_ADC1_MOD

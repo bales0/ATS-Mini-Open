@@ -51,23 +51,18 @@ try {
 
     $application = Get-Item -LiteralPath (Join-Path $buildPath "$(Split-Path -Leaf $sketch).ino.bin")
     $slots = @(Get-Content -LiteralPath (Join-Path $buildPath 'partitions.csv') |
-        Where-Object { $_ -match '^app[01]\s*,' } |
+        Where-Object { $_ -match '^[^#,]+,\s*app\s*,' } |
         ConvertFrom-Csv -Header Name, Type, SubType, Offset, Size, Flags)
-    if ($slots.Count -ne 2) { throw 'Expected two OTA slots in the compiled partition table.' }
+    if ($slots.Count -eq 0) { throw 'No application partition in the compiled partition table.' }
+    if ($sketch -eq 'ats-mini' -and
+        ($slots.Count -ne 1 -or $slots[0].SubType.Trim() -ne 'factory')) {
+        throw 'Expected one factory application partition for the receiver.'
+    }
     foreach ($slot in $slots) {
         $capacity = [Convert]::ToInt64($slot.Size.Trim(), 16)
         if ($application.Length -gt $capacity) { throw "Application exceeds $($slot.Name) capacity ($capacity bytes)." }
     }
-    if ($sketch -eq 'ats-mini') {
-        $image = [IO.File]::ReadAllBytes($application.FullName)
-        $generation = if ($Target.StartsWith('universal-')) { 130 } elseif ($Target.StartsWith('adc1-')) { 129 } else { 1 }
-        $memoryVariant = if ($Target.EndsWith('n16r8')) { 1 } else { 2 }
-        if ($image.Length -lt 300 -or [Text.Encoding]::ASCII.GetString($image, 288, 4) -cne 'ATSM' -or
-            $image[295] -ne $generation -or $image[296] -ne $memoryVariant) {
-            throw 'The compiled image metadata does not match the selected hardware profile.'
-        }
-    }
-    Write-Host "Application fits both OTA slots ($($application.Length) bytes)."
+    Write-Host "Application fits the compiled partition table ($($application.Length) bytes)."
 
     if ($Flash) {
         & $cli upload --profile $buildProfile --port $Port --input-dir $buildPath $sketch

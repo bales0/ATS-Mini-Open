@@ -6,6 +6,7 @@ Univerzální firmware umožňuje ve stejném obrazu pro daný modul vybrat
 původní zapojení nebo úpravu ADC1_MOD.
 
 - [Sestavení přes PlatformIO, VS Code nebo Arduino CLI](docs/open/BUILD.md)
+- [Stanice, radar, RX log, ETM, počasí a HF podmínky](docs/open/DX.md)
 - [Návod k úpravě V4/V4B pro ADC1](docs/open/HARDWARE.md)
 - [Volba zapojení v menu](docs/open/HARDWARE.md#volba-zapojení-ve-firmwaru)
 - [Měřicí firmware, audio cesta a záznam WAV přes USB](docs/open/AUDIO_ADC.md)

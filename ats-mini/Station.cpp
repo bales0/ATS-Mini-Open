@@ -70,6 +70,20 @@ static char bufStationName[50]  = "";
 static char bufRadioText[100]   = "";
 static char bufProgramInfo[100] = "";
 static uint16_t piCode = 0x0000;
+static uint16_t dxPi = 0;
+static uint8_t dxPiGroups = 0;
+static uint32_t dxPiSeen = 0;
+
+uint16_t getStableRdsPiCode()
+{
+  return getRDSMode() != RDS_OFF && dxPiGroups >= 3 && millis() - dxPiSeen < 3500 ? dxPi : 0;
+}
+
+const char *getLiveRdsName()
+{
+  return currentMode == FM && (getRDSMode() & RDS_PS) && millis() - dxPiSeen < 3500
+    ? bufStationName : "";
+}
 
 const char *getStationName()
 {
@@ -108,7 +122,9 @@ void clearStationInfo()
   bufProgramInfo[0] = '\0';
   bufRadioText[0]   = '\0'; // Multiline!
   bufRadioText[1]   = '\0';
-  piCode = 0x0000;
+  piCode = dxPi = 0;
+  dxPiGroups = 0;
+  dxPiSeen = 0;
 }
 
 static bool showStationName(const char *stationName, bool isLong = false)
@@ -223,7 +239,7 @@ bool checkRds()
   bool needRedraw = false;
   uint8_t mode = getRDSMode();
 
-  if(mode==RDS_OFF) return(false);
+  if(mode==RDS_OFF) { dxPiGroups = 0; return(false); }
 
   // Drain at most one FIFO capacity per loop iteration so the UI can run.
   for(uint8_t i=0 ; i<RDS_MAX_GROUPS_PER_CHECK ; i++)
@@ -231,9 +247,21 @@ bool checkRds()
     rx.getRdsStatus();
     uint8_t count = rx.getNumRdsFifoUsed();
     // Empty responses may retain event flags and stale A/B blocks.
+    if(!rx.getRdsSync()) dxPiGroups = 0;
     if(!count) break;
 
-    remotePublishRds(rx.getRdsRawGroup());
+    const uint8_t *group = rx.getRdsRawGroup();
+    // BLEA occupies bits 7-6. A value of three marks an uncorrectable block A.
+    if(rx.getRdsSync() && (group[8] >> 6) != 3)
+    {
+      const uint16_t pi = rx.getRdsPI();
+      const auto now = millis();
+      if(pi != dxPi || now - dxPiSeen >= 3500) dxPiGroups = 0;
+      if(pi && dxPiGroups < 3) ++dxPiGroups;
+      dxPi = pi;
+      dxPiSeen = now;
+    }
+    remotePublishRds(group);
 
     needRedraw |= (mode & RDS_PS) && showStationName(rx.getRdsStationName());
     needRedraw |= (mode & RDS_RT) && showRadioText(rx.getRdsVersionCode()? rx.getRdsText2B() : rx.getRdsText2A());

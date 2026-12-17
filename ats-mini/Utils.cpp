@@ -19,6 +19,22 @@ extern ButtonTracker pb1;
 
 // Current sleep status, returned by sleepOn()
 static bool sleep_on = false;
+#ifdef ATS_LOCAL_FM_LAB
+static bool pendingSleep, pendingShutdown;
+
+void receiverPowerTick()
+{
+  if(internetRadio::ownsRadio()) return;
+  if(pendingShutdown) {
+    pendingShutdown = false;
+    receiverShutdown();
+  }
+  if(pendingSleep) {
+    pendingSleep = false;
+    sleepOn(true);
+  }
+}
+#endif
 
 // esp_timer includes time spent in light sleep and is independent of the clock.
 uint16_t offTimerMinutes = 0;
@@ -51,7 +67,7 @@ static void holdOutput(int pin, int level)
 void receiverShutdown()
 {
 #ifdef ATS_LOCAL_FM_LAB
-  if(!internetRadio::stopForPower()) return;
+  if(!internetRadio::stopForPower()) { pendingShutdown = true; return; }
 #endif
 #ifdef ATS_UNIVERSAL
   internetRadio::stop();
@@ -313,7 +329,15 @@ static bool muteStock(uint8_t mode, int x, bool muteAmp)
 }
 #endif
 
+#ifdef ATS_LOCAL_FM_LAB
+static bool requestedMute[MUTE_TEMP + 1];
+bool muteRequested(uint8_t mode) { return requestedMute[mode]; }
+#endif
+
 bool muteOn(uint8_t mode, int x, bool muteAmp) {
+#ifdef ATS_LOCAL_FM_LAB
+  if(mode <= MUTE_TEMP && (x == 0 || x == 1)) requestedMute[mode] = x;
+#endif
 #ifdef ATS_UNIVERSAL
   return usesAdc1Audio() ? muteModified(mode, x, muteAmp) : muteStock(mode, x, muteAmp);
 #elif defined(ATS_ADC1_MOD)
@@ -329,7 +353,7 @@ bool muteOn(uint8_t mode, int x, bool muteAmp) {
 bool sleepOn(int x)
 {
 #ifdef ATS_LOCAL_FM_LAB
-  if(x == 1 && !internetRadio::stopForPower()) return sleep_on;
+  if(x == 1 && !internetRadio::stopForPower()) { pendingSleep = true; return sleep_on; }
 #endif
 #ifdef ATS_UNIVERSAL
   if(x == 1) internetRadio::stop();

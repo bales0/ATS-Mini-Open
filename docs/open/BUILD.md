@@ -13,7 +13,7 @@ V běžném VS Code sestavte přijímač pomocí rozšíření **PlatformIO IDE*
 | `probe-n8r2` | ověřený bench ADC1_MOD | 8 MiB / 2 MiB QSPI | `hardware/adc1_probe`, `probe-n8r2` |
 | `probe-n16r8` | ověřený bench ADC1_MOD | 16 MiB / 8 MiB OPI | `hardware/adc1_probe`, `probe-n16r8` |
 
-Upstream nabízí také `esp32s3-ospi`, který používá 8MiB flash nastavení s OPI PSRAM. Varianta `open-n16r8` má hlavičku pro 16 MiB a záměrně používá stejnou tabulku oddílů v prvních 8 MiB. Oba app sloty mají 3 MiB. Skript po kompilaci porovná skutečnou délku app binárky s kapacitou každého slotu. Před zápisem ověřte stávající oddíly a postup [obnovy](RECOVERY.md). Revize V4/V4B sama o sobě velikost ani typ paměti nezaručuje. [Upstream build](https://esp32-si4732.github.io/ats-mini/development.html) · [Tabulka modulů Espressif](https://documentation.espressif.com/esp32-s3-wroom-1_wroom-1u_datasheet_en.pdf)
+Arduino CLI používá výchozí soubor oddílů sketche pro 8 MiB. Pro využití celé 16MiB flash zvolte v PlatformIO `universal-n16r8`. Před zápisem ověřte modul a postup [migrace](RECOVERY.md). Revize desky sama o sobě velikost ani typ paměti nezaručuje.
 
 ## PlatformIO
 
@@ -32,7 +32,7 @@ pio run -e universal-n8r2
 pio run -e universal-n16r8
 ```
 
-Balík platformy pioarduino dodává Arduino ESP32 3.3.13. Oba profily používají stejné verze knihoven a stejnou tabulku oddílů jako odpovídající profily Arduino CLI. Aplikační `firmware.bin` a sloučený `firmware.factory.bin` najdete v `.pio/build/<environment>/`. Před použitím úlohy **Upload** u daného profilu ověřte paměť a rozložení flash podle [postupu obnovy](RECOVERY.md). Oba univerzální obrazy při prvním spuštění použijí STOCK. Zapojení změníte v **Settings → HW wiring** a volba se použije po restartu. [Vydání pioarduino](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)
+Balík platformy pioarduino dodává Arduino ESP32 3.3.13. Oba profily používají stejné verze knihoven a rozdílné tabulky oddílů podle kapacity flash. Aplikační `firmware.bin` a sloučený `firmware.factory.bin` najdete v `.pio/build/<environment>/`. Před použitím úlohy **Upload** u daného profilu ověřte paměť a rozložení flash podle [postupu obnovy](RECOVERY.md). Oba univerzální obrazy při prvním spuštění použijí STOCK. Zapojení změníte v **Settings → HW wiring** a volba se použije po restartu. [Vydání pioarduino](https://github.com/pioarduino/platform-espressif32/releases/tag/55.03.313)
 
 ## Příkazy Arduino CLI
 
@@ -65,7 +65,5 @@ arduino-cli compile --jobs 8 --warnings all --profile probe-n16r8 --build-path b
 make -C ats-mini test
 python3 -m unittest discover -s tests/host
 ```
-
-Skript pro Arduino CLI před případným ručním uploadem ověří variantu paměti a generaci OTA. Generace `1` patří pevnému STOCK, `129` pevnému ADC1_MOD a `130` univerzálnímu firmwaru. První přechod mezi těmito generacemi použije [postup přes USB](RECOVERY.md). V univerzálním firmwaru stačí po fyzické změně zapojení vybrat odpovídající volbu v menu. [Profily a lokální knihovny Arduino CLI](https://arduino.github.io/arduino-cli/1.6/sketch-project-file/)
 
 Připnuté závislosti a jejich revize jsou v [auditu](LICENSE_AUDIT.md).

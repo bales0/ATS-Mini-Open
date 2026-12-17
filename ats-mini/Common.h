@@ -28,17 +28,9 @@ static constexpr const lgfx::IFont* FONT_DIGITS  = &lgfx::fonts::Font7;  // 48px
 #define AUTHORS_LINE4  "Marat Fayzullin"
 
 #define VER_APP        250  // Firmware version
-#ifdef ATS_UNIVERSAL
-#define VER_OTA        130  // Firmware with selectable ADC pin routing.
-#elif defined(ATS_ADC1_MOD)
-#define VER_OTA        129  // Different GPIO ownership requires a matching image.
-#else
-#define VER_OTA          1  // OTA compatibility; bump when a full USB flash is required
-#endif
 #define VER_SETTINGS    71  // Settings version
 #define VER_MEMORIES    71  // Memories version
 #define VER_BANDS       73  // Bands and VFO slots version
-#define VER_STORAGE      0  // LittleFS storage version
 
 // Modes
 #define FM            0
@@ -248,7 +240,7 @@ extern const int CALMax;
 
 static inline bool isSSB() { return(currentMode>FM && currentMode<AM); }
 
-void useBand(Band *band);
+bool useBand(Band *band, bool confirmFm = false);
 void setEncoderHalfStep(bool enabled);
 uint16_t getReceiverFrequency(uint32_t freq);
 int getCurrentBFO();
@@ -288,6 +280,11 @@ bool scanSweep(uint32_t from, uint32_t to, uint32_t step, ScanSample sample, voi
 void scanRun(uint32_t centerFreq, uint32_t step);
 float scanGetRSSI(uint32_t freq);
 float scanGetSNR(uint32_t freq);
+bool etmActive();
+bool etmTick();
+void etmClick(bool shortPress);
+void etmRotate(int amount);
+void etmDraw(int x, int y, int width);
 
 // Station.c
 const char *getStationName();
@@ -295,6 +292,8 @@ const char *getRadioText();
 const char *getProgramInfo();
 const char *getRdsTime();
 uint16_t getRdsPiCode();
+uint16_t getStableRdsPiCode();
+const char *getLiveRdsName();
 void clearStationInfo();
 bool checkRds();
 bool identifyFrequency(uint32_t freq, bool periodic = false);

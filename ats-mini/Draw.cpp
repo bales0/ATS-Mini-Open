@@ -6,6 +6,7 @@
 #include "Menu.h"
 #include "BleMode.h"
 #include "Draw.h"
+#include "InternetRadio.h"
 
 //
 // Draw preferences write indicator
@@ -451,6 +452,41 @@ void drawScreen()
 
   // Clear screen buffer
   spr.fillSprite(TH.bg);
+
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) {
+    const bool czech = digitalCzech();
+    const auto tune = internetRadio::labTuning();
+    const auto audio = internetRadio::labAudioStatus();
+    const bool confirmed = tune.confirmed && millis() - tune.measuredAt < 1200;
+    char line[48];
+    drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+    spr.setTextDatum(MC_DATUM);
+    spr.setTextColor(TH.freq_text);
+    spr.drawString(internetRadio::labOirt() ? "LOCAL FM OIRT" : "LOCAL FM CCIR", 221, 35, FONT_DEFAULT);
+    const auto khz = (confirmed ? tune.confirmed : tune.requested) / 1000;
+    snprintf(line, sizeof(line), "%s%lu.%02lu MHz", confirmed ? "" : (czech ? "Cil " : "Target "),
+             static_cast<unsigned long>(khz / 1000), static_cast<unsigned long>((khz % 1000) / 10));
+    spr.drawString(line, 221, 69, FONT_DEFAULT);
+    spr.drawString(tune.tone ? (czech ? "Ton 1 kHz" : "1 kHz tone") : "Internet radio", 221, 86, FONT_SMALL);
+    if(audio.measured && confirmed)
+      snprintf(line, sizeof(line), "R%u S%u%s", audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
+    else snprintf(line, sizeof(line), "R-- S--");
+    spr.drawString(line, 221, 104, FONT_DEFAULT);
+    if(confirmed && tune.confirmed != tune.requested) {
+      const auto target = tune.requested / 1000;
+      snprintf(line, sizeof(line), "%s %lu.%02lu MHz", czech ? "Cil" : "Target",
+               static_cast<unsigned long>(target / 1000), static_cast<unsigned long>((target % 1000) / 10));
+      spr.drawString(line, 221, 130, FONT_SMALL);
+    }
+    else if(!confirmed && internetRadio::busy())
+      spr.drawString(czech ? "Ladim" : "Tuning", 221, 130, FONT_SMALL);
+    spr.drawString(internetRadio::description(czech), 221, 155, FONT_SMALL);
+    drawSideBar(CMD_LOCAL_FM_LAB, MENU_OFFSET_X, MENU_OFFSET_Y);
+    spr.pushSprite(0, 0);
+    return;
+  }
+#endif
 
 #ifdef ATS_ADC1_MOD
   if(currentCmd == CMD_DIGITAL) {

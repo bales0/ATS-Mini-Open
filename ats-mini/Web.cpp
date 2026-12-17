@@ -1,5 +1,7 @@
 #include "Web.h"
 #include "Common.h"
+#include "DxStations.h"
+#include "DxLog.h"
 #include "Digital.h"
 #include "InternetRadio.h"
 #ifdef ATS_ADC1_MOD
@@ -19,7 +21,6 @@
 #include "Splash.h"
 #include "Screenshot.h"
 #include "BleMode.h"
-#include "Ota.h"
 #include "Patches.h"
 #include "PageTemplate.h"
 #include "PageCommon.h"
@@ -27,7 +28,6 @@
 #include "PageMemory.h"
 #include "PageConfig.h"
 #include "PageWiFi.h"
-#include "PageUpdate.h"
 #include "PagePatches.h"
 
 #include <new>
@@ -222,10 +222,6 @@ static void webSetWiFi(AsyncWebServerRequest *request);
 static void webSetMemories(AsyncWebServerRequest *request);
 static void webUploadSplash(AsyncWebServerRequest *request, const String &filename,
                             size_t index, uint8_t *data, size_t len, bool final);
-static void webUploadFirmwareComplete(AsyncWebServerRequest *request);
-static void webUpdatePage(AsyncWebServerRequest *request, const OtaStatus &status = otaStatus(), int code = 0);
-static void webUploadFirmware(AsyncWebServerRequest *request, const String &filename,
-                              size_t index, uint8_t *data, size_t len, bool final);
 static void webPatchesPage(AsyncWebServerRequest *request);
 static void webPatchesComplete(AsyncWebServerRequest *request);
 static void webUploadPatch(AsyncWebServerRequest *request, const String &filename,
@@ -334,7 +330,6 @@ void webScreenshotTick()
 // in the loop so these potentially blocking operations cannot delay it.
 bool webTick()
 {
-  otaTick();
   bool redraw = patchesTick();
   std::unique_lock<std::mutex> lock(configSettings.mutex);
   if(configSettings.pending)
@@ -428,6 +423,169 @@ bool webTick()
 //
 // Initialize internal web server
 //
+static bool dxCoordinate(const String &value, double limit, int32_t &coordinate)
+{
+  if(!value.length()) return false;
+  char *end;
+  const double number = strtod(value.c_str(), &end);
+  if(end == value.c_str() || *end || !std::isfinite(number) || std::abs(number) > limit) return false;
+  coordinate = std::lround(number * 1000000);
+  return true;
+}
+
+static void webDx()
+{
+  static const char *page = R"HTML(
+<H1>DX</H1>
+<FORM METHOD="POST" ACTION="/dx">
+<H2>Receiver location</H2>
+<P>Set latitude and longitude in decimal degrees, or enter a Maidenhead locator.</P>
+<LABEL>Latitude <INPUT NAME="lat" VALUE="{{lat}}"></LABEL>
+<LABEL>Longitude <INPUT NAME="lon" VALUE="{{lon}}"></LABEL>
+<LABEL>Locator <INPUT NAME="grid" MAXLENGTH="8"></LABEL>
+<BUTTON NAME="action" VALUE="save">Save position</BUTTON>
+<BUTTON NAME="action" VALUE="clear">Clear position</BUTTON>
+</FORM>
+<H2>Offline databases</H2>
+<P>FM: {{fm}}. AM/SW: {{sw}}.</P>
+<P>Upload a converted ATDX file. A successful upload is checked on the receiver before replacing the existing file. Reload this page for the result.</P>
+<FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/fm">
+<LABEL>FM <INPUT TYPE="file" NAME="database" ACCEPT=".atdx" REQUIRED></LABEL>
+<BUTTON>Upload FM</BUTTON> <A HREF="/dx/fm">Download FM</A>
+</FORM>
+<FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/sw">
+<LABEL>AM/SW <INPUT TYPE="file" NAME="database" ACCEPT=".atdx" REQUIRED></LABEL>
+<BUTTON>Upload AM/SW</BUTTON> <A HREF="/dx/sw">Download AM/SW</A>
+</FORM>
+<H2>RX DX log</H2>
+<P><A HREF="/dx/log.csv">Download CSV</A>. FT8 automatic logging: {{autolog}}.</P>
+<FORM METHOD="POST" ACTION="/dx/log">
+<BUTTON NAME="action" VALUE="enable">Enable FT8 auto log</BUTTON>
+<BUTTON NAME="action" VALUE="disable">Disable FT8 auto log</BUTTON>
+</FORM>
+<FORM METHOD="POST" ACTION="/dx/log">
+<LABEL>Type CLEAR to delete the log <INPUT NAME="confirm" MAXLENGTH="5" REQUIRED></LABEL>
+<BUTTON NAME="action" VALUE="clear">Delete log</BUTTON>
+</FORM>
+)HTML";
+  server.on("/dx", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    const auto position = dx::home();
+    request->send(200, "text/html", webPage(page, "DX", {
+      {"lat", position.valid() ? String(position.latitude / 1e6, 6) : String()},
+      {"lon", position.valid() ? String(position.longitude / 1e6, 6) : String()},
+      {"fm", dx::databaseStatus(dx::Kind::Fm)}, {"sw", dx::databaseStatus(dx::Kind::Shortwave)},
+      {"autolog", dx::autoLog() ? "on" : "off"}
+    }, {{"navigation", [](String &out) { webNavigation(out, "/dx"); }}}));
+  });
+  server.on("/dx", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!request->hasParam("action", true)) return request->send(400);
+    dx::Location position;
+    const auto action = request->getParam("action", true)->value();
+    if(action == "save")
+    {
+      if(!request->hasParam("grid", true) || !request->hasParam("lat", true) ||
+         !request->hasParam("lon", true)) return request->send(400);
+      auto grid = request->getParam("grid", true)->value();
+      grid.trim();
+      const bool valid = grid.length() ? dx::locator(grid.c_str(), position) :
+        dxCoordinate(request->getParam("lat", true)->value(), 90, position.latitude) &&
+        dxCoordinate(request->getParam("lon", true)->value(), 180, position.longitude);
+      if(!valid) return request->send(400, "text/plain", "Invalid receiver location");
+    }
+    else if(action != "clear") return request->send(400);
+    if(!dx::setHome(position)) return request->send(503, "text/plain", "Position save unavailable");
+    request->redirect("/dx");
+  });
+
+  server.on("/dx/log.csv", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!diskAvailable() || !LittleFS.exists(dx::logPath)) return request->send(404);
+    request->send(LittleFS, dx::logPath, "text/csv", true);
+  });
+  server.on("/dx/log", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!request->hasParam("action", true)) return request->send(400);
+    const auto action = request->getParam("action", true)->value();
+    if(action == "clear")
+    {
+      if(!request->hasParam("confirm", true) || request->getParam("confirm", true)->value() != "CLEAR")
+        return request->send(400, "text/plain", "Type CLEAR to delete the RX log");
+      if(!dx::clearLog()) return request->send(503, "text/plain", "Log unavailable");
+    }
+    else if(action == "enable" || action == "disable")
+    {
+      if(!dx::setAutoLog(action == "enable")) return request->send(503, "text/plain", "Settings unavailable");
+    }
+    else return request->send(400);
+    request->redirect("/dx");
+  });
+
+  for(auto kind : {dx::Kind::Fm, dx::Kind::Shortwave})
+  {
+    const char *route = kind == dx::Kind::Fm ? "/dx/fm" : "/dx/sw";
+    server.on(route, HTTP_GET, [kind](AsyncWebServerRequest *request) {
+      if(!webIsAuthenticated(request)) return request->requestAuthentication();
+      if(!LittleFS.exists(dx::databasePath(kind))) return request->send(404);
+      request->send(LittleFS, dx::databasePath(kind), "application/octet-stream", true);
+    });
+    server.on(route, HTTP_POST, [kind](AsyncWebServerRequest *request) {
+      if(!webIsAuthenticated(request)) return request->requestAuthentication();
+      if(request->getResponse()) return;
+      if(!request->_tempObject || !request->hasParam("database", true, true))
+        return request->send(400, "text/plain", "Select one ATDX file");
+      request->_tempFile.close();
+      if(!LittleFS.rename(dx::uploadPath(kind), dx::pendingPath(kind)))
+        return request->send(503, "text/plain", "Could not queue database verification");
+      request->redirect("/dx");
+    }, [kind](AsyncWebServerRequest *request, const String &filename, size_t index,
+             uint8_t *data, size_t len, bool) {
+      if(!webIsAuthenticated(request) || request->getResponse()) return;
+#ifdef ATS_ADC1_MOD
+      if(digitalRunning()) return request->send(409, "text/plain", "Stop the decoder before updating databases");
+#endif
+      if(!index)
+      {
+        static std::atomic<bool> receiving{false};
+        if(request->_tempObject || !filename.endsWith(".atdx")) return request->send(400);
+        if(receiving.exchange(true)) return request->send(409, "text/plain", "Database upload busy");
+        if(LittleFS.exists(dx::pendingPath(kind)))
+        {
+          receiving = false;
+          return request->send(409, "text/plain", "Database verification still pending");
+        }
+#ifdef ATS_LOCAL_FM_LAB
+        if(!internetRadio::takeLabFlash(false))
+        {
+          receiving = false;
+          return request->send(409, "text/plain", "Local FM active");
+        }
+#endif
+        request->onDisconnect([request, kind]() {
+          request->_tempFile.close();
+          LittleFS.remove(dx::uploadPath(kind));
+#ifdef ATS_LOCAL_FM_LAB
+          internetRadio::releaseLabFlash(false);
+#endif
+          receiving = false;
+        });
+        request->client()->setRxTimeout(15);
+        LittleFS.remove(dx::uploadPath(kind));
+        const auto total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+        const auto needed = request->contentLength();
+        if(used >= total || total - used <= 65536 || needed > total - used - 65536)
+          return request->send(507, "text/plain", "Insufficient LittleFS space for safe replacement");
+        request->_tempObject = calloc(1, 1);
+        if(!request->_tempObject) return request->send(503);
+        request->_tempFile = LittleFS.open(dx::uploadPath(kind), "w");
+      }
+      if(!request->_tempFile || request->_tempFile.write(data, len) != len)
+        request->send(507, "text/plain", "Database write failed");
+    });
+  }
+}
+
 void webInit()
 {
   // Reload authentication on each network initialization, but register routes once.
@@ -659,71 +817,35 @@ void webInit()
   // This method saves configuration form contents
   server.on("/setconfig", HTTP_POST, webSetConfig, webUploadSplash);
 
-  // Register subpaths first: the server also matches /update to /update/... .
-  server.on("/update/upload", HTTP_POST, webUploadFirmwareComplete, webUploadFirmware);
-  server.on("/update", HTTP_GET, [](AsyncWebServerRequest *request) {
-    if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    webUpdatePage(request, otaStatus(), 200);
-  });
-  server.on("/update", HTTP_POST, [](AsyncWebServerRequest *request) {
-    if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    if(!otaRequestLatest(request->hasParam("action", true) && request->getParam("action", true)->value() == "install"))
-      return webUpdatePage(request, {OTA_FAILED, "An update is already in progress."}, 409);
-    request->redirect("/update");
-  });
-
   server.on("/patches", HTTP_GET, webPatchesPage);
   server.on("/patches", HTTP_POST, webPatchesComplete, webUploadPatch);
+
+  webDx();
 
   // Start web server
   server.begin();
 }
 
-static void webUploadFirmware(AsyncWebServerRequest *request, const String &filename,
-                              size_t index, uint8_t *data, size_t len, bool)
-{
-  if(!webIsAuthenticated(request) || request->getResponse()) return;
-
-  if(!index)
-  {
-    if(!filename.endsWith(".bin"))
-      return webUpdatePage(request, {OTA_FAILED, "Select a firmware .bin file."});
-    const auto *param = request->getParam("size", true);
-    if(!param) return webUpdatePage(request, {OTA_FAILED, "Invalid firmware size."});
-    size_t imageSize = strtoul(param->value().c_str(), nullptr, 10);
-    // Round-trip the number to reject signs, whitespace, suffixes, and overflow.
-    if(!imageSize || imageSize > request->contentLength() || String(imageSize) != param->value())
-      return webUpdatePage(request, {OTA_FAILED, "Invalid firmware size."});
-    if(!otaBegin(imageSize))
-      return webUpdatePage(request, {OTA_FAILED, "An update is already in progress."}, 409);
-    request->client()->setRxTimeout(15);
-    request->onDisconnect([]() { otaEndUpload(); });
-  }
-
-  if(!otaWrite(data, len)) return webUpdatePage(request);
-}
-
-static void webUploadFirmwareComplete(AsyncWebServerRequest *request)
-{
-  if(!webIsAuthenticated(request)) return request->requestAuthentication();
-  if(request->getResponse()) return; // Preserve an upload error queued above.
-  if(!request->hasParam("firmware", true, true))
-    return webUpdatePage(request, {OTA_FAILED, "No complete firmware uploaded."});
-  otaFinish();
-  webUpdatePage(request);
-}
-
 static void webUploadSplash(AsyncWebServerRequest *request, const String &filename,
                             size_t index, uint8_t *data, size_t len, bool final)
 {
-  if(!webIsAuthenticated(request)) return;
+  if(!webIsAuthenticated(request) || request->getResponse()) return;
 
   if(index == 0)
   {
+    if(request->_tempObject) return request->send(400, "text/plain", "Select one splash image.");
+#ifdef ATS_LOCAL_FM_LAB
+    if(!internetRadio::takeLabFlash(false)) return request->send(409, "text/plain", "Local FM is active.");
+#endif
     LittleFS.remove(SPLASH_TEMP_PATH);
 
     SplashUploadState *state = static_cast<SplashUploadState *>(calloc(1, sizeof(SplashUploadState)));
-    if(!state) return;
+    if(!state) {
+#ifdef ATS_LOCAL_FM_LAB
+      internetRadio::releaseLabFlash(false);
+#endif
+      return request->send(503, "text/plain", "Not enough memory to receive the image.");
+    }
 
     request->_tempObject = state;
     request->onDisconnect([request, state]() {
@@ -732,6 +854,9 @@ static void webUploadSplash(AsyncWebServerRequest *request, const String &filena
 
       // Discard an upload that was not installed by webSetConfig().
       LittleFS.remove(SPLASH_TEMP_PATH);
+#ifdef ATS_LOCAL_FM_LAB
+      internetRadio::releaseLabFlash(false);
+#endif
     });
 
     // The browser filter is only advisory, so enforce the extension here too.
@@ -803,7 +928,8 @@ void webSetConfig(AsyncWebServerRequest *request)
 {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
 #ifdef ATS_LOCAL_FM_LAB
-  if(internetRadio::ownsRadio()) return request->send(409, "text/plain", "Local FM is active.");
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return request->send(409, "text/plain", "Local FM is active.");
 #endif
 
   int layout, region, stereo, brightness, sleepTimer, sleepMode, offTimer;
@@ -935,6 +1061,10 @@ void webSetConfig(AsyncWebServerRequest *request)
 static void webSetWiFi(AsyncWebServerRequest *request)
 {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return request->send(409, "text/plain", "Local FM is active.");
+#endif
 
   int wifiMode;
   if(!webConfigNumber(request, "wifimode", wifiMode, 0, getTotalWiFiModes() - 1))
@@ -1117,6 +1247,10 @@ static const String webRadioPage()
 static void webSetMemories(AsyncWebServerRequest *request)
 {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return request->send(409, "text/plain", "Local FM is active.");
+#endif
 
   // Validate a complete replacement before modifying any live slots.
   Memory *pending = static_cast<Memory *>(ps_calloc(getTotalMemories(), sizeof(Memory)));
@@ -1400,29 +1534,6 @@ static const String webWiFiPage()
   });
 }
 
-// Explicit request errors leave the active operation's status unchanged.
-static void webUpdatePage(AsyncWebServerRequest *request, const OtaStatus &status, int code)
-{
-  const bool busy = status.phase == OTA_CHECK_QUEUED || status.phase == OTA_QUEUED ||
-                    status.phase == OTA_CONNECTING || status.phase == OTA_WRITING;
-  const bool complete = status.phase == OTA_COMPLETE || status.phase == OTA_REBOOT_PENDING;
-  const bool available = status.phase == OTA_AVAILABLE;
-  const char *refresh = complete? pageUpdateComplete : busy? pageUpdateBusy : "";
-  const String page = webPage(pageUpdate, pageUpdateTitle, {
-    {"title", pageUpdateTitle},
-    {"message", status.message},
-    {"action", available? "install" : "check"}, {"disabled", busy || complete? "DISABLED" : ""},
-    {"button", available? "Update" : "Check for updates"}, {"refresh", refresh}
-  }, {
-    {"navigation", [](String &out) { webNavigation(out, "/update"); }}
-  });
-  if(!code) code = status.phase == OTA_FAILED? 400 : 200;
-  AsyncWebServerResponse *response = request->beginResponse(code, "text/html", page);
-  response->addHeader("Cache-Control", "no-store");
-  response->addHeader("Connection", "close");
-  request->send(response);
-}
-
 static PatchUpload *webPatchBegin(AsyncWebServerRequest *request)
 {
   if(request->_tempObject) return static_cast<PatchUpload *>(request->_tempObject);
@@ -1459,6 +1570,10 @@ static void webUploadPatch(AsyncWebServerRequest *request, const String &filenam
                            size_t index, uint8_t *data, size_t len, bool final)
 {
   if(!webIsAuthenticated(request) || request->getResponse()) return;
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return request->send(409, "text/plain", "Local FM is active.");
+#endif
   if(filename.isEmpty() && index == 0 && len == 0 && final) return;
   PatchUpload *state = webPatchBegin(request);
   if(!state) return request->send(503, "text/plain", "Not enough memory to process the patch set.");
@@ -1480,6 +1595,10 @@ static void webUploadPatch(AsyncWebServerRequest *request, const String &filenam
 static void webPatchesComplete(AsyncWebServerRequest *request)
 {
   if(!webIsAuthenticated(request)) return request->requestAuthentication();
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return request->send(409, "text/plain", "Local FM is active.");
+#endif
   if(request->getResponse()) return;
   if(request->hasParam("delete", true))
   {

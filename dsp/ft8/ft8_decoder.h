@@ -23,6 +23,9 @@ struct Ft8Message {
     int syncScore;
     std::string text;
     float snrDb; // Estimated in a 2500 Hz reference bandwidth, NaN if unavailable.
+    std::array<char, 12> sender{};
+    std::array<char, 5> grid{};
+    std::array<char, 8> report{};
 };
 
 struct FtDriftRetry {
