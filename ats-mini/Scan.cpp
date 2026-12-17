@@ -82,6 +82,7 @@ static bool scanMeasure(uint32_t freq, uint8_t& rssi, uint8_t& snr)
 
 bool scanSweep(uint32_t from, uint32_t to, uint32_t step, ScanSample sample, void *context)
 {
+  dx::cancelConditions();
   const Band *band = getCurrentBand();
   if(!step || !sample || from > to ||
      !isFreqInBand(band, from) || !isFreqInBand(band, to)) return(false);
@@ -229,6 +230,11 @@ void etmStart()
 } // namespace
 
 bool etmActive() { return etmPhase != EtmPhase::Idle; }
+unsigned etmLastCount(uint32_t &utc)
+{
+  utc = etmUtc;
+  return etmCount;
+}
 
 bool etmTick()
 {

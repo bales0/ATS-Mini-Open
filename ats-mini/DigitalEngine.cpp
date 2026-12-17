@@ -2180,6 +2180,14 @@ void setDial(uint32_t hz, int sideband) {
   session.dial = (hz << 2) | uint32_t(sideband + 1);
 }
 
+bool ft8Monitoring() {
+  if(!session.requested || session.config.mode != Mode::Ft8 || session.rfBusy || !session.capturing) return false;
+  portENTER_CRITICAL(&snapshotLock);
+  const bool active = output.state == State::Receiving || output.state == State::Busy;
+  portEXIT_CRITICAL(&snapshotLock);
+  return active;
+}
+
 void snapshot(Snapshot &copy) {
   portENTER_CRITICAL(&snapshotLock);
   copy = output;

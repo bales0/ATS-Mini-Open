@@ -208,6 +208,7 @@ void poll(bool validUtc);
 void invalidate();
 void setRfBusy(bool busy);
 void setDial(uint32_t hz, int sideband);
+bool ft8Monitoring();
 void snapshot(Snapshot &output);
 unsigned ft8ResultsSince(uint32_t &sequence, Result *results, unsigned capacity);
 

@@ -13,7 +13,13 @@ Location home();
 
 void openInfo();
 void rotateInfo(int amount);
-void toggleRadar();
+void nextStationView();
+bool stationMapVisible();
+void drawStationMap();
+struct SolarPosition;
+void drawWorldMap(const char *title, Location origin, const SolarPosition *sun = nullptr, bool zoom = false);
+void worldMarker(Location point, bool selected = false);
+void worldCaption(const char *caption, const char *controls);
 bool tick(bool visible);
 void drawInfo(int x, int y, int width);
 void radarGrid(int x, int y, int radius);

@@ -281,6 +281,7 @@ void scanRun(uint32_t centerFreq, uint32_t step);
 float scanGetRSSI(uint32_t freq);
 float scanGetSNR(uint32_t freq);
 bool etmActive();
+unsigned etmLastCount(uint32_t &utc);
 bool etmTick();
 void etmClick(bool shortPress);
 void etmRotate(int amount);

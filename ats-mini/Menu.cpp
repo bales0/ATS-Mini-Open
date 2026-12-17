@@ -1724,6 +1724,7 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_AMP_CLASS:  doAmpClass();break;
     case CMD_DSP_PATCHES: doDspPatches(scrollDirection * enc);break;
     case CMD_STATION_INFO: dx::rotateInfo(scrollDirection * enc);break;
+    case CMD_HF_CONDITIONS: dx::rotateConditions(scrollDirection * enc);break;
     case CMD_ETM:         etmRotate(scrollDirection * enc);break;
     case CMD_SETTINGS:   doSettings(scrollDirection * enc);break;
     case CMD_BRT:        doBrt(enca);break;
@@ -1762,7 +1763,7 @@ bool clickHandler(uint16_t cmd, bool shortPress)
 #endif
     case CMD_MENU:     clickMenu(menuIdx, shortPress);break;
     case CMD_STATION_INFO:
-      if(shortPress) dx::toggleRadar();
+      if(shortPress) dx::nextStationView();
       else currentCmd = CMD_SETTINGS;
       break;
     case CMD_ETM: etmClick(shortPress); break;
@@ -2668,8 +2669,6 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_MENU:       drawMenu(x, y);       break;
     case CMD_STATION_INFO: dx::drawInfo(x, y, MENU_WIDTH); break;
     case CMD_ETM:        etmDraw(x, y, MENU_WIDTH); break;
-    case CMD_WEATHER:
-    case CMD_HF_CONDITIONS: dx::drawConditions(x, y, MENU_WIDTH); break;
     case CMD_RX_LOG:     dx::drawLog(x, y, MENU_WIDTH); break;
     case CMD_SETTINGS:   drawSettings(x, y);   break;
 #ifdef ATS_UNIVERSAL

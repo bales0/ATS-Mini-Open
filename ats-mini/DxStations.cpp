@@ -1,4 +1,7 @@
 #include "DxStations.h"
+#include "DxWorldLand.h"
+#include "DxWorldCoast.h"
+#include "DxSolar.h"
 
 #include "Common.h"
 #include "Digital.h"
@@ -38,15 +41,17 @@ struct Selection {
   int advance = 0;
   uint16_t pi = 0;
   unsigned minute = 0, weekday = 0, date = 0;
-  bool clock = false, seasonal = true, radar = false, ready = false, manual = false;
+  bool clock = false, seasonal = true, ready = false, manual = false;
   Location origin;
   double bestDistance = INFINITY;
   bool bestPi = false;
-  Direction radarPoints[24]{};
+  Location radarPoints[24]{};
   unsigned radarCount = 0;
   char text[6][maxTextSize]{};
   char ps[9]{};
 } info;
+enum class StationView { List, Radar, World };
+StationView stationView = StationView::List;
 
 int slot(Kind kind) { return kind == Kind::Fm ? 0 : 1; }
 
@@ -218,8 +223,7 @@ void stepInfo(fs::File &file)
     const double km = direction(info.origin, entry.point).kilometres;
     if(info.radarCount < ITEM_COUNT(info.radarPoints))
     {
-      const auto bearing = direction(info.origin, entry.point);
-      if(std::isfinite(bearing.azimuth)) info.radarPoints[info.radarCount++] = bearing;
+      if(entry.point.valid()) info.radarPoints[info.radarCount++] = entry.point;
     }
     const bool stronger = entry.erp != unknownErp &&
                           (info.record.erp == unknownErp || entry.erp > info.record.erp);
@@ -311,7 +315,11 @@ bool setHome(Location position)
   return settings.putBytes("Location", &position, sizeof(position)) == sizeof(position);
 }
 
-void openInfo() { info = {}; }
+void openInfo()
+{
+  info = {};
+  stationView = StationView::List;
+}
 
 void rotateInfo(int amount)
 {
@@ -320,7 +328,158 @@ void rotateInfo(int amount)
   info.advance = amount > 0 ? 1 : -1;
 }
 
-void toggleRadar() { info.radar = !info.radar; }
+void nextStationView()
+{
+  stationView = StationView((int(stationView) + 1) % 3);
+}
+
+bool stationMapVisible() { return stationView == StationView::World; }
+
+namespace {
+constexpr int MapX = (DISPLAY_WIDTH - WorldWidth) / 2;
+constexpr int MapY = 19;
+double viewLon, viewLat, viewScale = 1;
+int sourceX[WorldWidth];
+
+int worldX(int32_t longitude)
+{
+  const double lon = longitude / 1e6 - viewLon;
+  const double delta = viewScale == 1 ? lon : std::remainder(lon, 360);
+  return MapX + int(std::floor((180 + delta * viewScale) * (WorldWidth - 1) / 360));
+}
+
+int worldY(int32_t latitude)
+{
+  return MapY + int(std::floor((90 - (latitude / 1e6 - viewLat) * viewScale) * (WorldHeight - 1) / 180));
+}
+}
+
+void drawWorldMap(const char *title, Location origin, const SolarPosition *sun, bool zoom)
+{
+  zoom = zoom && origin.valid();
+  viewScale = zoom ? 2 : 1;
+  viewLon = zoom ? origin.longitude / 1e6 : 0;
+  viewLat = zoom ? std::fmax(-45, std::fmin(45, origin.latitude / 1e6)) : 0;
+  spr.setTextDatum(MC_DATUM);
+  spr.setTextColor(TH.menu_hdr);
+  spr.drawString(title, DISPLAY_WIDTH / 2, 9, FONT_SMALL);
+  static float hourCos[WorldWidth];
+  static double cachedLongitude = NAN;
+  static double cachedViewLon = NAN, cachedScale = NAN;
+  if(cachedViewLon != viewLon || cachedScale != viewScale || (sun && cachedLongitude != sun->longitude))
+  {
+    cachedLongitude = sun ? sun->longitude : NAN;
+    cachedViewLon = viewLon;
+    cachedScale = viewScale;
+    for(int x = 0; x < WorldWidth; ++x)
+    {
+      const auto lon = viewLon + (360.0 * (x + .5) / WorldWidth - 180) / viewScale;
+      sourceX[x] = int(std::floor((lon + 540) * WorldWidth / 360)) % WorldWidth;
+      if(sun) hourCos[x] = std::cos((lon - sun->longitude) * Degree);
+    }
+  }
+  const double sinDecl = sun ? std::sin(sun->latitude * Degree) : 0;
+  const double cosDecl = sun ? std::cos(sun->latitude * Degree) : 0;
+  constexpr uint16_t colors[] = {0x0926, 0x4bce, 0x0044, 0x2129, 0x3230, 0x7450};
+  for(int y = 0; y < WorldHeight; ++y)
+  {
+    const double lat = viewLat + (90 - 180.0 * (y + .5) / WorldHeight) / viewScale;
+    const double latitude = lat * Degree;
+    const int row = int((90 - lat) * WorldHeight / 180);
+    const float vertical = std::sin(latitude) * sinDecl, horizontal = std::cos(latitude) * cosDecl;
+    int start = 0, previous = -1;
+    for(int x = 0; x <= WorldWidth; ++x)
+    {
+      int color = -1;
+      if(x < WorldWidth)
+      {
+        const int col = sourceX[x];
+        const bool land = WorldLand[row][col / 8] & (0x80 >> (col % 8));
+        const float altitude = sun ? vertical + horizontal * hourCos[x] : 1;
+        color = land + (altitude >= 0 ? 0 : altitude < -0.10452846f ? 2 : 4);
+      }
+      if(color != previous)
+      {
+        if(previous >= 0) spr.drawFastHLine(MapX + start, MapY + y, x - start, colors[previous]);
+        start = x;
+        previous = color;
+      }
+    }
+  }
+  for(int lon = -120; lon <= 120; lon += 60)
+  {
+    const auto x = worldX(lon * 1000000);
+    if(x >= MapX && x < MapX + WorldWidth) spr.drawFastVLine(x, MapY, WorldHeight, 0x3a6a);
+  }
+  for(int lat = -60; lat <= 60; lat += 30)
+  {
+    const auto y = worldY(lat * 1000000);
+    if(y >= MapY && y < MapY + WorldHeight) spr.drawFastHLine(MapX, y, WorldWidth, 0x3a6a);
+  }
+  if(zoom)
+  {
+    spr.setClipRect(MapX, MapY, WorldWidth, WorldHeight);
+    int lastX = 0, lastY = 0;
+    bool connected = false;
+    for(const auto point : WorldCoast)
+    {
+      if(point.lon == 32767) { connected = false; continue; }
+      const auto x = worldX(point.lon * 10000), y = worldY(point.lat * 10000);
+      if(connected && std::abs(x - lastX) < WorldWidth)
+        spr.drawLine(lastX, lastY, x, y, 0x6d53);
+      lastX = x;
+      lastY = y;
+      connected = true;
+    }
+    spr.clearClipRect();
+  }
+  if(origin.valid())
+  {
+    const int x = worldX(origin.longitude), y = worldY(origin.latitude);
+    spr.drawFastHLine(x - 4, y, 9, TFT_CYAN);
+    spr.drawFastVLine(x, y - 4, 9, TFT_CYAN);
+  }
+}
+
+void worldMarker(Location point, bool selected)
+{
+  if(!point.valid()) return;
+  const int x = worldX(point.longitude), y = worldY(point.latitude);
+  if(x < MapX || x >= MapX + WorldWidth || y < MapY || y >= MapY + WorldHeight) return;
+  spr.fillCircle(x, y, selected ? 4 : 2, selected ? TFT_YELLOW : TFT_WHITE);
+}
+
+void worldCaption(const char *caption, const char *controls)
+{
+  spr.setTextDatum(MC_DATUM);
+  spr.setTextColor(TH.text);
+  spr.drawString(caption, DISPLAY_WIDTH / 2, 142, FONT_DEFAULT);
+  spr.setTextColor(TH.text_muted);
+  spr.drawString(controls, DISPLAY_WIDTH / 2, 160, FONT_DEFAULT);
+}
+
+void drawStationMap()
+{
+  drawWorldMap(currentMode == FM ? "FM / World map" : "EiBi+ / World map", info.origin);
+  char caption[52];
+  if(streaming()) strlcpy(caption, "Receiver busy", sizeof(caption));
+  else if(!info.ready || !info.matches)
+    strlcpy(caption, !info.ready ? databaseStatus(currentMode == FM ? Kind::Fm : Kind::Shortwave)
+                               : "No candidates", sizeof(caption));
+  else
+  {
+    for(unsigned i = 0; i < info.radarCount; ++i) worldMarker(info.radarPoints[i]);
+    worldMarker(info.record.point, true);
+    const auto path = direction(info.origin, info.record.point);
+    if(std::isfinite(path.azimuth))
+      snprintf(caption, sizeof(caption), "%.24s  %.0f km / %.0f deg", info.text[0], path.kilometres, path.azimuth);
+    else if(info.record.point.valid())
+      snprintf(caption, sizeof(caption), "%.22s  %.1f / %.1f", info.text[0],
+               info.record.point.latitude / 1e6, info.record.point.longitude / 1e6);
+    else snprintf(caption, sizeof(caption), "%.25s  No coordinates", info.text[0]);
+  }
+  worldCaption(caption, "Cyan: home  Turn: select  Hold: list");
+}
 
 bool channelName(uint32_t hz, Kind kind, char (&name)[maxTextSize])
 {
@@ -417,9 +576,7 @@ bool tick(bool visible)
   if(info.hz != hz || info.kind != kind || info.pi != pi ||
      (kind == Kind::Shortwave && (info.date != date || info.minute != minute || info.clock != clock)))
   {
-    const bool radar = info.radar;
     info = {};
-    info.radar = radar;
     info.hz = hz;
     info.kind = kind;
     info.pi = pi;
@@ -490,14 +647,15 @@ void drawInfo(int x, int y, int width)
     return;
   }
   const auto path = direction(info.origin, info.record.point);
-  if(info.radar)
+  if(stationView == StationView::Radar)
   {
+    if(!info.origin.valid()) return line("Set home on DX web page", 54);
     if(!info.radarCount && std::isnan(path.azimuth)) return line("No bearing available", 54);
     const int cy = y + 66, radius = 30;
     const double scale = fm ? 500 : 10000;
     radarGrid(cx, cy, radius);
     for(unsigned i = 0; i < info.radarCount; ++i)
-      radarPoint(info.radarPoints[i], cx, cy, radius, scale, false);
+      radarPoint(direction(info.origin, info.radarPoints[i]), cx, cy, radius, scale, false);
     radarPoint(path, cx, cy, radius, scale, true);
     if(std::isnan(path.azimuth)) strlcpy(text, "Selected site unavailable", sizeof(text));
     else snprintf(text, sizeof(text), "%.0f km / %.0f deg", path.kilometres, path.azimuth);

@@ -9,6 +9,7 @@
 #include "Digital.h"
 #include "DxStations.h"
 #include "DxConditions.h"
+#include "DxHfActivity.h"
 #include "DxLog.h"
 #include "DigitalEngine.h"
 #include "Menu.h"
@@ -28,7 +29,8 @@ int option = 0;
 int row = 0;
 unsigned rfDepth = 0;
 dx::Location dxHome;
-bool ft8Radar;
+enum class Ft8View { Waterfall, Radar, World };
+Ft8View ft8View = Ft8View::Waterfall;
 
 constexpr int TimeSyncField = 20;
 constexpr int DepthField = 21;
@@ -382,7 +384,7 @@ void drawResults(const digital::Snapshot &data) {
     else snprintf(meta, sizeof(meta), "%s  %s", tr("No locator", "Bez lokatoru"), rf);
     drawText(meta, ChartX, 140, FONT_DEFAULT);
   }
-  if(!cw && !(ft8Details && ft8Radar) && active.hz >= 0 && active.hz < 3000) {
+  if(!cw && !(ft8Details && ft8View != Ft8View::Waterfall) && active.hz >= 0 && active.hz < 3000) {
     const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
     spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
   }
@@ -526,18 +528,22 @@ bool digitalTick() {
   if(currentCmd != CMD_DIGITAL && digitalRunning()) digitalStop();
   digital::poll(clockAvailable());
   if(!digitalRunning()) receiverCaptureAudio(false);
-  static uint32_t logAt, logSequence;
+  static uint32_t logAt, logSequence, logOptInSequence;
   static bool autoWasEnabled = false;
   const bool autoEnabled = dx::autoLog();
-  if(autoEnabled && !autoWasEnabled) digital::ft8ResultsSince(logSequence, nullptr, 0);
+  if(autoEnabled && !autoWasEnabled) digital::ft8ResultsSince(logOptInSequence, nullptr, 0);
   autoWasEnabled = autoEnabled;
-  if(autoEnabled && millis() - logAt >= 500) {
+  uint32_t utc = clockAvailable() ? time(nullptr) : 0;
+  dx::hfMonitorFt8(currentFrequency, digital::ft8Monitoring(), utc);
+  if(millis() - logAt >= 500) {
     logAt = millis();
     digital::Result rows[4];
     const unsigned count = digital::ft8ResultsSince(logSequence, rows, 4);
     for(unsigned i = 0; i < count; ++i) {
       const auto &row = rows[i];
-      dx::logFt8(row.utcUs / 1000000, row.rfHz, row.hz, row.snrDb, row.dt,
+      dx::hfNoteFt8(row.rfHz, row.utcUs / 1000000, row.sender, row.grid, row.snrDb, dxHome);
+      if(autoEnabled && int32_t(row.sequence - logOptInSequence) > 0)
+        dx::logFt8(row.utcUs / 1000000, row.rfHz, row.hz, row.snrDb, row.dt,
                  row.sender, row.grid, row.report, dxHome);
     }
   }
@@ -573,7 +579,7 @@ bool digitalClick(bool shortPress) {
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
   else if(!rfDepth && !dx::conditionsBusy() && !etmActive()) {
     row = 0;
-    ft8Radar = false;
+    ft8View = Ft8View::Waterfall;
     if(settings.mode == Mode::Ft8) dxHome = dx::home();
     digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
     if(digital::start(settings)) receiverCaptureAudio(true);
@@ -591,7 +597,7 @@ bool digitalPhysicalShortPress() {
 bool digitalLongPress() {
   if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
   if(!digitalRunning()) openSetup();
-  else if(settings.mode == Mode::Ft8) ft8Radar = !ft8Radar;
+  else if(settings.mode == Mode::Ft8) ft8View = Ft8View((int(ft8View) + 1) % 3);
   return true;
 }
 
@@ -599,6 +605,32 @@ void digitalDraw() {
   static digital::Snapshot data;
   digital::snapshot(data);
   char line[65];
+  if(digitalRunning() && settings.mode == Mode::Ft8 && ft8View == Ft8View::World) {
+    dx::drawWorldMap(tr("FT8 / World map", "FT8 / Mapa sveta"), dxHome);
+    const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
+    dx::Location selectedPoint;
+    for(int i = data.count - 1; i >= 0; --i) {
+      dx::Location point;
+      if(dx::locator(historyAt(data, i).grid, point)) {
+        dx::worldMarker(point);
+        if(i == selected) selectedPoint = point;
+      }
+    }
+    dx::worldMarker(selectedPoint, true);
+    if(selected >= 0) {
+      const auto &entry = historyAt(data, selected);
+      const auto path = dx::direction(dxHome, selectedPoint);
+      if(std::isfinite(path.azimuth))
+        snprintf(line, sizeof(line), "%s %s  %.0f km / %.0f deg", entry.sender, entry.grid, path.kilometres, path.azimuth);
+      else if(selectedPoint.valid())
+        snprintf(line, sizeof(line), "%s %s  %.1f / %.1f", entry.sender, entry.grid,
+                 selectedPoint.latitude / 1e6, selectedPoint.longitude / 1e6);
+      else snprintf(line, sizeof(line), "%.30s  %s", entry.text, tr("No locator", "Bez lokatoru"));
+    } else strlcpy(line, tr("Waiting for FT8", "Cekam na FT8"), sizeof(line));
+    dx::worldCaption(line, tr("Cyan: home  Turn: select  Hold 2s: waterfall",
+                             "Azurova: doma  Otocit: vyber  Drzet 2s: spektrum"));
+    return;
+  }
   snprintf(line, sizeof(line), "ADC1 Audio / %s", modeName(settings.mode));
   drawText(line, ChartX, 3);
   snprintf(line, sizeof(line), "%lu Hz %s", (unsigned long)currentFrequency, bandModeDesc[currentMode]);
@@ -636,8 +668,8 @@ void digitalDraw() {
   snprintf(line, sizeof(line), "%s  %s  %s  %s", stateName(data.state), clockLabel, wspr ? wsprLabel : depthLabel,
            quiet ? tr("listen off", "poslech vyp") : "");
   drawText(line, ChartX, 22, FONT_DEFAULT);
-  if(settings.mode == Mode::Ft8 && ft8Radar) {
-    drawText(tr("FT8 locator radar    Hold: waterfall", "Radar lokatoru FT8    Drzet: spektrum"), ChartX, 39, FONT_DEFAULT);
+  if(settings.mode == Mode::Ft8 && ft8View == Ft8View::Radar) {
+    drawText(tr("FT8 locator radar    Hold 2s: world map", "Radar FT8    Drzet 2s: mapa sveta"), ChartX, 39, FONT_DEFAULT);
     if(dxHome.valid()) {
       constexpr int RadarX = 129, RadarY = 76, Radius = 27;
       constexpr double ScaleKm = 10000;

@@ -490,3 +490,30 @@ Obě prostředí `verified` sestavením. Tabulky z výsledných obrazů se biná
 
 - N8R2 SHA-256 `1aaaf7dc87b0d4795c5318eb90a03b9ac9ebb89523ba01fb29a2e4873680c80a`
 - N16R8 SHA-256 `0d4834b20e5c53808f52d9bf57ff540fe13d06d6f9d61220fb62ae64f31aea08`
+
+## Offline mapa světa a samostatné obrazovky podmínek
+
+Navazuje na `e90236b8` v `main`. Mapa je stejná pro Station Info a FT8. Používá 4 032 B rastrových dat Natural Earth 1:110m, připravených z `ne_110m_land.geojson` v distribuci `v5.1.2`. Vykresluje se do stávajícího TFT sprite. Hostová kontrola vzorků souše a oceánu i vizuální náhled mapového podkladu prošly. [Natural Earth](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_land.geojson) · [Podmínky použití](https://www.naturalearthdata.com/about/terms-of-use/)
+
+Počasí přidává 24 hodinových hodnot ve dvou řadách a detail větru a tlaku. Kontrolní odpověď Open-Meteo pro veřejné souřadnice centra Prahy měla 1 445 B, 24 hodinových a tři denní intervaly. Hostová zkouška použila skutečný parser s cJSON 1.7.19. Prošla platná odpověď, mezera v grafu při `null`, odmítnutí prázdné odpovědi, kompatibilita starší cache, deduplikace HF historie a detekce poškozeného kontrolního součtu. Vykreslení na TFT, ovládání fyzickým enkodérem a TLS přímo na rádiu jsou `implemented-unverified`. [Návod DX](docs/open/DX.md)
+
+PlatformIO ověřeno pro oba profily. N8R2 má 3 157 440 B aplikace a 83 804 B statické RAM. N16R8 má 3 159 680 B aplikace a 84 184 B statické RAM. Firmware se do rádia nenahrával.
+
+## HF Conditions, čtyři etapy
+
+Výchozí HEAD byl `e90236b89ac310e24cd6a9bbd8a63f7e16283804` s lokálními změnami předchozí etapy pro mapu a samostatné obrazovky. Upstream zůstává připnutý na `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54`. Základ před rozšířením měl 3 157 440 B aplikace a 83 804 B statické RAM u N8R2 a 3 159 680 B a 84 184 B u N16R8. Do rádia se nezapisovalo. Oddíly flash, zapojení, ADC a konfigurace Local FM se neměnily.
+
+| Etapa | Změny a kontrola | Otevřené ověření |
+| --- | --- | --- |
+| 1 | `DxConditions`, `Menu`, `Main`, `Scan`, `Web`. HF Overview pro oba layouty, označení stáří a UNKNOWN bez modelu trasy. HTTPS používá existující ESP klient, 8 KiB maximální tělo, omezení hloubky JSON, 3s I/O timeout a kontrolu celkové 24s lhůty mezi operacemi. Ruční zrušení, omezený opakovaný pokus, volitelný interval 15–240 min na otevřené stránce. | `implemented-unverified` souběh TLS, ETM, Local FM, ladění, digitálního příjmu a selhání Wi‑Fi na zařízení. Pokročilý model trasy a MUF/foF2 jsou `planned`. |
+| 2 | `DxSolar`, `DxStations`, `DxWorldCoast`, `scripts/dx_world.py` a `tests/host/hf_solar.cpp`. Sdílená mapa má režim den/soumrak/noc, volitelný dvojnásobný výřez kolem QTH a přibližný východ či západ. Aproximaci NOAA ověřují hostové sezónní zkoušky, polarita, datová hranice a referenční západ Slunce v Praze dne 21. 12. 2026. Kvantizované obrysy lze regenerovat z připnutého Natural Earth. | `implemented-unverified` rychlost vykreslení a enkodér na TFT. Azimutální projekce a odhad dlouhé trasy zůstávají volitelné budoucí funkce. |
+| 3 | `DxConditions`. Solární historie 7 dní, Kp 24 h, mezery, měření podle UTC a oddělené stáří. Prostorové počasí čte SSN, vítr, Bz, GOES třídu a pozorované R/S/G. Host ověřil skutečné NOAA odpovědi včetně Kp bez stanic, chybějících polí, zkráceného formátu WWV, časové chyby, omezení hloubky, pořadí a korekcí historie a CRC předchozího formátu cache. | `implemented-unverified` restart z cache a výpadek při skutečném zápisu LittleFS. Textové alerty a D-RAP jsou `planned`. Aplikační přehled neodvozuje předpověď z pozorování. |
+| 4 | `DxHfActivity`, `Digital`, `DigitalEngine`, `Scan`. Aktivita FT8 za 15/60 min a 24 h, skutečná doba monitoringu od startu, nejlepší SNR FT8, dovolená geometrická vzdálenost, samostatné ETM a výsledky bez času. Aktivita sdílí existující typované výsledky s RX logem. Host prověřil prázdné okno, omezení dobou monitoringu, deduplikaci a skok času. | `implemented-unverified` zátěž na živém DSP. Aktivita je zatím jen pro FT8 a od aktuálního startu. |
+
+Syntetický host test NOAA používá skutečný parser a cJSON 1.7.19. Vzorky veřejných odpovědí měly 485 B WWV, 2 919 B denní solární indexy, 3 877 B denní geomagnetické indexy, 4 786 B planetární Kp a méně než 1 097 B každý z dalších použitých zdrojů. Ověřená výstupní schémata a omezení jsou v [DX](docs/open/DX.md#zdroje-noaa-swpc). Dlouhé produkty, například úplný GOES časový soubor a textové výstrahy, nejsou v pracovní sadě firmwaru.
+
+Host replay použil existujících 240 rozbalených FT8 WAV. Všech 480 výstupů Normal/Deep se shodovalo s bezprostřední hostovou referencí. Medián měřený na stejném PC během sestavování byl 44,469 ms před změnou a 43,904 ms po změně. Variabilita hostu nedokládá změnu výkonu přijímače. Shodovalo se dalších 109 výstupů CW, DTMF, NAVTEX, PSK, RTTY, SSTV a WEFAX. Prošly čtyři hostové testy parserů.
+
+Pro návrat softwarové etapy lze obnovit změněné zdroje samotné funkce. Nadále je čitelná cache formátů 2 a 3. Před případným návratem na firmware, který nečte novou verzi cache, uchovejte původní soubor ze zálohy nebo obnovte síťová data aktualizací. Ostatní oddíly se nemigrují. Ke zkoušce na rádiu zůstává výkon TFT, heap, největší volný blok DRAM/PSRAM, zásobník TLS, ADC/DSP dropy, odpojení Wi‑Fi, chybné TLS, vypnutí při zápisu, plný LittleFS a současný příjem nebo Local FM. Status hardwarových zkoušek je NOT RUN.
+
+Finální příkaz PlatformIO prošel pro oba univerzální profily. `esptool image-info` potvrdil kontrolní součty a obě partition binárky se shodují s validovaným předchozím layoutem. Výsledný N8R2 má 3 186 832 B (+29 392 B) a 86 380 B statické RAM. N16R8 má 3 189 056 B (+29 376 B) a 86 776 B statické RAM. Volno v app je 32,46 % a 49,31 %. Raster a obrysy dohromady obsahují 18 032 B. Host test průběhu Local FM prošel. Port COM8 byl viditelný, firmware se do zařízení nenahrával. [Paměťový rozpočet](docs/open/MEMORY_BUDGET.md#sestavení-s-hf-conditions)

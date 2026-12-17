@@ -7,6 +7,15 @@
 
 Tabulka uvádí prostředí PlatformIO. Při prvním přechodu na nové oddíly použijte [USB migraci](RECOVERY.md). LittleFS je hrubá kapacita před režií souborového systému.
 
+## Sestavení s HF Conditions
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 186 832 | 1 531 760 (32,46 %) | 86 380 |
+| `universal-n16r8` | 3 189 056 | 3 102 400 (49,31 %) | 86 776 |
+
+Mapa zabírá 18 032 B ve flash včetně 4 032 B podkladu a 14 000 B kvantizovaných obrysů. Žurnál aktivity se alokuje v PSRAM až při sběru FT8. Má rozpočet přibližně 30 KiB. Síťová obsluha používá dočasný buffer 8 193 B v PSRAM. Čísla statické RAM nezahrnují zásobníky, interní heap TLS ani pracovní alokace. Tyto hodnoty čekají na ověření na přijímači.
+
 ## Historická kompilace před USB migrací
 
 | Cíl | App `.bin` [B] | Rezerva v jednom OTA slotu [B] | Statická RAM dle Arduino CLI [B] |

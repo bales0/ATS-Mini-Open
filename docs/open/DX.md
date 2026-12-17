@@ -1,10 +1,10 @@
 # Příjem a nástroje DX
 
-## Stanice a radar
+## Stanice, radar a mapa světa
 
 Otevřete **Menu → Settings → Station Info** na naladěné frekvenci. V FM se zobrazí databázové záznamy pro skutečný kanál tuneru. Stabilní PI dává přednost shodě RDS a při shodě se zohlední dostupná vzdálenost nebo ERP. PS se zobrazuje samostatně. V režimech AM/SW panel používá frekvenci v Hz a vysílací čas podle UTC. Bez platného času nebo mimo platnost databáze ukáže všechny záznamy na frekvenci a stav času či sezóny.
 
-Otáčením procházíte kandidáty. Podržením přepnete seznam a radar. Radar má sever nahoře a okraj 500 km pro FM nebo 10 000 km pro AM/SW. Krajní bod může ležet dál. Body s chybějící polohou zůstávají dostupné v seznamu. Shoda RDS včetně sdíleného PI označuje kandidáta. U AM/SW vzdálenost udává geometrii k vysílači.
+Otáčením procházíte kandidáty. Podržením enkodéru na 0,5 až 2 sekundy přepínáte seznam, radar a mapu světa. Radar má sever nahoře a okraj 500 km pro FM nebo 10 000 km pro AM/SW. Na mapě je vlastní poloha azurovým křížem a vybraný bod žlutě. Mapa funguje i bez vlastní polohy a bez sítě. Body s chybějící polohou zůstávají dostupné v seznamu. U frekvence s více kandidáty ukazuje mapa až 24 bodů a vždy také polohu vybraného záznamu, pokud je známá. Shoda RDS včetně sdíleného PI označuje kandidáta. U AM/SW vzdálenost udává geometrii k vysílači. [Natural Earth 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/) · [Veřejná licence](https://www.naturalearthdata.com/about/terms-of-use/)
 
 Ve webové nabídce **DX** zadejte zeměpisnou šířku, délku nebo lokátor Maidenhead. Uloženou polohu používají výpočty azimutu a vzdálenosti i bez připojení. Pro počasí ji přijímač použije až po stisku volby **Hold: send location** a zaokrouhlí ji na dvě desetinná místa.
 
@@ -23,7 +23,7 @@ Hotový soubor nahrajte v odpovídající části webové stránky **DX**. Přij
 
 ## FT8 a RX log
 
-Ve spuštěném dekodéru FT8 otáčením vyberte výsledek. Řádek pod zprávou ukáže přenesený lokátor, dostupnou vzdálenost, azimut a odhad RF podle USB či LSB. Audio offset zůstává u SNR a DT. Podržením enkodéru na 2 sekundy otevřete či zavřete radar posledních výsledků. Ukazuje středy lokátorů z přijatých zpráv. Při kolizi bodů použijte seznam výsledků.
+Ve spuštěném dekodéru FT8 otáčením vyberte výsledek. Řádek pod zprávou ukáže přenesený lokátor, dostupnou vzdálenost, azimut a odhad RF podle USB či LSB. Audio offset zůstává u SNR a DT. Podržením enkodéru na 2 sekundy postupně přepnete spektrum, radar a mapu světa. Radar a mapa ukazují středy lokátorů z posledních přijatých zpráv. Dekódování běží i při zobrazení mapy.
 
 V **Settings → RX DX log** podržením zaznamenejte právě slyšený signál. Pokud jste kandidáta na stejné frekvenci ručně vybrali ve **Station Info** a výběr je stále platný, CSV uvede jeho ID jako ruční přiřazení. Na webové stránce **DX** lze zapnout automatické ukládání dekódovaných FT8 volacích znaků a stáhnout CSV. Prázdný UTC označuje nesynchronizovaný čas. Log zaznamenává příjem.
 
@@ -35,6 +35,29 @@ V **Settings → ETM** podržením spusťte scan aktuálního pásma FM nebo AM.
 
 ## Počasí a HF podmínky
 
-**Settings → Weather** ukazuje aktuální teplotu, srážky a vítr a třídenní rozsah teplot s pravděpodobností srážek. Podržením spustíte jednorázový dotaz. Vyžaduje uloženou polohu, připojenou Wi‑Fi a platný čas pro HTTPS. Data poskytuje Open‑Meteo. Veřejný endpoint je určen pro nekomerční využití, data jsou pod CC BY 4.0. [Dokumentace Open‑Meteo](https://open-meteo.com/en/docs) · [Podmínky](https://open-meteo.com/en/terms) · [Licence dat](https://open-meteo.com/en/license)
+**Settings → Weather** otevře samostatnou obrazovku s aktuálním počasím, směrem a nárazy větru, tlakem, 24hodinovým grafem a třídenní předpovědí. Žlutá čára ukazuje teplotu, modré sloupce množství srážek. Graf používá UTC. Podržením na 0,5 až 2 sekundy spustíte jednorázový dotaz. Vyžaduje uloženou polohu, připojenou Wi‑Fi a platný čas pro HTTPS. Data poskytuje Open‑Meteo. Veřejný endpoint je určen pro nekomerční využití, data jsou pod CC BY 4.0. [Dokumentace Open‑Meteo](https://open-meteo.com/en/docs) · [Podmínky](https://open-meteo.com/en/terms) · [Licence dat](https://open-meteo.com/en/license)
 
-**Settings → HF conditions** stejně aktualizuje SFI, odhad planetárního A a Kp ze zprávy NOAA SWPC WWV. Panel zobrazuje časy měření a čas stažení. Počasí i HF používají poslední ověřenou odpověď i offline. Stáří se vyhodnocuje s platným časem. [NOAA SWPC WWV](https://services.swpc.noaa.gov/text/wwv.txt)
+**Settings → HF conditions** má pět stránek. Otočením přepínáte stránky, kliknutím se vrátíte. Podržením na 0,5 až 2 sekundy spustíte nebo zrušíte aktualizaci. Ve webovém **DX** lze zapnout automatickou aktualizaci během otevřené HF obrazovky a nastavit interval 15 až 240 minut. Nabídka předvyplňuje 60 minut. Aktualizace je z výroby vypnutá a používá stávající připojení Wi‑Fi a platný UTC.
+
+- **HF Overview** ukazuje SFI, denní planetární A a desetinný Kp s UTC a stářím měření. Tabulka 160 až 10 m ukazuje `UNKNOWN`, protože přijímač nemá ověřený model pro konkrétní trasu. [VOACAP Online](https://www.voacap.com/)
+- **Greyline** vypočítává den, občanský soumrak a noc z UTC. Žlutý bod ukazuje podsluneční bod. S uloženou polohou se zobrazuje stav Slunce a přibližný čas do východu nebo západu. Stisk s otočením přepne dvojnásobný výřez kolem vlastní polohy. Bez platného UTC zůstane mapa. Výsledek platí pro idealizovaný horizont. [Rovnice NOAA](https://gml.noaa.gov/grad/solcalc/solareqns.PDF)
+- **Solar History** zobrazuje sedm dní SFI a planetárního A a posledních 24 hodin Kp. Čáry se přerušují v chybějících intervalech. Pokud doplňkový zdroj nedorazí, k dispozici zůstávají platná dřívější měření a hodnoty WWV.
+- **Band Activity** používá stejné typované výsledky FT8 jako DX log. Stisk s otočením mění pásmo. Tabulka ukazuje příjem za 15 minut, 60 minut a 24 hodin, s počtem značek, dekódů, orientačním SNR a dobou sledování. Vzdálenost je ze středu přeneseného lokátoru. Měření bez UTC je uvedeno zvlášť. Historie začíná po zapnutí přijímače a má horní limit. Výsledky posledního ETM scanu se zobrazují odděleně. Nulový počet dekódů popisuje jen sledovaný příjem.
+- **Space Weather** ukazuje SSN, rychlost protonů, Bz GSM, rentgenovou třídu GOES a pozorované R/S/G. Každý údaj má vlastní UTC a stav stáří. `--` znamená chybějící hodnotu, pozorovaný stupeň nula je platný údaj. [Význam stupnic NOAA](https://www.swpc.noaa.gov/noaa-scales-explanation)
+
+Offline se používá poslední platná odpověď. Přijímač odděleně ukazuje čas stažení a čas měření. Podrobné textové výstrahy, MUF, foF2 a D‑RAP se v této verzi nezobrazují.
+
+### Zdroje NOAA SWPC
+
+| Zdroj | Zpracovaný obsah | Hranice označení starých dat |
+| --- | --- | --- |
+| [WWV](https://services.swpc.noaa.gov/text/wwv.txt) | Denní F10.7 v sfu a planetární A. Desetinný odhad Kp s časem UTC. | SFI a A po 72 h, Kp po 6 h |
+| [Denní sluneční indexy](https://services.swpc.noaa.gov/text/daily-solar-indices.txt) a [geomagnetické indexy](https://services.swpc.noaa.gov/text/daily-geomagnetic-indices.txt) | Denní řádky s datem UTC. F10.7, počet skvrn a odhad planetárního A. | SSN po 72 h |
+| [Planetární Kp](https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json) | `time_tag`, `Kp`, `station_count`. Čas označuje tříhodinový interval. Hlášení bez měřicích stanic se vynechávají. | Graf za 24 h |
+| [Vítr](https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json) a [Bz](https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json) | `proton_speed` v km/s a `bz_gsm` v nT, každý s časem zdroje. | 30 min |
+| [GOES X-ray](https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json) | `current_class` a `time_tag`, například třída B1.5. | 60 min |
+| [R/S/G](https://services.swpc.noaa.gov/products/noaa-scales.json) | Pozorovaná položka `0` s UTC a stupni R, S a G. Ostatní položky jsou předpovědi nebo historické souhrny mimo tuto obrazovku. | 60 min |
+
+NOAA/NWS poskytuje vlastní veřejná data jako public domain, pokud u produktu není uvedeno jinak. [Podmínky NOAA/NWS](https://www.weather.gov/disclaimer)
+
+Pobřeží pro detail mapy lze znovu připravit z [připnutého Natural Earth 1:110m](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_land.geojson) příkazem `python scripts/dx_world.py ne_110m_land.geojson ats-mini/DxWorldCoast.h`. Sestavení ve VS Code používá hotový podklad.

@@ -507,6 +507,7 @@ bool useBand(Band *band, bool confirmFm)
 //
 bool updateFrequency(int64_t newFreq, bool wrap)
 {
+  dx::cancelConditions();
   Band *band = getCurrentBand();
   if(newFreq < band->minimumFreq)
   {
@@ -568,6 +569,7 @@ void showFrequencySeek(uint16_t freq)
 // Hardware station seek, independent of the menu's schedule-seek setting.
 bool seekStation(bool up)
 {
+  dx::cancelConditions();
   if(currentMode != FM && currentMode != AM) return false;
   muteOn(MUTE_TEMP, true);
   clearStationInfo();
@@ -740,6 +742,10 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
   {
     switch(currentCmd)
     {
+      case CMD_HF_CONDITIONS:
+        dx::adjustConditions(enc);
+        changed = true;
+        break;
 #ifdef ATS_UNIVERSAL
       case CMD_STREAM_DIAG:
 #ifdef ATS_LOCAL_FM_LAB
@@ -935,7 +941,8 @@ void loop()
   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
   {
     if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY
-       && currentCmd != CMD_ETM
+       && currentCmd != CMD_ETM && currentCmd != CMD_STATION_INFO
+       && currentCmd != CMD_WEATHER && currentCmd != CMD_HF_CONDITIONS
 #ifdef ATS_ADC1_MOD
        && currentCmd != CMD_DIGITAL
 #endif

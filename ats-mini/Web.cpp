@@ -2,6 +2,7 @@
 #include "Common.h"
 #include "DxStations.h"
 #include "DxLog.h"
+#include "DxConditions.h"
 #include "Digital.h"
 #include "InternetRadio.h"
 #ifdef ATS_ADC1_MOD
@@ -467,15 +468,24 @@ static void webDx()
 <LABEL>Type CLEAR to delete the log <INPUT NAME="confirm" MAXLENGTH="5" REQUIRED></LABEL>
 <BUTTON NAME="action" VALUE="clear">Delete log</BUTTON>
 </FORM>
+<H2>HF conditions</H2>
+<P>Automatic refresh while the HF screen is open: {{hfauto}}.</P>
+<FORM METHOD="POST" ACTION="/dx/hf-auto">
+<LABEL>Interval (minutes) <INPUT TYPE="number" NAME="minutes" MIN="15" MAX="240" VALUE="{{hfminutes}}"></LABEL>
+<BUTTON NAME="action" VALUE="enable">Enable</BUTTON>
+<BUTTON NAME="action" VALUE="disable">Disable</BUTTON>
+</FORM>
 )HTML";
   server.on("/dx", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     const auto position = dx::home();
+    const auto hfMinutes = dx::hfAutoMinutes();
     request->send(200, "text/html", webPage(page, "DX", {
       {"lat", position.valid() ? String(position.latitude / 1e6, 6) : String()},
       {"lon", position.valid() ? String(position.longitude / 1e6, 6) : String()},
       {"fm", dx::databaseStatus(dx::Kind::Fm)}, {"sw", dx::databaseStatus(dx::Kind::Shortwave)},
-      {"autolog", dx::autoLog() ? "on" : "off"}
+      {"autolog", dx::autoLog() ? "on" : "off"}, {"hfauto", hfMinutes ? "on" : "off"},
+      {"hfminutes", String(hfMinutes ? hfMinutes : 60)}
     }, {{"navigation", [](String &out) { webNavigation(out, "/dx"); }}}));
   });
   server.on("/dx", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -499,6 +509,23 @@ static void webDx()
     request->redirect("/dx");
   });
 
+  server.on("/dx/hf-auto", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!request->hasParam("action", true)) return request->send(400);
+    const auto action = request->getParam("action", true)->value();
+    if(action != "enable" && action != "disable") return request->send(400);
+    unsigned minutes = 0;
+    if(action == "enable")
+    {
+      if(!request->hasParam("minutes", true)) return request->send(400);
+      const auto input = request->getParam("minutes", true)->value();
+      const auto value = input.toInt();
+      if(value < 15 || value > 240 || String(value) != input) return request->send(400);
+      minutes = value;
+    }
+    if(!dx::setHfAuto(minutes)) return request->send(503, "text/plain", "Settings unavailable");
+    request->redirect("/dx");
+  });
   server.on("/dx/log.csv", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     if(!diskAvailable() || !LittleFS.exists(dx::logPath)) return request->send(404);

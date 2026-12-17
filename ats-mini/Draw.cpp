@@ -7,6 +7,8 @@
 #include "BleMode.h"
 #include "Draw.h"
 #include "InternetRadio.h"
+#include "DxConditions.h"
+#include "DxStations.h"
 
 //
 // Draw preferences write indicator
@@ -495,6 +497,15 @@ void drawScreen()
     return;
   }
 #endif
+
+  if(currentCmd == CMD_WEATHER || currentCmd == CMD_HF_CONDITIONS ||
+     (currentCmd == CMD_STATION_INFO && dx::stationMapVisible()))
+  {
+    if(currentCmd == CMD_STATION_INFO) dx::drawStationMap();
+    else dx::drawConditions();
+    spr.pushSprite(0, 0);
+    return;
+  }
 
   // About screen is a special case
   if(currentCmd==CMD_ABOUT)
