@@ -278,11 +278,12 @@ struct PacketStream::Impl {
     }
 };
 
-std::string formatPacket(const PacketFrame& frame) {
+std::string formatPacket(const PacketFrame& frame, StationFields* station) {
     using namespace packet_detail;
     std::string result;
     result.reserve(frame.size + 16);
     appendAddress(result, frame.bytes.data() + 7);
+    if (station && stationCall(result)) stationField(station->sender, result);
     result += '>';
     appendAddress(result, frame.bytes.data());
     unsigned repeated = 0;

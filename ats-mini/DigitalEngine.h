@@ -33,6 +33,9 @@ inline constexpr bool isStreamingDecoder(Mode mode) {
   return isFramedFsk(mode) || isKeyboardFsk(mode) || isMt63(mode);
 }
 inline constexpr bool usesTimeSync(Mode mode) { return isFt(mode) || mode == Mode::Wspr; }
+inline constexpr bool hasStationFields(Mode mode) {
+  return isFt(mode) || mode == Mode::Wspr || isFramedFsk(mode) || mode == Mode::Packet1200;
+}
 enum class State : uint8_t { Idle, Starting, Receiving, WaitingUtc, Gap, Busy, Error };
 enum class Signal : uint8_t { None, Tone, Carrier, Fsk, WsprSync, PacketSync, FramedSync, Data, Sync, Vis, Apt, Phasing, Video, HellTiming };
 enum class TimeSync : uint8_t { Auto, Signal, Utc };
@@ -90,8 +93,9 @@ struct Result {
   uint32_t rfHz = 0;
   uint32_t sequence = 0;
   char sender[12]{};
-  char grid[5]{};
+  char grid[9]{};
   char report[8]{};
+  Mode mode = Mode::Spectrum;
 };
 
 struct Snapshot {
@@ -208,8 +212,8 @@ void poll(bool validUtc);
 void invalidate();
 void setRfBusy(bool busy);
 void setDial(uint32_t hz, int sideband);
-bool ft8Monitoring();
+bool digitalMonitoring();
 void snapshot(Snapshot &output);
-unsigned ft8ResultsSince(uint32_t &sequence, Result *results, unsigned capacity);
+unsigned stationResultsSince(uint32_t &sequence, Result *results, unsigned capacity);
 
 } // namespace digital

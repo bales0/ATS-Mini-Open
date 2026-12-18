@@ -20,6 +20,17 @@ namespace {
 
 using digital::Mode;
 using digital::State;
+int activityMode(Mode mode)
+{
+  switch(mode) {
+    case Mode::Ft8: return 0;
+    case Mode::Ft4: return 1;
+    case Mode::Ft2: return 2;
+    case Mode::Wspr: return 3;
+    case Mode::Js8: return 4;
+    default: return -1;
+  }
+}
 digital::Config settings;
 bool czech = false;
 bool setupMenu = false;
@@ -28,9 +39,12 @@ bool monochrome = false;
 int option = 0;
 int row = 0;
 unsigned rfDepth = 0;
+Mode watchMode = Mode::Back;
+uint32_t watchDial;
 dx::Location dxHome;
-enum class Ft8View { Waterfall, Radar, World };
-Ft8View ft8View = Ft8View::Waterfall;
+enum class StationView { Waterfall, List, Radar, World };
+StationView stationView = StationView::Waterfall;
+dx::MapView stationMap;
 
 constexpr int TimeSyncField = 20;
 constexpr int DepthField = 21;
@@ -311,6 +325,71 @@ const digital::Result &historyAt(const digital::Snapshot &snapshot, int position
   return snapshot.history[(snapshot.head + digital::HistoryRows - 1 - position) % digital::HistoryRows];
 }
 
+struct ResultLocation {
+  dx::Location point;
+  char grid[9]{};
+  uint32_t age = 0;
+  const char *entity = nullptr;
+  unsigned cq = 0, itu = 0;
+};
+
+ResultLocation resultLocation(const digital::Snapshot &data, const digital::Result &entry, bool selected)
+{
+  ResultLocation position{};
+  if(dx::locator(entry.grid, position.point)) {
+    strlcpy(position.grid, entry.grid, sizeof(position.grid));
+    return position;
+  }
+  const auto utc = uint32_t(entry.utcUs / 1000000);
+  if(utc && entry.sender[0]) {
+    const digital::Result *prior = nullptr;
+    for(unsigned i = 0; i < data.count; ++i) {
+      const auto &candidate = historyAt(data, i);
+      if(candidate.utcUs && candidate.utcUs < entry.utcUs &&
+         entry.utcUs - candidate.utcUs <= 86400 * 1000000LL &&
+         (!prior || candidate.utcUs > prior->utcUs) &&
+         !strcmp(candidate.sender, entry.sender) && dx::locator(candidate.grid, position.point))
+        prior = &candidate;
+    }
+    if(prior) {
+      strlcpy(position.grid, prior->grid, sizeof(position.grid));
+      position.age = std::max<uint32_t>(1, (entry.utcUs - prior->utcUs) / 1000000);
+      return position;
+    }
+  }
+  if(entry.sender[0] && dx::heardLocator(entry.sender, utc, position.grid, position.age) &&
+     dx::locator(position.grid, position.point)) return position;
+  if(!selected || !entry.sender[0]) return position;
+  static char lastCall[sizeof(entry.sender)]{};
+  static dx::Entity entity{};
+  static uint32_t lastLookup;
+  if(strcmp(lastCall, entry.sender) || millis() - lastLookup >= 10000) {
+    strlcpy(lastCall, entry.sender, sizeof(lastCall));
+    lastLookup = millis();
+    entity = {};
+    char call[sizeof(lastCall)];
+    strlcpy(call, lastCall, sizeof(call));
+    if(char *ssid = strchr(call, '-')) *ssid = 0;
+    if(!dx::callsignEntity(call, entity)) entity = {};
+  }
+  if(entity.name[0]) {
+    position.point = entity.point;
+    position.entity = entity.name;
+    position.cq = entity.cq;
+    position.itu = entity.itu;
+  }
+  return position;
+}
+
+void locationLabel(char *text, size_t size, const ResultLocation &position)
+{
+  if(position.entity) snprintf(text, size, "CTY ~%.17s CQ%u ITU%u", position.entity, position.cq, position.itu);
+  else if(position.age) snprintf(text, size, "%s %s %lu min", position.grid, tr("heard", "prijato"),
+                                (unsigned long)(position.age / 60));
+  else if(position.grid[0]) snprintf(text, size, "%s %s", position.grid, tr("grid centre", "stred lokatoru"));
+  else strlcpy(text, tr("No coordinates", "Bez souradnic"), size);
+}
+
 void drawResults(const digital::Snapshot &data) {
   if(settings.mode != data.mode) return;
   const bool cw = data.mode == Mode::Cw;
@@ -364,27 +443,29 @@ void drawResults(const digital::Snapshot &data) {
     snprintf(meta, sizeof(meta), "%.0f Hz  %.2f Bd", active.hz, active.metric);
   }
   if(!cw) drawText(meta, ChartX, 107, FONT_DEFAULT);
-  const bool ft8Details = data.mode == Mode::Ft8;
-  for(int i = 0; i < (ft8Details ? 2 : 3) && selected + i < data.count; ++i) {
+  const bool stationDetails = digital::hasStationFields(data.mode);
+  for(int i = 0; i < (stationDetails ? 2 : 3) && selected + i < data.count; ++i) {
     const auto &entry = historyAt(data, selected + i);
     char line[51];
     snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
     drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
   }
-  if(ft8Details) {
-    dx::Location point;
-    const bool grid = active.grid[0] && dx::locator(active.grid, point);
-    const auto bearing = dx::direction(dxHome, point);
+  if(stationDetails) {
+    const auto position = resultLocation(data, active, true);
+    const auto bearing = dx::direction(dxHome, position.point);
     char rf[21] = "";
     if(active.rfHz) snprintf(rf, sizeof(rf), "RF %lu Hz", (unsigned long)active.rfHz);
-    if(grid && std::isfinite(bearing.azimuth))
+    if(position.grid[0] && !position.age && std::isfinite(bearing.azimuth))
       snprintf(meta, sizeof(meta), "%s %.0f km %.0f deg  %s", active.grid,
                bearing.kilometres, bearing.azimuth, rf);
-    else if(grid) snprintf(meta, sizeof(meta), "%s  %s", active.grid, rf);
-    else snprintf(meta, sizeof(meta), "%s  %s", tr("No locator", "Bez lokatoru"), rf);
+    else {
+      char label[44];
+      locationLabel(label, sizeof(label), position);
+      snprintf(meta, sizeof(meta), "%s  %s", label, rf);
+    }
     drawText(meta, ChartX, 140, FONT_DEFAULT);
   }
-  if(!cw && !(ft8Details && ft8View != Ft8View::Waterfall) && active.hz >= 0 && active.hz < 3000) {
+  if(!cw && stationView == StationView::Waterfall && active.hz >= 0 && active.hz < 3000) {
     const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
     spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
   }
@@ -523,32 +604,69 @@ void digitalStop() {
   receiverCaptureAudio(false);
 }
 
+bool digitalWatchStart(uint8_t decoder, uint32_t hz)
+{
+  if(decoder < 1 || decoder > 3 || !usesAdc1Audio() || rfDepth || !digital::idle() ||
+     !clockGetDate(nullptr, nullptr, nullptr, nullptr)) return false;
+  const auto configMode = decoder == 1 ? Mode::Ft8 : decoder == 2 ? Mode::Ft4 : Mode::Wspr;
+  auto config = settings;
+  config.mode = configMode;
+  config.timeSync = digital::TimeSync::Utc;
+  config.depth = digital::Depth::Normal;
+  dxHome = dx::home();
+  digital::setDial(hz, currentMode == LSB ? -1 : 1);
+  if(!digital::start(config)) return false;
+  watchMode = configMode;
+  watchDial = hz;
+  receiverCaptureAudio(true);
+  return true;
+}
+
+void digitalWatchStop()
+{
+  if(watchMode == Mode::Back) return;
+  digitalStop();
+  watchMode = Mode::Back;
+}
+
+bool digitalWatchIdle() { return digital::idle(); }
+
 bool digitalTick() {
   if(!usesAdc1Audio()) return false;
-  if(currentCmd != CMD_DIGITAL && digitalRunning()) digitalStop();
+  if(currentCmd != CMD_DIGITAL && watchMode == Mode::Back && digitalRunning()) digitalStop();
   digital::poll(clockAvailable());
   if(!digitalRunning()) receiverCaptureAudio(false);
   static uint32_t logAt, logSequence, logOptInSequence;
   static bool autoWasEnabled = false;
   const bool autoEnabled = dx::autoLog();
-  if(autoEnabled && !autoWasEnabled) digital::ft8ResultsSince(logOptInSequence, nullptr, 0);
+  if(autoEnabled && !autoWasEnabled) digital::stationResultsSince(logOptInSequence, nullptr, 0);
   autoWasEnabled = autoEnabled;
-  uint32_t utc = clockAvailable() ? time(nullptr) : 0;
-  dx::hfMonitorFt8(currentFrequency, digital::ft8Monitoring(), utc);
-  if(millis() - logAt >= 500) {
+  const bool dated = clockGetDate(nullptr, nullptr, nullptr, nullptr);
+  const uint32_t utc = dated ? time(nullptr) : 0;
+  const bool watch = watchMode != Mode::Back;
+  dx::hfMonitor(watch ? watchDial : currentFrequency,
+                digital::digitalMonitoring() ? activityMode(watch ? watchMode : settings.mode) : -1, utc);
+  if(millis() - logAt >= 250) {
     logAt = millis();
-    digital::Result rows[4];
-    const unsigned count = digital::ft8ResultsSince(logSequence, rows, 4);
+    const uint32_t previousSequence = logSequence;
+    digital::Result rows[6];
+    const unsigned count = digital::stationResultsSince(logSequence, rows, ITEM_COUNT(rows));
+    if(count && previousSequence && uint32_t(rows[0].sequence - previousSequence) > 1)
+      dx::hfLost(utc);
     for(unsigned i = 0; i < count; ++i) {
       const auto &row = rows[i];
-      dx::hfNoteFt8(row.rfHz, row.utcUs / 1000000, row.sender, row.grid, row.snrDb, dxHome);
+      const auto mode = activityMode(row.mode);
+      if(mode >= 0)
+        dx::hfNote(mode, row.rfHz, dated ? row.utcUs / 1000000 : 0, row.sender, row.grid, row.snrDb, dxHome);
+      dx::noteHeard(uint8_t(row.mode), row.utcUs / 1000000, row.rfHz, row.snrDb, row.sender, row.grid);
       if(autoEnabled && int32_t(row.sequence - logOptInSequence) > 0)
-        dx::logFt8(row.utcUs / 1000000, row.rfHz, row.hz, row.snrDb, row.dt,
+        dx::logDecoded(uint8_t(row.mode), row.utcUs / 1000000, row.rfHz, row.hz, row.snrDb, row.dt,
                  row.sender, row.grid, row.report, dxHome);
     }
   }
   static uint32_t lastDraw;
-  if(currentCmd != CMD_DIGITAL || millis() - lastDraw < 180) return false;
+  if(currentCmd != CMD_DIGITAL || millis() - lastDraw < (stationView == StationView::World ? 1000 : 180))
+    return false;
   lastDraw = millis();
   return true;
 }
@@ -564,10 +682,19 @@ void digitalRotate(int16_t amount) {
   }
 }
 
+bool digitalAdjustMap(int16_t amount) {
+  if(stationView != StationView::World) return false;
+  stationMap.adjust(amount);
+  return true;
+}
+
 bool digitalClick(bool shortPress) {
   if(!usesAdc1Audio()) return false;
   if(digitalRunning()) {
-    if(shortPress) muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN));
+    if(shortPress) {
+      if(stationView == StationView::World) stationMap.nextControl();
+      else muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN));
+    }
     else {
       if(settings.mode == Mode::Wefax) digital::finishWefax();
       digitalStop();
@@ -579,8 +706,9 @@ bool digitalClick(bool shortPress) {
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
   else if(!rfDepth && !dx::conditionsBusy() && !etmActive()) {
     row = 0;
-    ft8View = Ft8View::Waterfall;
-    if(settings.mode == Mode::Ft8) dxHome = dx::home();
+    stationView = StationView::Waterfall;
+    stationMap = {};
+    if(digital::hasStationFields(settings.mode)) dxHome = dx::home();
     digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
     if(digital::start(settings)) receiverCaptureAudio(true);
   }
@@ -597,7 +725,7 @@ bool digitalPhysicalShortPress() {
 bool digitalLongPress() {
   if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
   if(!digitalRunning()) openSetup();
-  else if(settings.mode == Mode::Ft8) ft8View = Ft8View((int(ft8View) + 1) % 3);
+  else if(digital::hasStationFields(settings.mode)) stationView = StationView((int(stationView) + 1) % 4);
   return true;
 }
 
@@ -605,30 +733,41 @@ void digitalDraw() {
   static digital::Snapshot data;
   digital::snapshot(data);
   char line[65];
-  if(digitalRunning() && settings.mode == Mode::Ft8 && ft8View == Ft8View::World) {
-    dx::drawWorldMap(tr("FT8 / World map", "FT8 / Mapa sveta"), dxHome);
+  if(digitalRunning() && digital::hasStationFields(settings.mode) && stationView == StationView::World) {
     const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
-    dx::Location selectedPoint;
-    for(int i = data.count - 1; i >= 0; --i) {
-      dx::Location point;
-      if(dx::locator(historyAt(data, i).grid, point)) {
-        dx::worldMarker(point);
-        if(i == selected) selectedPoint = point;
-      }
-    }
-    dx::worldMarker(selectedPoint, true);
+    ResultLocation position{};
+    dx::Location points[digital::HistoryRows];
+    for(int i = 0; i < data.count; ++i)
+      if(i == selected) { position = resultLocation(data, historyAt(data, i), true); points[i] = position.point; }
+      else points[i] = resultLocation(data, historyAt(data, i), false).point;
+    snprintf(line, sizeof(line), "%s / %s", modeName(settings.mode), tr("World map", "Mapa sveta"));
+    dx::drawDxMap(line, dxHome, points, data.count, position.point, stationMap, !position.entity);
+    char details[64] = "";
     if(selected >= 0) {
       const auto &entry = historyAt(data, selected);
-      const auto path = dx::direction(dxHome, selectedPoint);
-      if(std::isfinite(path.azimuth))
-        snprintf(line, sizeof(line), "%s %s  %.0f km / %.0f deg", entry.sender, entry.grid, path.kilometres, path.azimuth);
-      else if(selectedPoint.valid())
-        snprintf(line, sizeof(line), "%s %s  %.1f / %.1f", entry.sender, entry.grid,
-                 selectedPoint.latitude / 1e6, selectedPoint.longitude / 1e6);
-      else snprintf(line, sizeof(line), "%.30s  %s", entry.text, tr("No locator", "Bez lokatoru"));
-    } else strlcpy(line, tr("Waiting for FT8", "Cekam na FT8"), sizeof(line));
-    dx::worldCaption(line, tr("Cyan: home  Turn: select  Hold 2s: waterfall",
-                             "Azurova: doma  Otocit: vyber  Drzet 2s: spektrum"));
+      char label[43];
+      locationLabel(label, sizeof(label), position);
+      snprintf(line, sizeof(line), "%.11s %s", entry.sender, label);
+      const auto path = dx::direction(dxHome, position.point);
+      char measured[33] = "", clock[12] = "", level[13] = "", frequency[17] = "";
+      if(!position.entity && std::isfinite(path.azimuth))
+        snprintf(measured, sizeof(measured), "%.0fkm %.0fdeg %s ", stationMap.longPath ?
+                 2 * dx::Pi * dx::EarthRadiusKm - path.kilometres : path.kilometres,
+                 std::fmod(path.azimuth + (stationMap.longPath ? 180 : 0), 360.),
+                 stationMap.longPath ? "LP" : "SP");
+      if(entry.utcUs) {
+        const time_t stamp = entry.utcUs / 1000000;
+        tm utc{};
+        if(gmtime_r(&stamp, &utc)) strftime(clock, sizeof(clock), " %H:%MZ", &utc);
+      }
+      if(std::isfinite(entry.snrDb)) snprintf(level, sizeof(level), " %+.0f dB", entry.snrDb);
+      if(entry.rfHz) snprintf(frequency, sizeof(frequency), "%luHz", (unsigned long)entry.rfHz);
+      snprintf(details, sizeof(details), "%.28s%s%s%s", measured, frequency, clock, level);
+    } else strlcpy(line, tr("Waiting for signals", "Cekam na signal"), sizeof(line));
+    char controls[64];
+    snprintf(controls, sizeof(controls), "%s | %s", stationMap.label(czech),
+             tr("Hold adjust  2s spectrum", "Drzet uprava  2s spektrum"));
+    dx::dxMapCaption(line, details, controls);
     return;
   }
   snprintf(line, sizeof(line), "ADC1 Audio / %s", modeName(settings.mode));
@@ -668,18 +807,30 @@ void digitalDraw() {
   snprintf(line, sizeof(line), "%s  %s  %s  %s", stateName(data.state), clockLabel, wspr ? wsprLabel : depthLabel,
            quiet ? tr("listen off", "poslech vyp") : "");
   drawText(line, ChartX, 22, FONT_DEFAULT);
-  if(settings.mode == Mode::Ft8 && ft8View == Ft8View::Radar) {
-    drawText(tr("FT8 locator radar    Hold 2s: world map", "Radar FT8    Drzet 2s: mapa sveta"), ChartX, 39, FONT_DEFAULT);
+  if(digital::hasStationFields(settings.mode) && stationView == StationView::List) {
+    const int first = data.count ? std::min(row, int(data.count) - 1) : 0;
+    for(int i = first; i < data.count && i - first < 6; ++i) {
+      const auto &entry = historyAt(data, i);
+      char label[42];
+      locationLabel(label, sizeof(label), resultLocation(data, entry, i == first));
+      if(entry.sender[0]) snprintf(line, sizeof(line), "%.11s  %s", entry.sender, label);
+      else snprintf(line, sizeof(line), "%.24s  %.20s", entry.text, label);
+      drawText(line, ChartX, 39 + 11 * (i - first), FONT_DEFAULT);
+    }
+    drawResults(data);
+    drawText(tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
+    return;
+  }
+  if(digital::hasStationFields(settings.mode) && stationView == StationView::Radar) {
+    drawText(tr("Locator radar    Hold 2s: world map", "Radar lokatoru    Drzet 2s: mapa sveta"), ChartX, 39, FONT_DEFAULT);
     if(dxHome.valid()) {
       constexpr int RadarX = 129, RadarY = 76, Radius = 27;
       constexpr double ScaleKm = 10000;
-      dx::radarGrid(RadarX, RadarY, Radius);
       const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
-      for(int i = data.count - 1; i >= 0; --i) {
-        dx::Location point;
-        if(dx::locator(historyAt(data, i).grid, point))
-          dx::radarPoint(dx::direction(dxHome, point), RadarX, RadarY, Radius, ScaleKm, i == selected);
-      }
+      dx::Location points[digital::HistoryRows];
+      for(int i = 0; i < data.count; ++i) points[i] = resultLocation(data, historyAt(data, i), false).point;
+      dx::radarStations(dxHome, points, data.count, selected >= 0 ? points[selected] : dx::Location{},
+                        RadarX, RadarY, Radius, ScaleKm);
     } else drawText(tr("Set location on DX web page", "Nastavte polohu na webu DX"), ChartX, 63, FONT_DEFAULT);
     drawResults(data);
     return;
@@ -719,7 +870,7 @@ void digitalDraw() {
     drawText(line, 270, 79, FONT_DEFAULT);
   }
   drawResults(data);
-  drawText(settings.mode == Mode::Ft8 ? tr("Click: stop   Short: mute   Hold 2s: radar", "Klik: stop   Kratky: ztlumit   Drzet 2s: radar") :
+  drawText(digital::hasStationFields(settings.mode) ? tr("Click: stop   Short: mute   Hold 2s: list", "Klik: stop   Kratky: ztlumit   Drzet 2s: seznam") :
            tr("Click: stop   Short: mute   Hold+turn: volume", "Klik: stop   Kratky: ztlumit   Drzet+otocit: hlasitost"),
            ChartX, 155, FONT_DEFAULT);
 }
@@ -728,14 +879,15 @@ String digitalExport() {
   const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
   if(!data) return {};
   digital::snapshot(*data);
-  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\tsignal_mono_us\tdecode_quality\tdrift_hz\n";
+  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\tsignal_mono_us\tdecode_quality\tdrift_hz\trf_hz\tsender\tlocator\treport\n";
   if(!content.reserve(3600)) return {};
   for(int i = data->count - 1; i >= 0; --i) {
     const auto &item = historyAt(*data, i);
-    char line[180];
+    char line[256];
     const char *mode = modeName(data->mode);
-    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\t%lld\t%.3f\t%.2f\n", mode, (long long)item.utcUs,
-             item.hz, item.dt, item.snrDb, item.metric, item.text, (long long)item.signalUs, item.quality, item.driftHz);
+    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\t%lld\t%.3f\t%.2f\t%lu\t%s\t%s\t%s\n",
+             mode, (long long)item.utcUs, item.hz, item.dt, item.snrDb, item.metric, item.text,
+             (long long)item.signalUs, item.quality, item.driftHz, (unsigned long)item.rfHz, item.sender, item.grid, item.report);
     content += line;
   }
   return content;

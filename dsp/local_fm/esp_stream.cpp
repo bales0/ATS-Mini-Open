@@ -3,12 +3,15 @@
 #include <algorithm>
 #include <esp_crt_bundle.h>
 #include <esp_timer.h>
+#include <esp_tls_errors.h>
 #include <lwip/sockets.h>
+#include <mbedtls/x509.h>
 
 namespace ats::localfm {
 namespace {
 
-constexpr int ioTimeoutMs = 1000;
+constexpr int connectTimeoutMs = 5000;
+constexpr int ioTimeoutMs = 500;
 constexpr std::int64_t openTimeoutUs = 10 * 1000 * 1000;
 constexpr unsigned maxHops = 5;
 
@@ -56,7 +59,7 @@ EspStream::Error EspStream::connect(bool secure) {
     config.url = url_.data();
     config.user_agent = "ATS-Mini-Open";
     config.method = HTTP_METHOD_GET;
-    config.timeout_ms = ioTimeoutMs;
+    config.timeout_ms = connectTimeoutMs;
     config.disable_auto_redirect = true;
     config.max_authorization_retries = -1;
     config.event_handler = event;
@@ -69,8 +72,17 @@ EspStream::Error EspStream::connect(bool secure) {
     if (failure_ != ESP_OK) return Error::OutOfMemory;
     failure_ = esp_http_client_open(client_, 0);
     if (cancel_.requested()) return Error::Canceled;
-    if (failure_ != ESP_OK) return Error::Connection;
+    if (failure_ != ESP_OK) {
+        if (secure) {
+            int tlsCode = 0, verifyFlags = 0;
+            const auto tlsError = esp_http_client_get_and_clear_last_tls_error(client_, &tlsCode, &verifyFlags);
+            if (verifyFlags || tlsCode == MBEDTLS_ERR_X509_CERT_VERIFY_FAILED) return Error::Certificate;
+            if (tlsError == ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED && tlsCode) return Error::Tls;
+        }
+        return Error::Connection;
+    }
     cancel_.setSocket(esp_http_client_get_socket(client_));
+    esp_http_client_set_timeout_ms(client_, ioTimeoutMs);
 
     const auto deadline = esp_timer_get_time() + openTimeoutUs;
     do {
@@ -82,9 +94,9 @@ EspStream::Error EspStream::connect(bool secure) {
             return Error::None;
         }
         failure_ = static_cast<esp_err_t>(length);
-        if (length != -ESP_ERR_HTTP_EAGAIN) return Error::Headers;
+        if (length != -ESP_ERR_HTTP_EAGAIN) return Error::Connection;
     } while (esp_timer_get_time() < deadline);
-    return Error::Headers;
+    return Error::Connection;
 }
 
 EspStream::Error EspStream::open(std::string_view url) {
@@ -143,7 +155,11 @@ EspStream::Error EspStream::readPlaylist(StreamUrl& next) {
     while (used < body.size() && esp_timer_get_time() < deadline) {
         std::size_t received;
         switch (read(body.data() + used, body.size() - used, received)) {
-            case Read::Data: used += received; break;
+            case Read::Data:
+                used += received;
+                if (std::string_view(reinterpret_cast<const char*>(body.data()), used).find("#EXT-X-") !=
+                    std::string_view::npos) return Error::Content;
+                break;
             case Read::Waiting: break;
             case Read::Canceled: return Error::Canceled;
             case Read::Failed: return Error::Playlist;

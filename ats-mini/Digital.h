@@ -20,6 +20,10 @@ struct DigitalRfChange {
   ~DigitalRfChange() { digitalSetRfBusy(false); }
 };
 void digitalRotate(int16_t amount);
+bool digitalAdjustMap(int16_t amount);
+bool digitalWatchStart(uint8_t decoder, uint32_t hz);
+void digitalWatchStop();
+bool digitalWatchIdle();
 bool digitalClick(bool shortPress);
 bool digitalPhysicalShortPress();
 bool digitalLongPress();

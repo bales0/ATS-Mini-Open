@@ -1,10 +1,13 @@
 #include "DxStations.h"
+#include "DxDatabaseUpdate.h"
 #include "DxWorldLand.h"
 #include "DxWorldCoast.h"
+#include "DxEurope.h"
 #include "DxSolar.h"
 
 #include "Common.h"
 #include "Digital.h"
+#include "EIBI.h"
 #include "InternetRadio.h"
 #include "Storage.h"
 #include "Themes.h"
@@ -13,14 +16,17 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <atomic>
+#include <algorithm>
 #include <ctime>
 
 namespace dx {
 namespace {
 
 enum class Status { Empty, Checking, Ready, Invalid, WriteError };
-std::atomic<Status> status[2]{Status::Empty, Status::Empty};
-bool verified[2]{};
+std::atomic<Status> status[3]{};
+std::atomic<bool> verified[3]{};
+bool checked[3]{};
+constexpr Kind kinds[] = {Kind::Fm, Kind::Shortwave, Kind::Cty};
 
 struct Verification {
   fs::File file;
@@ -30,6 +36,7 @@ struct Verification {
   bool crcComplete = false;
   uint32_t crc = 0;
   uint32_t previousHz = 0;
+  char previousAlias[maxTextSize]{};
   uint32_t index = 0;
 } verify;
 
@@ -40,8 +47,10 @@ struct Selection {
   uint32_t hz = 0, first = 0, end = 0, selected = 0, next = 0, matches = 0, piMatches = 0;
   int advance = 0;
   uint16_t pi = 0;
-  unsigned minute = 0, weekday = 0, date = 0;
+  unsigned minute = 0, weekday = 0, date = 0, yesterday = 0;
   bool clock = false, seasonal = true, ready = false, manual = false;
+  bool legacy = false;
+  size_t legacyOffset = SIZE_MAX, legacyFirst = SIZE_MAX;
   Location origin;
   double bestDistance = INFINITY;
   bool bestPi = false;
@@ -52,8 +61,27 @@ struct Selection {
 } info;
 enum class StationView { List, Radar, World };
 StationView stationView = StationView::List;
+MapView stationMap;
+std::atomic<unsigned> locationRevision;
 
-int slot(Kind kind) { return kind == Kind::Fm ? 0 : 1; }
+unsigned slot(Kind kind) { return unsigned(kind) - 1; }
+
+unsigned utcDate(const struct tm &utc)
+{
+  return (utc.tm_year + 1900) * 10000 + (utc.tm_mon + 1) * 100 + utc.tm_mday;
+}
+
+bool scheduleTime(struct tm &utc, unsigned &date, unsigned &yesterday)
+{
+  if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) return false;
+  const time_t now = time(nullptr);
+  const time_t previous = now - 86400;
+  struct tm day{};
+  if(!gmtime_r(&now, &utc) || !gmtime_r(&previous, &day)) return false;
+  date = utcDate(utc);
+  yesterday = utcDate(day);
+  return true;
+}
 
 bool readHeader(fs::File &file, Kind kind, Header &header)
 {
@@ -67,7 +95,7 @@ bool readRecord(fs::File &file, const Header &header, Kind kind, uint32_t index,
   uint8_t bytes[maxRecordSize];
   return index < header.count && file.seek(headerSize + index * header.recordSize) &&
          file.read(bytes, header.recordSize) == header.recordSize &&
-         parseRecord(bytes, kind, file.size() - header.strings, record);
+         parseRecord(bytes, kind, file.size() - header.strings, record, header.recordSize);
 }
 
 bool readText(fs::File &file, const Header &header, uint32_t offset, char (&text)[maxTextSize])
@@ -100,10 +128,12 @@ void finishVerification(bool valid)
     {
       status[i] = Status::WriteError;
       LittleFS.remove(pendingPath(kind));
+      databaseUpdateVerified(kind, false);
       return;
     }
     if(!valid) LittleFS.remove(pendingPath(kind));
   }
+  if(!verify.pending || valid) checked[i] = true;
   if(valid)
   {
     verified[i] = true;
@@ -111,6 +141,7 @@ void finishVerification(bool valid)
     info.hz = 0;
   }
   else status[i] = Status::Invalid;
+  if(verify.pending) databaseUpdateVerified(kind, valid);
 }
 
 bool startVerification(Kind kind, bool pending)
@@ -149,7 +180,7 @@ void verifyChunk()
       for(size_t at = 0; at < count; at += header.recordSize)
       {
         Record record;
-        if(!parseRecord(bytes + at, verify.kind, verify.file.size() - header.strings, record) ||
+        if(!parseRecord(bytes + at, verify.kind, verify.file.size() - header.strings, record, header.recordSize) ||
            record.hz < verify.previousHz) return finishVerification(false);
         verify.previousHz = record.hz;
       }
@@ -173,6 +204,15 @@ void verifyChunk()
     char field[maxTextSize];
     for(auto offsetInStrings : record.text)
       if(!readText(verify.file, header, offsetInStrings, field)) return finishVerification(false);
+    if(verify.kind == Kind::Cty)
+    {
+      if(!readText(verify.file, header, record.text[1], field) ||
+         std::strcmp(verify.previousAlias, field) >= 0) return finishVerification(false);
+      const char *alias = field + (field[0] == '=');
+      if(!*alias || std::strspn(alias, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/") != std::strlen(alias))
+        return finishVerification(false);
+      strlcpy(verify.previousAlias, field, sizeof(verify.previousAlias));
+    }
   }
   if(verify.index == header.count) finishVerification(true);
 }
@@ -202,8 +242,8 @@ bool readSelection(fs::File &file)
 
 bool available(const Record &entry)
 {
-  return info.kind == Kind::Fm || !info.clock || !info.seasonal ||
-         onAir(entry.start, entry.end, entry.days, info.weekday, info.minute);
+  return info.kind == Kind::Fm || (info.clock &&
+         scheduled(info.header, entry, info.weekday, info.minute, info.date, info.yesterday));
 }
 
 void stepInfo(fs::File &file)
@@ -274,11 +314,74 @@ bool streaming()
   return false;
 }
 
+bool legacyInfo(uint32_t hz, const struct tm &utc, unsigned date)
+{
+  if(hz % 1000 || hz / 1000 > UINT16_MAX || !eibiLegacyAvailable()) return false;
+  const unsigned minute = utc.tm_hour * 60 + utc.tm_min;
+  if(info.legacy && info.hz == hz && info.date == date && info.minute == minute && !info.advance)
+    return false;
+  const StationSchedule *entry;
+  if(info.legacy && info.hz == hz && info.date == date && info.minute == minute && info.matches)
+  {
+    entry = eibiAtSameFreq(utc.tm_hour, utc.tm_min, &info.legacyOffset, false);
+    if(!entry)
+    {
+      info.legacyOffset = info.legacyFirst;
+      entry = eibiAtSameFreq(utc.tm_hour, utc.tm_min, &info.legacyOffset, true);
+    }
+  }
+  else
+  {
+    info = {};
+    info.kind = Kind::Shortwave;
+    info.hz = hz;
+    info.date = date;
+    info.minute = minute;
+    info.clock = true;
+    info.origin = home();
+    entry = eibiLookup(hz / 1000, utc.tm_hour, utc.tm_min, &info.legacyOffset);
+    info.legacyFirst = info.legacyOffset;
+  }
+  info.advance = 0;
+  info.legacy = info.ready = true;
+  info.matches = entry ? 1 : 0;
+  if(entry)
+  {
+    strlcpy(info.text[0], entry->name, sizeof(info.text[0]));
+    info.record.start = entry->start_h * 60 + entry->start_m;
+    info.record.end = entry->end_h * 60 + entry->end_m;
+  }
+  return true;
+}
+
 } // namespace
 
-const char *databasePath(Kind kind) { return slot(kind) ? "/dx-sw.atdx" : "/dx-fm.atdx"; }
-const char *pendingPath(Kind kind) { return slot(kind) ? "/dx-sw.pending" : "/dx-fm.pending"; }
-const char *uploadPath(Kind kind) { return slot(kind) ? "/dx-sw.upload" : "/dx-fm.upload"; }
+const char *databasePath(Kind kind)
+{
+  const char *paths[] = {"/dx-fm.atdx", "/dx-sw.atdx", "/dx-cty.atdx"};
+  return paths[slot(kind)];
+}
+
+const char *pendingPath(Kind kind)
+{
+  const char *paths[] = {"/dx-fm.pending", "/dx-sw.pending", "/dx-cty.pending"};
+  return paths[slot(kind)];
+}
+
+const char *uploadPath(Kind kind)
+{
+  const char *paths[] = {"/dx-fm.upload", "/dx-sw.upload", "/dx-cty.upload"};
+  return paths[slot(kind)];
+}
+
+bool databaseMetadata(Kind kind, Header &header, std::size_t &size)
+{
+  if(!verified[slot(kind)] || !diskAvailable()) return false;
+  fs::File file = LittleFS.open(databasePath(kind), "r");
+  if(!readHeader(file, kind, header)) return false;
+  size = file.size();
+  return true;
+}
 
 const char *databaseStatus(Kind kind)
 {
@@ -286,10 +389,108 @@ const char *databaseStatus(Kind kind)
   {
     case Status::Checking: return "Checking database";
     case Status::Ready: return "Verified database";
-    case Status::Invalid: return "Invalid database";
-    case Status::WriteError: return "Database write error";
+    case Status::Invalid: return verified[slot(kind)] ? "Update rejected; previous database active" : "Invalid database";
+    case Status::WriteError: return verified[slot(kind)] ? "Update failed; previous database active" : "Database write error";
     default: return "No verified database";
   }
+}
+
+bool scheduleAvailable() { return verified[slot(Kind::Shortwave)]; }
+
+bool indexedSchedule(ScheduleSearch search, uint16_t frequency, size_t *offset,
+                     StationSchedule &entry, bool &active)
+{
+  constexpr auto kind = Kind::Shortwave;
+  constexpr size_t indexed = SIZE_MAX / 2 + 1;
+  const bool tagged = offset && *offset != SIZE_MAX && (*offset & indexed);
+  active = false;
+  if(!scheduleAvailable() || !diskAvailable() || streaming()) return false;
+  struct tm utc{};
+  unsigned date, yesterday;
+  if(!scheduleTime(utc, date, yesterday)) return false;
+  fs::File file = LittleFS.open(databasePath(kind), "r");
+  Header header;
+  if(!readHeader(file, kind, header)) return false;
+  active = dateInRange(date, header.validFrom, header.validUntil);
+  if(!active && !dateInRange(yesterday, header.validFrom, header.validUntil)) return false;
+  const auto minute = utc.tm_hour * 60 + utc.tm_min;
+  const auto weekday = (utc.tm_wday + 6) % 7;
+  const bool same = search == ScheduleSearch::Same || search == ScheduleSearch::NextSame;
+  const bool previous = search == ScheduleSearch::Previous;
+  uint32_t at = 0;
+  uint32_t hz = uint32_t(frequency) * 1000;
+  Record record;
+  if(same)
+  {
+    if(!tagged) return false;
+    at = *offset & ~indexed;
+    if(!readRecord(file, header, kind, at, record)) return false;
+    hz = record.hz;
+    if(hz != uint32_t(frequency) * 1000) return false;
+    if(search == ScheduleSearch::NextSame) ++at;
+  }
+  else
+  {
+    if(!bound(file, header, kind, hz, search == ScheduleSearch::Next, at)) return false;
+    if(previous)
+    {
+      if(!at) return false;
+      --at;
+    }
+  }
+  for(; at < header.count; at = previous ? at - 1 : at + 1)
+  {
+    if(!readRecord(file, header, kind, at, record)) return false;
+    if((same || search == ScheduleSearch::Exact) && record.hz != hz) return false;
+    if(record.hz % 1000 || !scheduled(header, record, weekday, minute, date, yesterday)) continue;
+    char name[maxTextSize];
+    if(!readText(file, header, record.text[0], name)) return false;
+    active = true;
+    if(offset) *offset = indexed | at;
+    entry.freq = record.hz / 1000;
+    entry.start_h = record.start / 60;
+    entry.start_m = record.start % 60;
+    entry.end_h = record.end / 60;
+    entry.end_m = record.end % 60;
+    size_t length = std::min(strlen(name), sizeof(entry.name) - 1);
+    while(length && (uint8_t(name[length]) & 0xc0) == 0x80) --length;
+    memcpy(entry.name, name, length);
+    entry.name[length] = 0;
+    return true;
+  }
+  return false;
+}
+
+bool callsignEntity(const char *call, Entity &entity)
+{
+  constexpr auto kind = Kind::Cty;
+  if(!verified[slot(kind)] || !diskAvailable() || streaming()) return false;
+  fs::File file = LittleFS.open(databasePath(kind), "r");
+  Header header;
+  if(!readHeader(file, kind, header)) return false;
+  return resolveCallsign(call, [&](const char *alias) {
+    uint32_t low = 0, high = header.count;
+    while(low < high)
+    {
+      const auto mid = low + (high - low) / 2;
+      Record record;
+      char field[maxTextSize];
+      if(!readRecord(file, header, kind, mid, record) || !readText(file, header, record.text[1], field))
+        return false;
+      const auto order = strcmp(field, alias);
+      if(order < 0) low = mid + 1;
+      else if(order > 0) high = mid;
+      else
+      {
+        entity.point = record.point;
+        entity.cq = record.start;
+        entity.itu = record.end;
+        return readText(file, header, record.text[0], entity.name) &&
+               readText(file, header, record.text[3], entity.code);
+      }
+    }
+    return false;
+  });
 }
 
 Location home()
@@ -312,17 +513,25 @@ bool setHome(Location position)
 #endif
   Preferences settings;
   if(!settings.begin("dx", false, STORAGE_PARTITION)) return false;
-  return settings.putBytes("Location", &position, sizeof(position)) == sizeof(position);
+  if(settings.putBytes("Location", &position, sizeof(position)) != sizeof(position)) return false;
+  ++locationRevision;
+  return true;
 }
 
 void openInfo()
 {
   info = {};
   stationView = StationView::List;
+  stationMap = {};
 }
 
 void rotateInfo(int amount)
 {
+  if(info.legacy && info.matches && amount)
+  {
+    info.advance = 1;
+    return;
+  }
   if(!info.ready || info.matches < 2 || !amount) return;
   if(!info.advance) info.next = info.selected;
   info.advance = amount > 0 ? 1 : -1;
@@ -334,17 +543,71 @@ void nextStationView()
 }
 
 bool stationMapVisible() { return stationView == StationView::World; }
+bool adjustStationMap(int amount)
+{
+  if(!stationMapVisible()) return false;
+  stationMap.adjust(amount);
+  return true;
+}
+
+bool controlStationMap()
+{
+  if(!stationMapVisible()) return false;
+  stationMap.nextControl();
+  return true;
+}
+
+void MapView::nextControl() { control = (control + 1) % 6; }
+
+void MapView::adjust(int amount)
+{
+  switch(control)
+  {
+    case 0:
+      preset = MapPreset((int(preset) + amount % 5 + 5) % 5);
+      zoom = east = north = 0;
+      break;
+    case 1: zoom = std::clamp(zoom + amount, -6, 12); break;
+    case 2: east = (east + amount * 3) % 360; break;
+    case 3: north = std::clamp(north + amount * 3, -90, 90); break;
+    case 4: borders = !borders; break;
+    case 5: longPath = !longPath; break;
+  }
+}
+
+const char *MapView::label(bool czech) const
+{
+  switch(control)
+  {
+    case 1: return czech ? "Meritko" : "Zoom";
+    case 2: return czech ? "Posun V/Z" : "Pan E/W";
+    case 3: return czech ? "Posun S/J" : "Pan N/S";
+    case 4: return borders ? (czech ? "Hranice zap" : "Borders on") : (czech ? "Hranice vyp" : "Borders off");
+    case 5: return longPath ? (czech ? "Dlouha trasa" : "Long path") : (czech ? "Kratka trasa" : "Short path");
+  }
+  switch(preset)
+  {
+    case MapPreset::Fit: return czech ? "Vsechny body" : "Fit all";
+    case MapPreset::Detail: return czech ? "Vybrany bod" : "Selected";
+    case MapPreset::Europe: return czech ? "Evropa" : "Europe";
+    case MapPreset::Azimuthal: return czech ? "Azimutalni" : "Azimuthal";
+    default: return czech ? "Svet" : "World";
+  }
+}
 
 namespace {
 constexpr int MapX = (DISPLAY_WIDTH - WorldWidth) / 2;
 constexpr int MapY = 19;
 double viewLon, viewLat, viewScale = 1;
 int sourceX[WorldWidth];
+Location azimuthOrigin;
+int azimuthRadius = WorldHeight / 2 - 2;
+double azimuthScale = 1;
 
 int worldX(int32_t longitude)
 {
   const double lon = longitude / 1e6 - viewLon;
-  const double delta = viewScale == 1 ? lon : std::remainder(lon, 360);
+  const double delta = std::remainder(lon, 360);
   return MapX + int(std::floor((180 + delta * viewScale) * (WorldWidth - 1) / 360));
 }
 
@@ -352,17 +615,44 @@ int worldY(int32_t latitude)
 {
   return MapY + int(std::floor((90 - (latitude / 1e6 - viewLat) * viewScale) * (WorldHeight - 1) / 180));
 }
+
+bool mapPixel(Location point, int &x, int &y)
+{
+  if(!point.valid()) return false;
+  if(azimuthOrigin.valid())
+  {
+    const auto path = direction(azimuthOrigin, point);
+    // At an antipode there is no unique azimuth. Mark it on the south rim.
+    const double angle = std::isfinite(path.azimuth) ? path.azimuth * Degree : Pi;
+    const double r = path.kilometres / (Pi * EarthRadiusKm) * azimuthRadius * azimuthScale;
+    if(r > azimuthRadius + .01) return false;
+    x = MapX + WorldWidth / 2 + lround(r * std::sin(angle));
+    y = MapY + WorldHeight / 2 - lround(r * std::cos(angle));
+  }
+  else
+  {
+    x = worldX(point.longitude);
+    y = worldY(point.latitude);
+  }
+  return x >= MapX && x < MapX + WorldWidth && y >= MapY && y < MapY + WorldHeight;
 }
 
-void drawWorldMap(const char *title, Location origin, const SolarPosition *sun, bool zoom)
+void mapTitle(const char *title)
 {
-  zoom = zoom && origin.valid();
-  viewScale = zoom ? 2 : 1;
-  viewLon = zoom ? origin.longitude / 1e6 : 0;
-  viewLat = zoom ? std::fmax(-45, std::fmin(45, origin.latitude / 1e6)) : 0;
   spr.setTextDatum(MC_DATUM);
   spr.setTextColor(TH.menu_hdr);
   spr.drawString(title, DISPLAY_WIDTH / 2, 9, FONT_SMALL);
+}
+}
+
+static void drawRectangularMap(const char *title, Location origin, const SolarPosition *sun, MapExtent extent,
+                               bool europe = false, bool borders = false)
+{
+  azimuthOrigin = {};
+  viewScale = extent.scale;
+  viewLon = std::remainder(extent.longitude, 360.);
+  viewLat = std::clamp(extent.latitude, -90 + 90 / viewScale, 90 - 90 / viewScale);
+  mapTitle(title);
   static float hourCos[WorldWidth];
   static double cachedLongitude = NAN;
   static double cachedViewLon = NAN, cachedScale = NAN;
@@ -416,37 +706,47 @@ void drawWorldMap(const char *title, Location origin, const SolarPosition *sun, 
     const auto y = worldY(lat * 1000000);
     if(y >= MapY && y < MapY + WorldHeight) spr.drawFastHLine(MapX, y, WorldWidth, 0x3a6a);
   }
-  if(zoom)
+  if(viewScale > 1 || borders)
   {
     spr.setClipRect(MapX, MapY, WorldWidth, WorldHeight);
-    int lastX = 0, lastY = 0;
-    bool connected = false;
-    for(const auto point : WorldCoast)
-    {
-      if(point.lon == 32767) { connected = false; continue; }
-      const auto x = worldX(point.lon * 10000), y = worldY(point.lat * 10000);
-      if(connected && std::abs(x - lastX) < WorldWidth)
-        spr.drawLine(lastX, lastY, x, y, 0x6d53);
-      lastX = x;
-      lastY = y;
-      connected = true;
-    }
+    const auto lines = [](const auto &coast, uint16_t color) {
+      int lastX = 0, lastY = 0;
+      bool connected = false;
+      for(const auto point : coast)
+      {
+        if(point.lon == 32767) { connected = false; continue; }
+        const auto x = worldX(point.lon * 10000), y = worldY(point.lat * 10000);
+        if(connected && std::abs(x - lastX) < WorldWidth / 2)
+          spr.drawLine(lastX, lastY, x, y, color);
+        lastX = x;
+        lastY = y;
+        connected = true;
+      }
+    };
+    if(viewScale > 1) lines(WorldCoast, 0x6d53);
+    if(europe) lines(EuropeCoast, 0x7514);
+    if(borders) lines(EuropeBorders, 0x8c71);
     spr.clearClipRect();
   }
-  if(origin.valid())
+  int x, y;
+  if(mapPixel(origin, x, y))
   {
-    const int x = worldX(origin.longitude), y = worldY(origin.latitude);
     spr.drawFastHLine(x - 4, y, 9, TFT_CYAN);
     spr.drawFastVLine(x, y - 4, 9, TFT_CYAN);
   }
 }
 
+void drawWorldMap(const char *title, Location origin, const SolarPosition *sun, bool zoom)
+{
+  const bool local = zoom && origin.valid();
+  drawRectangularMap(title, origin, sun, local ? MapExtent{origin.longitude / 1e6, origin.latitude / 1e6, 2}
+                                               : MapExtent{0, 0, 1});
+}
+
 void worldMarker(Location point, bool selected)
 {
-  if(!point.valid()) return;
-  const int x = worldX(point.longitude), y = worldY(point.latitude);
-  if(x < MapX || x >= MapX + WorldWidth || y < MapY || y >= MapY + WorldHeight) return;
-  spr.fillCircle(x, y, selected ? 4 : 2, selected ? TFT_YELLOW : TFT_WHITE);
+  int x, y;
+  if(mapPixel(point, x, y)) spr.fillCircle(x, y, selected ? 4 : 2, selected ? TFT_YELLOW : TFT_WHITE);
 }
 
 void worldCaption(const char *caption, const char *controls)
@@ -458,27 +758,175 @@ void worldCaption(const char *caption, const char *controls)
   spr.drawString(controls, DISPLAY_WIDTH / 2, 160, FONT_DEFAULT);
 }
 
+void dxMapCaption(const char *caption, const char *details, const char *controls)
+{
+  spr.setTextDatum(MC_DATUM);
+  spr.setTextColor(TH.text);
+  spr.drawString(caption, DISPLAY_WIDTH / 2, 137, FONT_DEFAULT);
+  spr.drawString(details, DISPLAY_WIDTH / 2, 150, FONT_DEFAULT);
+  spr.setTextColor(TH.text_muted);
+  spr.drawString(controls, DISPLAY_WIDTH / 2, 163, FONT_DEFAULT);
+}
+
+namespace {
+struct MapCluster { int16_t x, y; uint8_t count; };
+void addCluster(MapCluster (&clusters)[24], unsigned &used, int x, int y)
+{
+  for(unsigned i = 0; i < used; ++i)
+    if(std::abs(x - clusters[i].x) <= 5 && std::abs(y - clusters[i].y) <= 5)
+    {
+      ++clusters[i].count;
+      return;
+    }
+  if(used < ITEM_COUNT(clusters)) clusters[used++] = {int16_t(x), int16_t(y), 1};
+}
+
+void drawClusters(const MapCluster *clusters, unsigned used)
+{
+  spr.setTextDatum(MC_DATUM);
+  for(unsigned i = 0; i < used; ++i)
+  {
+    const auto &point = clusters[i];
+    if(point.count == 1) spr.fillCircle(point.x, point.y, 2, TFT_WHITE);
+    else
+    {
+      spr.fillCircle(point.x, point.y, 6, TH.menu_bg);
+      spr.drawCircle(point.x, point.y, 6, TFT_WHITE);
+      spr.setTextColor(TFT_WHITE);
+      char count[4];
+      snprintf(count, sizeof(count), "%u", point.count);
+      spr.drawString(count, point.x, point.y, FONT_DEFAULT);
+    }
+  }
+}
+
+void drawMapPath(Location origin, Location selected, bool longPath)
+{
+  const auto path = direction(origin, selected);
+  if(!std::isfinite(path.azimuth) || path.kilometres < 1) return;
+  const double length = longPath ? 2 * Pi * EarthRadiusKm - path.kilometres : path.kilometres;
+  const double bearing = path.azimuth + (longPath ? 180 : 0);
+  int previousX = 0, previousY = 0;
+  bool previousVisible = false;
+  for(unsigned i = 0; i <= 40; ++i)
+  {
+    const auto point = destination(origin, bearing, length * i / 40);
+    int x, y;
+    const bool visible = mapPixel(point, x, y);
+    if(visible && previousVisible && std::abs(x - previousX) < WorldWidth / 3 &&
+       std::abs(y - previousY) < WorldHeight / 3)
+      spr.drawLine(previousX, previousY, x, y, 0x07d0);
+    if(visible) { previousX = x; previousY = y; }
+    previousVisible = visible;
+  }
+}
+}
+
+void drawDxMap(const char *title, Location origin, const Location *points, unsigned count,
+               Location selected, const MapView &view, bool drawPath)
+{
+  const auto preset = view.preset;
+  const Location anchor = selected.valid() ? selected : origin;
+  if(preset == MapPreset::Azimuthal && origin.valid())
+  {
+    azimuthOrigin = origin;
+    azimuthRadius = WorldHeight / 2 - 2;
+    const auto selectedPath = direction(origin, selected);
+    const double maxZoom = std::isfinite(selectedPath.kilometres) && selectedPath.kilometres > 0 ?
+                           Pi * EarthRadiusKm / selectedPath.kilometres : 8.;
+    azimuthScale = std::clamp(std::pow(1.2, view.zoom), 1., std::clamp(maxZoom, 1., 8.));
+    mapTitle(title);
+    const int x = MapX + WorldWidth / 2, y = MapY + WorldHeight / 2;
+    spr.fillCircle(x, y, azimuthRadius, 0x0926);
+    spr.drawCircle(x, y, azimuthRadius, 0x636c);
+    for(int r = 1; r <= 3; ++r) spr.drawCircle(x, y, azimuthRadius * r / 4, 0x3a6a);
+    int lastX = 0, lastY = 0;
+    bool connected = false;
+    for(const auto point : WorldCoast)
+    {
+      if(point.lon == 32767) { connected = false; continue; }
+      int px, py;
+      if(!mapPixel({point.lat * 10000, point.lon * 10000}, px, py)) { connected = false; continue; }
+      if(connected && std::abs(lastX - px) + std::abs(lastY - py) < azimuthRadius / 2)
+        spr.drawLine(lastX, lastY, px, py, 0x6d53);
+      lastX = px;
+      lastY = py;
+      connected = true;
+    }
+    spr.drawFastHLine(x - 4, y, 9, TFT_CYAN);
+    spr.drawFastVLine(x, y - 4, 9, TFT_CYAN);
+  }
+  else
+  {
+    MapExtent extent{0, 0, 1};
+    if(preset == MapPreset::Fit) extent = fitMap(points, count, anchor);
+    if(preset == MapPreset::Detail && anchor.valid())
+      extent = {anchor.longitude / 1e6, anchor.latitude / 1e6, 5};
+    if(preset == MapPreset::Europe) extent = {15, 52, 4};
+    extent.scale = std::clamp(extent.scale * std::pow(1.2, view.zoom), 1., 16.);
+    extent.longitude += view.east;
+    extent.latitude += view.north;
+    if(selected.valid())
+    {
+      const auto dx = std::remainder(selected.longitude / 1e6 - extent.longitude, 360.);
+      const auto dy = selected.latitude / 1e6 - extent.latitude;
+      const auto xBound = 171 / extent.scale, yBound = 84 / extent.scale;
+      extent.longitude += dx - std::clamp(dx, -xBound, xBound);
+      extent.latitude += dy - std::clamp(dy, -yBound, yBound);
+    }
+    const time_t stamp = time(nullptr);
+    struct tm utc{};
+    SolarPosition sun{};
+    const bool dated = clockGetDate(nullptr, nullptr, nullptr, nullptr) && gmtime_r(&stamp, &utc);
+    if(dated)
+    {
+      const int year = utc.tm_year + 1900;
+      const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+      sun = sunPosition(leap ? 366 : 365, utc.tm_yday, utc.tm_hour + utc.tm_min / 60.);
+    }
+    drawRectangularMap(title, origin, dated ? &sun : nullptr, extent, preset == MapPreset::Europe, view.borders);
+  }
+  if(drawPath) drawMapPath(origin, selected, view.longPath);
+  MapCluster clusters[24]{};
+  unsigned used = 0;
+  for(unsigned i = 0; i < count; ++i)
+  {
+    int x, y;
+    if(mapPixel(points[i], x, y)) addCluster(clusters, used, x, y);
+  }
+  drawClusters(clusters, used);
+  worldMarker(selected, true);
+}
+
 void drawStationMap()
 {
-  drawWorldMap(currentMode == FM ? "FM / World map" : "EiBi+ / World map", info.origin);
+  const auto point = info.ready && info.matches && !streaming() ? info.record.point : Location{};
+  drawDxMap(currentMode == FM ? "FM / World map" : "EiBi+ / World map", info.origin,
+            info.radarPoints, info.ready && !streaming() ? info.radarCount : 0, point, stationMap);
   char caption[52];
+  char details[64] = "";
   if(streaming()) strlcpy(caption, "Receiver busy", sizeof(caption));
   else if(!info.ready || !info.matches)
     strlcpy(caption, !info.ready ? databaseStatus(currentMode == FM ? Kind::Fm : Kind::Shortwave)
                                : "No candidates", sizeof(caption));
   else
   {
-    for(unsigned i = 0; i < info.radarCount; ++i) worldMarker(info.radarPoints[i]);
-    worldMarker(info.record.point, true);
     const auto path = direction(info.origin, info.record.point);
     if(std::isfinite(path.azimuth))
-      snprintf(caption, sizeof(caption), "%.24s  %.0f km / %.0f deg", info.text[0], path.kilometres, path.azimuth);
+      snprintf(caption, sizeof(caption), "%.24s %.0f km / %.0f deg %s", info.text[0],
+               stationMap.longPath ? 2 * Pi * EarthRadiusKm - path.kilometres : path.kilometres,
+               std::fmod(path.azimuth + (stationMap.longPath ? 180 : 0), 360.),
+               stationMap.longPath ? "LP" : "SP");
     else if(info.record.point.valid())
       snprintf(caption, sizeof(caption), "%.22s  %.1f / %.1f", info.text[0],
                info.record.point.latitude / 1e6, info.record.point.longitude / 1e6);
     else snprintf(caption, sizeof(caption), "%.25s  No coordinates", info.text[0]);
+    snprintf(details, sizeof(details), "%s %lu Hz  R%u S%u", info.legacy ? "Legacy" : currentMode == FM ? "FM DB" : "EiBi+",
+             (unsigned long)currentFrequency, rssi, snr);
   }
-  worldCaption(caption, "Cyan: home  Turn: select  Hold: list");
+  char controls[64];
+  snprintf(controls, sizeof(controls), "%s | Turn select, hold+turn adjust, 2s option", stationMap.label());
+  dxMapCaption(caption, details, controls);
 }
 
 bool channelName(uint32_t hz, Kind kind, char (&name)[maxTextSize])
@@ -532,8 +980,29 @@ void radarPoint(Direction path, int x, int y, int radius, double scale, bool sel
                  selected ? 3 : 2, selected ? TH.menu_hdr : TH.menu_item);
 }
 
+void radarStations(Location origin, const Location *points, unsigned count, Location selected,
+                   int x, int y, int radius, double scale)
+{
+  radarGrid(x, y, radius);
+  MapCluster clusters[24]{};
+  unsigned used = 0;
+  for(unsigned i = 0; i < count; ++i)
+  {
+    const auto path = direction(origin, points[i]);
+    if(!std::isfinite(path.azimuth)) continue;
+    const double angle = path.azimuth * Degree;
+    const double distance = std::fmin(1., path.kilometres / scale) * radius;
+    addCluster(clusters, used, x + lround(distance * std::sin(angle)), y - lround(distance * std::cos(angle)));
+  }
+  drawClusters(clusters, used);
+  const auto path = direction(origin, selected);
+  if(std::isfinite(path.azimuth)) radarPoint(path, x, y, radius, scale, true);
+  else if(std::isfinite(path.kilometres)) spr.drawCircle(x, y, 4, TFT_YELLOW);
+}
+
 bool tick(bool visible)
 {
+  tickDatabaseUpdate();
   if(!diskAvailable() || streaming()) return false;
 #ifdef ATS_ADC1_MOD
   if(digitalRunning()) return false;
@@ -549,29 +1018,40 @@ bool tick(bool visible)
     if(lastTick - lastPending >= 750)
     {
       lastPending = lastTick;
-      for(auto kind : {Kind::Fm, Kind::Shortwave})
-        if(LittleFS.exists(pendingPath(kind)) && startVerification(kind, true)) break;
+      for(auto kind : kinds)
+        if(!checked[slot(kind)] && LittleFS.exists(databasePath(kind)) && startVerification(kind, false)) break;
+      if(!verify.file && !databaseTransferActive())
+        for(auto kind : kinds)
+          if(LittleFS.exists(pendingPath(kind)) && startVerification(kind, true)) break;
     }
   }
   if(!visible) return false;
 
+  static unsigned displayedLocation;
+  const unsigned revision = locationRevision;
+  if(revision != displayedLocation)
+  {
+    displayedLocation = revision;
+    info.hz = 0;
+  }
   const auto kind = currentMode == FM ? Kind::Fm : Kind::Shortwave;
   const uint32_t hz = kind == Kind::Fm ? freqToHz(getReceiverFrequency(currentFrequency), currentMode)
                                       : currentFrequency;
   const int i = slot(kind);
+  struct tm utc{};
+  unsigned date = 0, yesterday = 0;
+  const bool clock = scheduleTime(utc, date, yesterday);
   if(!verified[i])
   {
+    if(kind == Kind::Shortwave && clock && legacyInfo(hz, utc, date)) return true;
     if(!verify.file && lastTick % 250 < 25 && status[i] != Status::Invalid && status[i] != Status::WriteError)
       startVerification(kind, false);
     return lastTick % 250 < 25;
   }
   const uint16_t pi = kind == Kind::Fm ? getStableRdsPiCode() : 0;
-  const bool clock = clockAvailable();
-  const time_t now = time(nullptr);
-  struct tm utc{};
-  if(clock) gmtime_r(&now, &utc);
-  const unsigned date = clock ? (utc.tm_year + 1900) * 10000 + (utc.tm_mon + 1) * 100 + utc.tm_mday : 0;
   const unsigned minute = utc.tm_hour * 60 + utc.tm_min;
+  if(kind == Kind::Shortwave && info.legacy && info.hz == hz && info.date == date &&
+     info.minute == minute && clock) return legacyInfo(hz, utc, date);
 
   if(info.hz != hz || info.kind != kind || info.pi != pi ||
      (kind == Kind::Shortwave && (info.date != date || info.minute != minute || info.clock != clock)))
@@ -581,6 +1061,7 @@ bool tick(bool visible)
     info.kind = kind;
     info.pi = pi;
     info.date = date;
+    info.yesterday = yesterday;
     info.clock = clock;
     info.minute = minute;
     info.weekday = (utc.tm_wday + 6) % 7;
@@ -599,16 +1080,20 @@ bool tick(bool visible)
       status[i] = Status::Invalid;
       return true;
     }
-    info.seasonal = (!info.header.validFrom || date >= info.header.validFrom) &&
-                    (!info.header.validUntil || date <= info.header.validUntil);
+    info.seasonal = dateInRange(date, info.header.validFrom, info.header.validUntil) ||
+                    dateInRange(yesterday, info.header.validFrom, info.header.validUntil);
     info.next = info.first;
     stepInfo(file);
+    if(kind == Kind::Shortwave && clock && info.ready && !info.matches &&
+       !dateInRange(date, info.header.validFrom, info.header.validUntil)) legacyInfo(hz, utc, date);
     return true;
   }
   if(kind == Kind::Fm) strlcpy(info.ps, getLiveRdsName(), sizeof(info.ps));
   if(info.ready && !info.advance) return lastTick % 250 < 25;
   fs::File file = LittleFS.open(databasePath(kind), "r");
   if(file) stepInfo(file);
+  if(kind == Kind::Shortwave && clock && info.ready && !info.matches &&
+     !dateInRange(date, info.header.validFrom, info.header.validUntil)) legacyInfo(hz, utc, date);
   return true;
 }
 
@@ -638,12 +1123,20 @@ void drawInfo(int x, int y, int width)
            (unsigned long)(currentFrequency % 1000), rssi, snr);
   line(text, 24);
   if(streaming()) return line("Receiver busy", 48);
+  if(!fm && info.legacy)
+  {
+    line("Legacy Schedule", 49);
+    line(info.matches ? info.text[0] : "No scheduled candidates", 63);
+    if(info.matches) line("Rotate: browse", 82);
+    return;
+  }
   if(!verified[slot(fm ? Kind::Fm : Kind::Shortwave)])
     return line(databaseStatus(fm ? Kind::Fm : Kind::Shortwave), 48);
   if(!info.ready) return line("Reading candidates", 48);
   if(!info.matches)
   {
-    line(fm ? "Unknown transmitter" : "No scheduled candidates", 52);
+    line(fm ? "Unknown transmitter" : !info.clock ? "UTC unavailable" :
+         !info.seasonal ? "Outside database season" : "No scheduled candidates", 52);
     return;
   }
   const auto path = direction(info.origin, info.record.point);
@@ -653,10 +1146,7 @@ void drawInfo(int x, int y, int width)
     if(!info.radarCount && std::isnan(path.azimuth)) return line("No bearing available", 54);
     const int cy = y + 66, radius = 30;
     const double scale = fm ? 500 : 10000;
-    radarGrid(cx, cy, radius);
-    for(unsigned i = 0; i < info.radarCount; ++i)
-      radarPoint(direction(info.origin, info.radarPoints[i]), cx, cy, radius, scale, false);
-    radarPoint(path, cx, cy, radius, scale, true);
+    radarStations(info.origin, info.radarPoints, info.radarCount, info.record.point, cx, cy, radius, scale);
     if(std::isnan(path.azimuth)) strlcpy(text, "Selected site unavailable", sizeof(text));
     else snprintf(text, sizeof(text), "%.0f km / %.0f deg", path.kilometres, path.azimuth);
     return line(text, 103);

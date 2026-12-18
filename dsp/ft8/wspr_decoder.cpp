@@ -69,11 +69,11 @@ bool unpackBase(unsigned call, char (&field)[7]) {
     return true;
 }
 
-bool compoundCall(unsigned extension, const char* base, int power, char* result, std::size_t size) {
+bool compoundCall(unsigned extension, const char* base, char (&call)[12]) {
     if (extension >= 60000) {
         const unsigned code = extension - 60000;
-        if (code <= 35) std::snprintf(result, size, "%s/%c %d", base, alphabet[code], power);
-        else if (code <= 125) std::snprintf(result, size, "%s/%u %d", base, code - 26, power);
+        if (code <= 35) std::snprintf(call, sizeof(call), "%s/%c", base, alphabet[code]);
+        else if (code <= 125) std::snprintf(call, sizeof(call), "%s/%u", base, code - 26);
         else return false;
         return true;
     }
@@ -85,17 +85,17 @@ bool compoundCall(unsigned extension, const char* base, int power, char* result,
     }
     const char* prefix = field + std::strspn(field, " ");
     if (!*prefix || std::strchr(prefix, ' ')) return false;
-    std::snprintf(result, size, "%s/%s %d", prefix, base, power);
+    std::snprintf(call, sizeof(call), "%s/%s", prefix, base);
     return true;
 }
 
-bool unpack(uint64_t payload, char* result, std::size_t size, float sync, float confidence) {
+bool unpack(uint64_t payload, WsprMessage& message, float sync) {
     const unsigned field = (payload >> 7) & 32767;
     const int kind = int(payload & 127) - 64;
     char callsign[7]{};
     if (!unpackBase(payload >> 22, callsign)) return false;
     const bool standard = validPower(kind);
-    if (!standard && (sync < .29f || confidence < .91f)) return false;
+    if (!standard && (sync < .29f || message.confidence < .91f)) return false;
     if (kind < 0) {
         const auto power = -kind - 1;
         if (!validPower(power)) return false;
@@ -106,7 +106,8 @@ bool unpack(uint64_t payload, char* result, std::size_t size, float sync, float 
             return false;
         if (locator[4] == ' ' && locator[5] == ' ') locator[4] = 0;
         else if (!letter(locator[4], 'X') || !letter(locator[5], 'X')) return false;
-        std::snprintf(result, size, "<#%04X> %s %d", field, locator, power);
+        stationField(message.station.grid, locator);
+        std::snprintf(message.text, sizeof(message.text), "<#%04X> %s %d", field, locator, power);
         return true;
     }
     const char* begin = callsign + (callsign[0] == ' ');
@@ -119,12 +120,19 @@ bool unpack(uint64_t payload, char* result, std::size_t size, float sync, float 
         const int lowDigit = kind % 10;
         const int extra = lowDigit - (lowDigit > 7 ? 7 : lowDigit > 3 ? 3 : 0);
         const int power = kind - extra;
-        return (extra == 1 || extra == 2) && validPower(power) &&
-               compoundCall(field + 32768 * (extra - 1), begin, power, result, size);
+        char call[12];
+        if ((extra != 1 && extra != 2) || !validPower(power) ||
+            !compoundCall(field + 32768 * (extra - 1), begin, call)) return false;
+        if (stationCall(call)) stationField(message.station.sender, call);
+        std::snprintf(message.text, sizeof(message.text), "%s %d", call, power);
+        return true;
     }
     if (field >= 32400) return false;
     const int x = 179 - field / 180, y = field % 180;
-    std::snprintf(result, size, "%s %c%c%d%d %d", begin, 'A' + x / 10, 'A' + y / 10, x % 10, y % 10, kind);
+    const char grid[] = {char('A' + x / 10), char('A' + y / 10), char('0' + x % 10), char('0' + y % 10), 0};
+    if (stationCall(begin)) stationField(message.station.sender, begin);
+    stationField(message.station.grid, grid);
+    std::snprintf(message.text, sizeof(message.text), "%s %s %d", begin, grid, kind);
     return true;
 }
 
@@ -378,7 +386,7 @@ struct WsprStream::Impl {
         WsprMessage message;
         message.confidence = fec(soft, payload);
         if (message.confidence <= (candidate.drift == 0 ? .82f : .87f) ||
-            !unpack(payload, message.text, sizeof(message.text), candidate.rating, message.confidence)) return;
+            !unpack(payload, message, candidate.rating)) return;
         message.startSeconds = (double(candidate.row) * hop + double(taps / 2) / decimation) / narrowRate;
         message.audioHz = 1500 + (firstBin + candidate.bin + 6) * binHz;
         message.driftHz = driftBins[candidate.drift] * binHz;

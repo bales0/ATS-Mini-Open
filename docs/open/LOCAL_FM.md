@@ -41,20 +41,19 @@ Výsledek pokusu zůstane na panelu a při **Settings → USB Port → Off** se 
 
 Při potvrzení startu přejde přijímač podle potřeby z AM, LSB nebo USB do FM a přeladí na kanál Local FM. Oba layouty ukážou nejdřív cíl ladění a po ověření skutečnou frekvenci. Výstup se povolí po potvrzení naladění a dvou kontrolách volného kanálu. Při přehrávání panel ukazuje čas, platné hodnoty **R** (RSSI), **S** (SNR) a stav **MUTE**. Po skončení se vrátí původní režim a frekvence. Pokud obnova selže, přijímač zůstane ztlumený a nabídne opakování kliknutím. [Stav ladění Si47xx](https://www.skyworksinc.com/-/media/Skyworks/SL/documents/public/application-notes/AN332.pdf#page=23)
 
-## Diagnostika internetového streamu
+## Internetové rádio přes Local FM
 
 1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete hlavní stránku přijímače a v nabídce zvolte **Internet radio / Internetové rádio**.
-2. Vyberte jednu ze tří pamětí, vložte přímou adresu HTTP(S) MP3 streamu a klikněte na **Uložit URL**. Pro HTTPS musí mít přijímač nastavený čas.
-3. Na přijímači otevřete **Menu → Settings → Internet radio**. Otočením ovladače vyberte stejnou paměť. Stisknutím a otočením vyberte délku testu (10 sekund, 1 minuta nebo 60 minut). Kliknutím test spusťte nebo zastavte. Středně dlouhým podržením se vrátíte do nastavení.
-4. Na webové stránce klikněte na **Obnovit stav**. Uvidíte délku dekódovaného audia, bitový tok, nejvyšší zaplnění PCM fronty, počet pokusů o obnovu a dostupné údaje o stanici a skladbě.
+2. Přidejte název a přímou adresu HTTP(S) MP3 streamu. Seznam pojme až 16 stanic. U existující stanice lze upravit název a adresu nebo ji smazat. Při změnách na webu nejprve zastavte přehrávání. Dříve uložené odkazy zůstávají dostupné. Pro HTTPS musí mít přijímač nastavený čas.
+3. V poli **Pásmo Local FM** vyberte **CCIR**, **OIRT** nebo **Podle nastavení Local FM**. Použije se dříve uložený kanál zvoleného pásma. Kanály se nastavují v **Local FM LAB**.
+4. Na přijímači otevřete **Menu → Internet radio**. Otočením vyberte stanici a kliknutím ji spusťte. Přijímač potvrdí naladění a ověří volný kanál, pak začne přehrávat. Obrazovka zobrazuje uložený název, název stanice ze streamu, pokud ho server poskytuje a liší se, a dostupný název skladby či pořadu. Ukazuje také pásmo, frekvenci, stav a rychlost streamu.
+5. Stisk s otočením mění hlasitost. Kliknutí zastaví stream a obnoví původní příjem. Podržením ovladače po zastavení se vrátíte do hlavní nabídky.
 
-Po dosažení zvolené délky se zobrazí **PCM decoded** / **PCM ověřeno**. Předčasný konec zdroje zobrazí **Stream ended** / **Stream skončil**.
+Automatický spánek displeje je při přehrávání odložený. Ruční uspání, vypínací časovač nebo opuštění obrazovky přehrávání ukončí. Když se PCM fronta vyprázdní a spojení ještě funguje, rádio pozastaví výstup Local FM a znovu naplní frontu ze stejného spojení. Při výpadku spojení nebo opakovaném vyprázdnění fronty zkusí až třikrát obnovit spojení. Před obnovením výstupu ověří naladění a volný kanál. Po zastavení nebo neúspěšné obnově vrátí původní naladění. Stop přeruší navázané spojení. Dokončení probíhajícího DNS nebo TLS může chvíli trvat. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
 
-Výstup PCM končí v diagnostickém čítači. Při ztrátě spojení následují nejvýše tři pokusy s čekáním 0,5, 1 a 2 sekundy. Po opětovném připojení se délka dekódovaného audia počítá od začátku. Při testu je odložený automatický spánek displeje. Ruční spánek, vypínací časovač nebo opuštění nabídky test ukončí. Síť běží mimo úlohu displeje. Stop přeruší navázané spojení. Během DNS a TLS před navázáním spojení se uplatní timeout klienta. Odezva a maximální spotřeba paměti s TLS čekají na ověření na desce. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
+Dekódování MP3 běží na pozadí s rezervovaným zásobníkem 24 KiB. Výstupní fronta Local FM drží až čtyři sekundy PCM v PSRAM. Při nedostatku souvislé paměti zkusí kapacitu 2,5 s a pak 1,5 s. Přehrávání začne po naplnění tří čtvrtin fronty. Web zobrazuje nejvyšší zjištěné zaplnění výstupní fronty v milisekundách.
 
-Diagnostika si vyžádá 24 KiB stacku. Ve výsledném objektu pro ESP32-S3 má samotné volání dekodéru MP3 stackový rámec 16 624 B. K tomu je potřeba přičíst volající funkce a změřit nejmenší rezervu stacku za běhu. Fronty PCM a komprimovaných dat jsou v PSRAM.
-
-Podporovaný vstup je HTTP nebo HTTPS s MP3. Klient používá systémový svazek důvěryhodných certifikátů. Neklesá z HTTPS na HTTP při přesměrování nebo přes playlist. Umí jednoduché M3U/PLS, pokud je server označí příslušným typem obsahu. Limit URL je 512 znaků, playlistu 4 KiB a zpracovaných hlaviček 8 KiB. HLS a další zvukové kodeky jsou `unsupported`. Zpracování odpovědí se stavovým řádkem `ICY 200 OK` nebylo ověřeno. ICY metadata v běžném HTTP streamu jsou ověřená na PC.
+Podporovaný vstup je HTTP nebo HTTPS s MP3. Klient používá systémový svazek důvěryhodných certifikátů. Obrazovka rozlišuje chybu certifikátu, navázání TLS a výpadek spojení. Neklesá z HTTPS na HTTP při přesměrování nebo přes playlist. Umí jednoduché M3U/PLS s odkazy na MP3, pokud je server označí příslušným typem obsahu. Limit URL je 512 znaků, playlistu 4 KiB a zpracovaných hlaviček 8 KiB. HLS, AAC a Opus jsou `unsupported`. Zpracování odpovědí se stavovým řádkem `ICY 200 OK` nebylo ověřeno. ICY metadata v běžném HTTP streamu jsou ověřená na PC.
 
 Na PC lze přehrát stažené MP3 nebo tělo HTTP odpovědi s ICY metadaty. Výstup je surové mono PCM16 little endian při 48 kHz. Volitelný poslední argument je hodnota hlavičky `icy-metaint`.
 
@@ -70,9 +69,9 @@ MP3 používá schválenou revizi `a01e51e230b58a27f234b60ceece2e76f501f517` z m
 
 ## Podmínky přejímky na desce
 
-- Nejprve ověřit PCM diagnostiku na V4/V4B proti místnímu HTTP serveru. Zaznamenat CBR/VBR, chunked, přesměrování, korektní a neplatné HTTPS, výpadek Wi-Fi, Stop při DNS/TLS i dekódování a interní heap, PSRAM, stack a zátěž CPU.
+- Při přehrávání na V4/V4B ověřit CBR/VBR, chunked, přesměrování, korektní a neplatné HTTPS, výpadek Wi-Fi, Stop při DNS/TLS i dekódování a interní heap, PSRAM, stack a zátěž CPU.
 - R8a vyžaduje samostatný souhlas s aktivní RF zkouškou. Nejdřív se deterministickým tónem ověřit modulaci, stabilitu interní vazby, harmonické a ostatní obrazy. Dále ověřit zvuk ze sluchátek i reproduktoru a návrat ke stejnému naladění a jasu po Stop a chybě.
-- R8b vyžaduje po ověření Local FM kompletní přehrání stanice včetně nejméně hodinové zkoušky na každé dostupné variantě. Katalog stanic je samostatné rozšíření.
+- Ověřit přidání, úpravu, smazání a uchování stanic po restartu. Z běžné obrazovky internetového rádia vyzkoušet CCIR i OIRT a alespoň jednu hodinovou relaci na každé dostupné variantě.
 
 Do protokolu zapište revizi firmwaru, typ modulu, naladěnou frekvenci, naměřené spektrum a výsledek pro reproduktor i sluchátka. Po zkoušce tónu ověřte Stop a obnovu jasu za běhu streamu i při výpadku Wi-Fi. Před hodinovým během vypněte automatický spánek displeje a vypínací časovač. Zaznamenejte délku přehrávání na přijímači a případné výpadky nebo návrat do FM. Označte každý neprovedený bod jako `NOT RUN`.
 

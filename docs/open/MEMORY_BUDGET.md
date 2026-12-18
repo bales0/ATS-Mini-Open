@@ -7,6 +7,65 @@
 
 Tabulka uvádí prostředí PlatformIO. Při prvním přechodu na nové oddíly použijte [USB migraci](RECOVERY.md). LittleFS je hrubá kapacita před režií souborového systému.
 
+## Zásobník při aktualizaci HF a Weather
+
+Síťová úloha při aktualizaci rezervuje 12 288 B zásobníku. Společný buffer pro HTTP, dočasná čtení, URL počasí a čtečka D‑RAP používají přibližně 10,8 kB v PSRAM. Rámec těla úlohy v objektu ESP32‑S3 klesl z 3 072 B na 640 B před započtením volaných funkcí. Skutečné minimum při TLS a parsování čeká na měření na přijímači.
+
+## Internetové rádio a stahování tras HF
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 248 704 | 1 469 888 (31,15 %) | 91 932 |
+| `universal-n16r8` | 3 250 944 | 3 040 512 (48,33 %) | 92 312 |
+
+Oproti etapě 4 přibylo 360 B a 344 B statické RAM. Stanice využívají nejvýše 9 248 B dat NVS před započtením režie. Volitelné stahování HFR1 přidává po dobu aktualizace až 61 456 B v PSRAM vedle rozečtené trasy. Běhová měření jsou `NOT RUN`.
+
+Při přehrávání streamu používá výstupní fronta Local FM až 384 001 B PSRAM. Při nedostatku souvislé paměti zkusí 240 001 B a 144 001 B. Při plné kapacitě se před startem nebo obnovením načte 288 000 B PCM. Testovací tón používá 32 769 B PSRAM. Běhová rezerva při Wi‑Fi a TLS čeká na měření.
+
+## Předpověď HF a počasí, etapa 4
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 237 664 | 1 480 928 (31,38 %) | 91 572 |
+| `universal-n16r8` | 3 239 904 | 3 051 552 (48,50 %) | 91 968 |
+
+Proti etapě 3 přibylo 2 032 B a 2 048 B statické RAM hlavně pro rozšířené počasí a dvě kopie souhrnu NOAA. Síťová úloha má 6 144 B rezervovaného zásobníku. Dočasný buffer 8 193 B zůstává v PSRAM. Čtečka výstrah v PSRAM přidává přibližně 10,8 KiB a vstup se zpracovává po 512 B. Otevřený HF přehled může držet až 61 440 B záznamů P.533 v PSRAM. Limit souboru HFR1 je 61 456 B včetně hlavičky, výměna vyžaduje místo na nový soubor a rezervu LittleFS 64 KiB. Přenosové limity nejsou velikosti bufferů. Minimum heapu, největší volný blok DRAM/PSRAM, zásobník při TLS a dopad na ADC jsou `NOT RUN`.
+
+## ETM+ a HF souhrny, etapa 3
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 218 016 | 1 500 576 (31,80 %) | 89 540 |
+| `universal-n16r8` | 3 220 240 | 3 071 216 (48,82 %) | 89 920 |
+
+Proti etapě 2 přibylo 1 088 B a 1 072 B statické RAM. Rozpočet zahrnuje 64 položek aktuálního scanu a řízení profilu. Historie ETM+ s až 128 měřeními používá přibližně 2,5 KiB PSRAM. Tabulka 768 HF souhrnů má při 40 B na záznam přibližně 30 KiB v PSRAM. Při nejvýše 48 zápisech za den připadá na plné obrazy souhrnů nejvýše 1,48 MB obsahu za den před režií LittleFS. Jde o výpočet horní meze. Skutečné zápisy, heap, ADC a latence jsou `NOT RUN`.
+
+## DX mapa a historie, etapa 2
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 204 208 | 1 514 384 (32,09 %) | 88 452 |
+| `universal-n16r8` | 3 206 464 | 3 084 992 (49,03 %) | 88 848 |
+
+Proti etapě 1 přibylo 43 776 B aplikace a 168 B statické RAM na N8R2 a 43 824 B aplikace a 184 B statické RAM na N16R8. Statická RAM zahrnuje širší lokátory a metadata v historii dekodéru a ovládání mapy.
+
+Evropské pobřeží a hranice přidávají 13 772 B mapových bodů ve flash. Mapa kreslí do stávajícího sprite. Lokální souhrny drží 128 × 52 B, tedy 6 656 B v PSRAM. Jeden export JSON nebo validace importu si dočasně vyžádá dalších nejvýše 6 656 B PSRAM na kopii. Soubor DXH1 má nejvýše 6 672 B v LittleFS. Při výměně se zachovává prostor na předchozí obraz a minimálně 64 KiB volné rezervy. Příjem se kvůli ukládání historie nezastavuje, zápis se odloží.
+
+Čas vykreslení stránek, největší volné bloky, vytížení DSP a ztráty ADC při současném vykreslování jsou `NOT RUN` do měření na přijímači.
+
+## DX databáze, etapa 1
+
+| Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
+| --- | ---: | ---: | ---: |
+| `universal-n8r2` | 3 160 432 | 1 558 160 (33,02 %) | 88 284 |
+| `universal-n16r8` | 3 162 640 | 3 128 816 (49,73 %) | 88 664 |
+
+Proti výchozí revizi přibylo 1 904 B statické RAM na N8R2 a 1 888 B na N16R8. Do rozpočtu vstupují nastavení tří zdrojů, stav právě běžící aktualizace, ETag a mezipaměť výběru CTY. Oba aplikační obrazy jsou proti výchozí revizi menší přibližně o 26 kB.
+
+Reálné balíky ČTÚ CZ, EiBi B26 a CTY.DAT mají dohromady 996 825 B. Pro současné uložení všech tří a nové verze největšího balíku počítejte se 1 587 553 B včetně 64 KiB volné rezervy, před režií LittleFS. Přijímač provádí jednu aktualizaci současně. Kontrola prostoru zaokrouhluje stahovaný soubor nahoru na blok flash a ponechává prostor pro metadata.
+
+HTTPS úloha žádá 8 192 B zásobníku. V něm je mimo jiné 1 537 B pro manifest a 1 024 B pro přenos po blocích. cJSON a TLS navíc používají dočasný heap. Seznamy se prohledávají v LittleFS. Provozní maximum paměti, rezerva zásobníku a největší DRAM a PSRAM blok jsou `NOT RUN` do měření na přijímači.
+
 ## Sestavení s HF Conditions
 
 | Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "text_decoder.h"
+#include "station_fields.h"
 
 #include <cstdint>
 #include <memory>
@@ -14,6 +15,7 @@ struct FramedFskMessage {
     float audioHz;
     float syncScore;
     std::string text;
+    StationFields station{};
 };
 
 // Fixed-rate receive stream. PCM must be contiguous 12 kHz audio.

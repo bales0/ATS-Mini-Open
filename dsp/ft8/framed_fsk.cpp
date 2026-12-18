@@ -241,7 +241,7 @@ std::string compoundJs8Call(const BitBlock& bits) {
     return result;
 }
 
-std::string js8Text(const BitBlock& bits) {
+std::string js8Text(const BitBlock& bits, StationFields& station) {
     if (bits[0] && !bits[1]) {
         struct Code { char plain; std::string_view wire; };
         constexpr Code alphabet[] = {
@@ -280,6 +280,10 @@ std::string js8Text(const BitBlock& bits) {
         if (call.empty()) return {};
         const auto extra = readBits(bits, 53, 16);
         const auto grid = legacyGrid(extra & 32767);
+        if (stationCall(call)) {
+            stationField(station.sender, call);
+            stationField(station.grid, grid);
+        }
         auto text = type == 1 ? call : call + (extra & 32768 ? " CQ" : " HB");
         if (!grid.empty()) text += " " + grid;
         return text;
@@ -296,6 +300,7 @@ std::string js8Text(const BitBlock& bits) {
         if (source.empty() || destination.empty()) return {};
         if (bits[64]) source += "/P";
         if (bits[65]) destination += "/P";
+        if (stationCall(source)) stationField(station.sender, source);
         const auto cmd = commands[readBits(bits, 59, 5)];
         std::string message = source + ">" + destination;
         if (!cmd.empty()) { message += ' '; message += cmd; }
@@ -306,7 +311,7 @@ std::string js8Text(const BitBlock& bits) {
     return {};
 }
 
-std::string js8Message(const Likelihood& input, bool expand) {
+std::string js8Message(const Likelihood& input, bool expand, StationFields& station) {
     BitBlock encoded{}, payload{};
     if (!correct(js8Checks, input, encoded)) return {};
     for (int bit = 0; bit < 87; ++bit) payload[bit] = encoded[js8Order[87 + bit]];
@@ -322,7 +327,7 @@ std::string js8Message(const Likelihood& input, bool expand) {
         unsigned end = 71;
         while (end > start && payload[end]) --end;
         text = decompressJs8(payload.data() + start, end - start);
-    } else if (!compressed) text = js8Text(payload);
+    } else if (!compressed) text = js8Text(payload, station);
     if (!text.empty()) return text;
     constexpr char alphabet[] = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz-+";
     std::string raw;
@@ -330,7 +335,7 @@ std::string js8Message(const Likelihood& input, bool expand) {
     return "JS8[" + std::to_string(flags) + "] " + raw;
 }
 
-std::string fst4Message(const Likelihood& input, bool wspr) {
+std::string fst4Message(const Likelihood& input, bool wspr, StationFields& station) {
     BitBlock payload{};
     if (wspr) {
         if (!correct(fst4wChecks, input, payload) || divide(payload, 74, 24, 0x65b)) return {};
@@ -341,6 +346,8 @@ std::string fst4Message(const Likelihood& input, bool wspr) {
         const auto grid = grid4(readBits(payload, 28, 15));
         const auto power = static_cast<unsigned>(std::lround(10.f * readBits(payload, 43, 5) / 3));
         if (name.empty() || grid.empty() || power > 60) return {};
+        if (stationCall(name)) stationField(station.sender, name);
+        stationField(station.grid, grid);
         return name + " " + grid + " " + std::to_string(power);
     }
 
@@ -352,10 +359,11 @@ std::string fst4Message(const Likelihood& input, bool wspr) {
     char text[FTX_MAX_MESSAGE_LENGTH]{};
     ftx_message_offsets_t offsets{};
     if (ftx_message_decode(&message, nullptr, text, &offsets) != FTX_MESSAGE_RC_OK) return {};
+    ftxStationFields(station, text, offsets);
     return text;
 }
 
-std::string legacyMessage(const BitBlock& bits) {
+std::string legacyMessage(const BitBlock& bits, StationFields& station) {
     constexpr unsigned seek = 37 * 36 * 10 * 27 * 27 * 27;
     const unsigned first = readBits(bits, 0, 28), second = readBits(bits, 28, 28), extra = readBits(bits, 56, 16);
     if (extra & 32768) {
@@ -404,6 +412,10 @@ std::string legacyMessage(const BitBlock& bits) {
         constexpr std::string_view reports[] = {"RO", "RRR", "73"};
         tail = reports[extra - 32462];
     } else if (extra != 32401) return {};
+    if (stationCall(to)) stationField(station.sender, to);
+    if (tail == "RR73" && stationCall(from)) stationField(station.report, tail);
+    else if (tail.size() == 4 && tail[0] >= 'A' && tail[0] <= 'R' &&
+        tail[1] >= 'A' && tail[1] <= 'R') stationField(station.grid, tail);
     return from + " " + to + (tail.empty() ? "" : " " + tail);
 }
 
@@ -414,7 +426,7 @@ unsigned parity32(std::uint32_t x) {
     return (0x6996 >> (x & 15)) & 1;
 }
 
-std::string jttySource(std::uint32_t word) {
+std::string jttySource(std::uint32_t word, StationFields& station) {
     if (!word) return {};
     switch (word & 3) {
     case 0:
@@ -425,6 +437,8 @@ std::string jttySource(std::uint32_t word) {
         const auto text = baseCall(call - standardCall);
         if (text.empty()) return {};
         const auto action = word & 15;
+        if ((action == 0 || action == 4 || action == 8 || action == 12 || action == 1 || action == 5) &&
+            stationCall(text)) stationField(station.sender, text);
         switch (action) {
         case 0: return "CQ " + text + " CQ";
         case 4: return text;
@@ -456,7 +470,10 @@ std::string jttySource(std::uint32_t word) {
             if (!(value & 0xffff) && index < std::size(phrases)) return std::string(phrases[index]);
         } else if (family == 4 && value >> 23 == 1 && !(value & 127)) {
             const auto grid = grid4((value >> 7) & 32767);
-            if (!grid.empty()) return (value & (1U << 22) ? "599 " : "") + grid;
+            if (!grid.empty()) {
+                stationField(station.grid, grid);
+                return (value & (1U << 22) ? "599 " : "") + grid;
+            }
         }
         return {};
     }
@@ -470,7 +487,7 @@ std::string jttySource(std::uint32_t word) {
     }
 }
 
-std::string jttyMessage(const Likelihood& soft) {
+std::string jttyMessage(const Likelihood& soft, StationFields& station) {
     constexpr unsigned states = 512, size = 46, mask = states - 1;
     constexpr unsigned generator[] = {01167, 01545};
     struct Path { std::uint64_t bits = 0; float metric = 0; };
@@ -513,10 +530,10 @@ std::string jttyMessage(const Likelihood& soft) {
         state = reg & mask;
     }
     if (!(score > .65f * ideal) || score < 46) return {};
-    return jttySource(readBits(expanded, 0, 32));
+    return jttySource(readBits(expanded, 0, 32), station);
 }
 
-std::string jt9Message(const Likelihood& input) {
+std::string jt9Message(const Likelihood& input, StationFields& station) {
     constexpr int width = 128, steps = 103;
     constexpr std::uint32_t polynomial[] = {0xf2d05351, 0xe4613c47};
     std::array<float, 2 * steps> linear{};
@@ -562,7 +579,7 @@ std::string jt9Message(const Likelihood& input) {
     BitBlock bits{};
     for (unsigned i = 0; i < 72; ++i) bits[i] = (best->packed[i / 8] >> (7 - i % 8)) & 1;
     if (std::none_of(bits.begin(), bits.begin() + 72, [](auto bit) { return bit != 0; })) return {};
-    return legacyMessage(bits);
+    return legacyMessage(bits, station);
 }
 
 struct Jt65Field {
@@ -582,7 +599,7 @@ struct Jt65Field {
     unsigned inverse(unsigned a) const { return powers[63 - exponents[a]]; }
 };
 
-std::string jt65Message(const std::array<std::uint8_t, 63>& tones) {
+std::string jt65Message(const std::array<std::uint8_t, 63>& tones, StationFields& station) {
     constexpr Jt65Field field;
     std::array<std::uint8_t, 63> word{};
     for (unsigned i = 0; i < word.size(); ++i) {
@@ -658,7 +675,7 @@ std::string jt65Message(const std::array<std::uint8_t, 63>& tones) {
     BitBlock bits{};
     for (unsigned i = 0; i < 72; ++i) bits[i] = (word[11 - i / 6] >> (5 - i % 6)) & 1;
     if (std::none_of(bits.begin(), bits.begin() + 72, [](auto bit) { return bit != 0; })) return {};
-    return legacyMessage(bits);
+    return legacyMessage(bits, station);
 }
 
 struct Ranked {
@@ -780,7 +797,7 @@ struct FramedFskStream::Impl {
         }
     }
 
-    std::string decode(std::uint64_t start, int frequency) const {
+    std::string decode(std::uint64_t start, int frequency, StationFields& station) const {
         using namespace framed_detail;
         if (plan.tones == 66) {
             std::array<std::uint8_t, 63> tones{};
@@ -794,7 +811,7 @@ struct FramedFskStream::Impl {
                 }
                 tones[index++] = best - 2;
             }
-            return jt65Message(tones);
+            return jt65Message(tones, station);
         }
         Likelihood soft{};
         unsigned used = 0;
@@ -816,10 +833,10 @@ struct FramedFskStream::Impl {
                 soft[used++] = (high[0] - high[1]) * .125f;
             }
         }
-        if (mode == FramedFskMode::Jt9) return jt9Message(soft);
-        if (mode == FramedFskMode::Jtty) return jttyMessage(soft);
-        return isJs8(mode) ? js8Message(soft, expandJs8) :
-               fst4Message(soft, mode == FramedFskMode::Fst4w_120);
+        if (mode == FramedFskMode::Jt9) return jt9Message(soft, station);
+        if (mode == FramedFskMode::Jtty) return jttyMessage(soft, station);
+        return isJs8(mode) ? js8Message(soft, expandJs8, station) :
+               fst4Message(soft, mode == FramedFskMode::Fst4w_120, station);
     }
 
     void complete() {
@@ -853,12 +870,14 @@ struct FramedFskStream::Impl {
                        std::abs(candidate.frequency - output.frequency) <= 2;
             });
             if (duplicate) continue;
-            auto payload = decode(start, candidate.frequency);
+            StationFields station{};
+            auto payload = decode(start, candidate.frequency, station);
             int decodedBin = candidate.frequency;
             if (plan.tones == 66 && payload.empty()) {
                 for (const int offset : {-1, 1}) {
                     if (candidate.frequency + offset < 2) continue;
-                    payload = decode(start, candidate.frequency + offset);
+                    station = {};
+                    payload = decode(start, candidate.frequency + offset, station);
                     if (!payload.empty()) {
                         decodedBin += offset;
                         break;
@@ -868,7 +887,7 @@ struct FramedFskStream::Impl {
             if (payload.empty()) continue;
             recent[next++ % recent.size()] = {sample, decodedBin};
             const float hz = float((firstBin + decodedBin) * plan.rate) / fftSize;
-            sink(context, {sample * sampleRate / plan.rate, hz, candidate.score, payload});
+            sink(context, {sample * sampleRate / plan.rate, hz, candidate.score, payload, station});
         }
     }
 

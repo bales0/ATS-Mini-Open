@@ -1,6 +1,8 @@
 #include "Web.h"
 #include "Common.h"
 #include "DxStations.h"
+#include "DxWorldLand.h"
+#include "DxDatabaseUpdate.h"
 #include "DxLog.h"
 #include "DxConditions.h"
 #include "Digital.h"
@@ -8,7 +10,6 @@
 #ifdef ATS_ADC1_MOD
 #include "DigitalEngine.h"
 #include <AtsOpenDsp.h>
-#include <algorithm>
 #include <array>
 #include <cmath>
 #include <esp_rom_crc.h>
@@ -32,6 +33,8 @@
 #include "PagePatches.h"
 
 #include <new>
+#include <algorithm>
+#include <memory>
 #include <mutex>
 #include <atomic>
 #include <cerrno>
@@ -434,10 +437,300 @@ static bool dxCoordinate(const String &value, double limit, int32_t &coordinate)
   return true;
 }
 
+namespace {
+struct LogFilter {
+  String mode;
+  uint32_t since = 0;
+  int band = -1;
+};
+
+struct FilteredLog {
+  fs::File file;
+  LogFilter filter;
+  char line[272];
+  size_t used = 0, delivered = 0;
+  bool header = true;
+
+  bool matches() {
+    if(header) { header = false; return true; }
+    const char *mode = strchr(line, ',');
+    const char *hz = mode ? strchr(mode + 1, ',') : nullptr;
+    if(!hz) return false;
+    if(filter.since && strtoul(line, nullptr, 10) < filter.since) return false;
+    if(filter.mode.length() && (size_t(hz - mode - 1) != filter.mode.length() ||
+                               strncmp(mode + 1, filter.mode.c_str(), filter.mode.length()))) return false;
+    return filter.band < 0 || dx::heardBandOf(strtoul(hz + 1, nullptr, 10)) == filter.band;
+  }
+
+  size_t next(uint8_t *out, size_t capacity) {
+    size_t written = 0;
+    unsigned budget = 32;
+    while(written < capacity && budget)
+    {
+      if(delivered < used)
+      {
+        const auto count = std::min(capacity - written, used - delivered);
+        memcpy(out + written, line + delivered, count);
+        delivered += count;
+        written += count;
+        if(delivered < used) break;
+      }
+      if(!file.available()) break;
+      used = delivered = 0;
+      int byte;
+      bool overflow = false;
+      while((byte = file.read()) >= 0)
+      {
+        if(used + 1 < sizeof(line)) line[used++] = char(byte);
+        else overflow = true;
+        if(byte == '\n') break;
+      }
+      line[used] = 0;
+      if(overflow || !matches()) delivered = used;
+      --budget;
+    }
+    if(written) return written;
+    return delivered < used || file.available() ? RESPONSE_TRY_AGAIN : 0;
+  }
+};
+
+struct HeardResponse {
+  std::unique_ptr<dx::HeardStation, decltype(&free)> data{
+      static_cast<dx::HeardStation *>(ps_malloc(dx::HeardCapacity * sizeof(dx::HeardStation))), free};
+  unsigned count = 0, index = 0;
+  char line[240] = "[";
+  size_t sent = 0, size = 1;
+  bool finished = false;
+
+  size_t next(uint8_t *out, size_t capacity) {
+    size_t written = 0;
+    while(written < capacity)
+    {
+      if(sent == size)
+      {
+        if(finished) break;
+        sent = 0;
+        if(index == count)
+        {
+          line[0] = ']';
+          size = 1;
+          finished = true;
+        }
+        else
+        {
+          const auto &row = data.get()[index];
+          char snr[12] = "null";
+          if(row.bestSnr != dx::UnknownSnr) snprintf(snr, sizeof(snr), "%.1f", row.bestSnr / 10.);
+          dx::Location point;
+          dx::locator(row.grid, point);
+          size = snprintf(line, sizeof(line),
+            "%s{\"call\":\"%s\",\"mode\":\"%s\",\"grid\":\"%s\",\"first\":%lu,\"last\":%lu,"
+            "\"gridAt\":%lu,\"hz\":%lu,\"count\":%lu,\"bands\":%lu,\"snr\":%s,\"lat\":%ld,\"lon\":%ld}",
+            index ? "," : "", row.call, dx::heardMode(row.mode), row.grid, (unsigned long)row.firstUtc,
+            (unsigned long)row.lastUtc, (unsigned long)row.locatorUtc, (unsigned long)row.hz,
+            (unsigned long)row.count, (unsigned long)row.bands, snr,
+            (long)point.latitude, (long)point.longitude);
+          ++index;
+        }
+      }
+      const auto countBytes = std::min(capacity - written, size - sent);
+      memcpy(out + written, line + sent, countBytes);
+      sent += countBytes;
+      written += countBytes;
+    }
+    return written;
+  }
+};
+
+constexpr char heardUpload[] = "/dx-heard.upload";
+constexpr size_t heardUploadLimit = sizeof(dx::HeardStation) * dx::HeardCapacity + 16;
+
+void webDxHistory()
+{
+  static const char *page = R"HTML(
+<H1>DX history</H1>
+<FORM ID="filter">
+<LABEL>Mode <SELECT ID="mode" NAME="mode"><OPTION VALUE="">All</OPTION><OPTION>FT8</OPTION><OPTION>FT4</OPTION><OPTION>FT2</OPTION><OPTION>WSPR</OPTION><OPTION>JS8</OPTION><OPTION>JT9</OPTION><OPTION>JT65A</OPTION><OPTION>JT65B</OPTION><OPTION>FST4</OPTION><OPTION>FST4W</OPTION><OPTION>JTTY</OPTION><OPTION>AX.25</OPTION></SELECT></LABEL>
+<LABEL>Band <SELECT ID="band" NAME="band"><OPTION VALUE="">All</OPTION><OPTION>160m</OPTION><OPTION>80m</OPTION><OPTION>60m</OPTION><OPTION>40m</OPTION><OPTION>30m</OPTION><OPTION>20m</OPTION><OPTION>17m</OPTION><OPTION>15m</OPTION><OPTION>12m</OPTION><OPTION>10m</OPTION><OPTION>6m</OPTION></SELECT></LABEL>
+<LABEL>Received within <SELECT ID="window"><OPTION VALUE="0">All time</OPTION><OPTION VALUE="3600">1 hour</OPTION><OPTION VALUE="86400">24 hours</OPTION><OPTION VALUE="604800">7 days</OPTION><OPTION VALUE="2592000">30 days</OPTION></SELECT></LABEL>
+<A ID="csv" HREF="/dx/log.csv">Download filtered RX CSV</A>
+</FORM>
+<CANVAS ID="map" WIDTH="576" HEIGHT="224" STYLE="max-width:100%;height:auto" ARIA-LABEL="History map"></CANVAS>
+<P ID="summary" ROLE="status">Loading</P>
+<DIV STYLE="overflow-x:auto"><TABLE><THEAD><TR><TH>Call</TH><TH>Mode</TH><TH>Locator</TH><TH>Locator UTC</TH><TH>First UTC</TH><TH>Last UTC</TH><TH>Last RF Hz</TH><TH>Bands</TH><TH>Count</TH><TH>Best dB</TH></TR></THEAD><TBODY ID="rows"></TBODY></TABLE></DIV>
+<P><A HREF="/dx/history.bin">Download history backup</A></P>
+<FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/history/import">
+<LABEL>History backup <INPUT TYPE="file" NAME="history" ACCEPT=".bin" REQUIRED></LABEL>
+<LABEL>Type REPLACE <INPUT NAME="confirm" MAXLENGTH="7" REQUIRED></LABEL>
+<BUTTON>Restore history</BUTTON>
+</FORM>
+<FORM METHOD="POST" ACTION="/dx/history/clear">
+<LABEL>Type CLEAR <INPUT NAME="confirm" MAXLENGTH="5" REQUIRED></LABEL>
+<BUTTON>Clear history</BUTTON>
+</FORM>
+<SCRIPT>
+(() => {
+  const el = id => document.getElementById(id);
+  const bands = ['160m','80m','40m','30m','20m','17m','15m','12m','10m','60m','6m'];
+  const canvas = el('map'), ctx = canvas.getContext('2d');
+  let land = null, all = [], selected = '', drawn = [];
+  const utc = value => value ? new Date(value * 1000).toISOString().replace('T', ' ').slice(0, 16) : '—';
+  const key = row => row.mode + '/' + row.call;
+  function render() {
+    const mode = el('mode').value, band = el('band').value, windowSeconds = Number(el('window').value);
+    const since = windowSeconds ? Math.floor(Date.now() / 1000) - windowSeconds : 0;
+    const query = new URLSearchParams();
+    if (mode) query.set('mode', mode);
+    if (band) query.set('band', band);
+    if (since) query.set('since', since);
+    el('csv').href = '/dx/log.csv?' + query;
+    const rows = all.filter(row => (!mode || row.mode === mode) &&
+      (!band || row.bands & (1 << bands.indexOf(band))) && row.last >= since);
+    ctx.fillStyle = '#0a2439';
+    ctx.fillRect(0, 0, 576, 224);
+    if (land) {
+      ctx.fillStyle = '#5b7467';
+      for (let y = 0; y < 112; ++y) for (let x = 0; x < 288; ++x)
+        if (land[y * 36 + (x >> 3)] & (128 >> (x & 7))) ctx.fillRect(2 * x, 2 * y, 2, 2);
+    }
+    drawn = [];
+    for (const row of rows) {
+      if (!row.grid || Math.abs(row.lat) > 90000000 || Math.abs(row.lon) > 180000000) continue;
+      const x = (row.lon / 1e6 + 180) * 575 / 360, y = (90 - row.lat / 1e6) * 223 / 180;
+      const group = drawn.find(p => Math.hypot(p.x - x, p.y - y) < 7);
+      if (group) group.rows.push(row);
+      else drawn.push({x, y, rows: [row]});
+    }
+    for (const p of drawn) {
+      const chosen = p.rows.some(row => key(row) === selected);
+      ctx.beginPath();
+      ctx.fillStyle = chosen ? '#ffd547' : '#f3f5f7';
+      ctx.arc(p.x, p.y, chosen ? 6 : 3, 0, 2 * Math.PI);
+      ctx.fill();
+      if (p.rows.length > 1) ctx.fillText(p.rows.length, p.x + 5, p.y - 2);
+    }
+    const body = el('rows');
+    body.replaceChildren();
+    for (const row of rows) {
+      const tr = body.insertRow(), button = document.createElement('button');
+      button.textContent = row.call;
+      button.type = 'button';
+      button.setAttribute('aria-pressed', key(row) === selected);
+      button.onclick = () => { selected = key(row); render(); };
+      tr.insertCell().append(button);
+      const values = [row.mode, row.grid || '—', utc(row.gridAt), utc(row.first), utc(row.last),
+        row.hz || '—', bands.filter((_, n) => row.bands & (1 << n)).join(' '),
+        row.count, row.snr === null ? '—' : row.snr];
+      for (const value of values) tr.insertCell().textContent = value;
+    }
+    const active = rows.find(row => key(row) === selected);
+    el('summary').textContent = active ?
+      active.call + ' ' + active.mode + ' · ' + (active.grid ? active.grid + ' centre · ' + utc(active.gridAt) : 'no coordinates') :
+      rows.length + ' records · ' + drawn.length + ' locations';
+  }
+  el('filter').addEventListener('change', render);
+  el('filter').addEventListener('submit', event => event.preventDefault());
+  canvas.addEventListener('click', event => {
+    const box = canvas.getBoundingClientRect();
+    const x = (event.clientX - box.left) * 576 / box.width, y = (event.clientY - box.top) * 224 / box.height;
+    const p = drawn.find(p => Math.hypot(p.x - x, p.y - y) < 9);
+    if (p) { selected = key(p.rows[(p.rows.findIndex(row => key(row) === selected) + 1) % p.rows.length]); render(); }
+  });
+  Promise.all([
+    fetch('/dx/history.json').then(response => { if (!response.ok) throw Error(); return response.json(); }),
+    fetch('/dx/land').then(response => response.ok ? response.arrayBuffer() : null).catch(() => null)
+  ]).then(([data, mask]) => {
+    all = data.sort((a, b) => b.last - a.last);
+    if (mask && mask.byteLength === 4032) land = new Uint8Array(mask);
+    render();
+  }).catch(() => { el('summary').textContent = 'History unavailable'; });
+})();
+</SCRIPT>
+)HTML";
+  server.on("/dx/history", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    request->send(200, "text/html", webPage(page, "DX history", {},
+                                           {{"navigation", [](String &out) { webNavigation(out, "/dx"); }}}));
+  });
+  server.on("/dx/land", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    request->send(request->beginResponse(200, "application/octet-stream", &dx::WorldLand[0][0], sizeof(dx::WorldLand)));
+  });
+  server.on("/dx/history.json", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    auto state = std::make_shared<HeardResponse>();
+    if(!state->data) return request->send(503);
+    state->count = dx::copyHeard(state->data.get(), dx::HeardCapacity);
+    request->send(request->beginChunkedResponse("application/json", [state](uint8_t *out, size_t length, size_t) {
+      return state->next(out, length);
+    }));
+  });
+  server.on("/dx/history.bin", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    dx::flushHeard();
+    if(!LittleFS.exists(dx::heardPath)) return request->send(404);
+    request->send(LittleFS, dx::heardPath, "application/octet-stream", true);
+  });
+  server.on("/dx/history/clear", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!request->hasParam("confirm", true) || request->getParam("confirm", true)->value() != "CLEAR")
+      return request->send(400, "text/plain", "Type CLEAR to delete the history");
+    if(!dx::takeDatabaseTransfer()) return request->send(409);
+    const bool ok = dx::clearHeard();
+    dx::releaseDatabaseTransfer();
+    if(!ok) return request->send(409, "text/plain", "Stop reception before clearing history");
+    request->redirect("/dx/history");
+  });
+  server.on("/dx/history/import", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(request->getResponse()) return;
+    if(!request->_tempFile || !request->hasParam("history", true, true) ||
+       !request->hasParam("confirm", true) || request->getParam("confirm", true)->value() != "REPLACE")
+      return request->send(400, "text/plain", "Choose a history file and type REPLACE");
+    request->_tempFile.close();
+    if(!dx::importHeard(heardUpload)) return request->send(400, "text/plain", "Invalid backup or receiver busy");
+    request->redirect("/dx/history");
+  }, [](AsyncWebServerRequest *request, const String &, size_t index, uint8_t *bytes, size_t size, bool) {
+    if(!webIsAuthenticated(request) || request->getResponse()) return;
+#ifdef ATS_ADC1_MOD
+    if(digitalRunning()) return request->send(409, "text/plain", "Stop the decoder before restoring history");
+#endif
+    if(!index)
+    {
+      if(request->_tempFile || request->contentLength() > heardUploadLimit + 1024) return request->send(400);
+      if(!dx::takeDatabaseTransfer()) return request->send(409);
+#ifdef ATS_LOCAL_FM_LAB
+      if(!internetRadio::takeLabFlash(false))
+      {
+        dx::releaseDatabaseTransfer();
+        return request->send(409);
+      }
+#endif
+      request->onDisconnect([request]() {
+        request->_tempFile.close();
+        LittleFS.remove(heardUpload);
+#ifdef ATS_LOCAL_FM_LAB
+        internetRadio::releaseLabFlash(false);
+#endif
+        dx::releaseDatabaseTransfer();
+      });
+      request->client()->setRxTimeout(15);
+      LittleFS.remove(heardUpload);
+      const auto total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+      if(used >= total || total - used < 65536 + heardUploadLimit + 4096) return request->send(507);
+      request->_tempFile = LittleFS.open(heardUpload, "w");
+    }
+    if(index > heardUploadLimit || size > heardUploadLimit - index || !request->_tempFile ||
+       request->_tempFile.write(bytes, size) != size) request->send(507);
+  });
+}
+} // namespace
+
 static void webDx()
 {
   static const char *page = R"HTML(
 <H1>DX</H1>
+<P><A HREF="/dx/monitor">ETM+ and Band Watch</A></P>
 <FORM METHOD="POST" ACTION="/dx">
 <H2>Receiver location</H2>
 <P>Set latitude and longitude in decimal degrees, or enter a Maidenhead locator.</P>
@@ -448,7 +741,7 @@ static void webDx()
 <BUTTON NAME="action" VALUE="clear">Clear position</BUTTON>
 </FORM>
 <H2>Offline databases</H2>
-<P>FM: {{fm}}. AM/SW: {{sw}}.</P>
+<P>FM: {{fm}}. AM/SW: {{sw}}. CTY: {{cty}}.</P>
 <P>Upload a converted ATDX file. A successful upload is checked on the receiver before replacing the existing file. Reload this page for the result.</P>
 <FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/fm">
 <LABEL>FM <INPUT TYPE="file" NAME="database" ACCEPT=".atdx" REQUIRED></LABEL>
@@ -458,11 +751,25 @@ static void webDx()
 <LABEL>AM/SW <INPUT TYPE="file" NAME="database" ACCEPT=".atdx" REQUIRED></LABEL>
 <BUTTON>Upload AM/SW</BUTTON> <A HREF="/dx/sw">Download AM/SW</A>
 </FORM>
+<FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/cty">
+<LABEL>CTY <INPUT TYPE="file" NAME="database" ACCEPT=".atdx" REQUIRED></LABEL>
+<BUTTON>Upload CTY</BUTTON> <A HREF="/dx/cty">Download CTY</A>
+</FORM>
+<P><A HREF="/dx/databases">Installed database details</A></P>
+<FORM METHOD="POST" ACTION="/dx/update">
+<H3>HTTPS database updates</H3>
+<LABEL>Database <SELECT NAME="kind"><OPTION VALUE="fm">FM</OPTION><OPTION VALUE="sw">AM/SW</OPTION><OPTION VALUE="cty">CTY</OPTION></SELECT></LABEL>
+<LABEL>Manifest URL <INPUT TYPE="url" NAME="url" MAXLENGTH="239"></LABEL>
+<LABEL>Interval in minutes (0 = manual) <INPUT TYPE="number" NAME="minutes" MIN="0" MAX="10080" VALUE="0"></LABEL>
+<BUTTON NAME="action" VALUE="save">Save</BUTTON>
+<BUTTON NAME="action" VALUE="refresh">Update now</BUTTON>
+<BUTTON NAME="action" VALUE="cancel">Cancel updates</BUTTON>
+</FORM>
 <H2>RX DX log</H2>
-<P><A HREF="/dx/log.csv">Download CSV</A>. FT8 automatic logging: {{autolog}}.</P>
+<P><A HREF="/dx/history">History map and filters</A> · <A HREF="/dx/log.csv">Download CSV</A>. Digital automatic logging: {{autolog}}.</P>
 <FORM METHOD="POST" ACTION="/dx/log">
-<BUTTON NAME="action" VALUE="enable">Enable FT8 auto log</BUTTON>
-<BUTTON NAME="action" VALUE="disable">Disable FT8 auto log</BUTTON>
+<BUTTON NAME="action" VALUE="enable">Enable digital auto log</BUTTON>
+<BUTTON NAME="action" VALUE="disable">Disable digital auto log</BUTTON>
 </FORM>
 <FORM METHOD="POST" ACTION="/dx/log">
 <LABEL>Type CLEAR to delete the log <INPUT NAME="confirm" MAXLENGTH="5" REQUIRED></LABEL>
@@ -475,17 +782,39 @@ static void webDx()
 <BUTTON NAME="action" VALUE="enable">Enable</BUTTON>
 <BUTTON NAME="action" VALUE="disable">Disable</BUTTON>
 </FORM>
+<FORM METHOD="POST" ENCTYPE="multipart/form-data" ACTION="/dx/hf-routes">
+<LABEL>Local ITU-R P.533 route file <INPUT TYPE="file" NAME="routes" ACCEPT=".hfr" REQUIRED></LABEL>
+<BUTTON>Replace route predictions</BUTTON>
+</FORM>
+<FORM METHOD="POST" ACTION="/dx/hf-route-url">
+<LABEL>Optional HTTPS download URL for a prepared .hfr file
+<INPUT TYPE="url" NAME="url" MAXLENGTH="239" VALUE="{{hfrurl}}"></LABEL>
+<BUTTON>Save download URL</BUTTON>
+<P>Leave blank to disable downloads. A saved URL is checked during HF refresh.</P>
+</FORM>
+<H2>Weather</H2>
+<P>Automatic refresh while the Weather screen is open: {{wxauto}}.</P>
+<FORM METHOD="POST" ACTION="/dx/weather-auto">
+<LABEL>Interval (minutes) <INPUT TYPE="number" NAME="minutes" MIN="15" MAX="240" VALUE="{{wxminutes}}"></LABEL>
+<BUTTON NAME="action" VALUE="enable">Allow sending the saved rounded location to Open-Meteo</BUTTON>
+<BUTTON NAME="action" VALUE="disable">Disable</BUTTON>
+</FORM>
 )HTML";
   server.on("/dx", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     const auto position = dx::home();
     const auto hfMinutes = dx::hfAutoMinutes();
+    const auto weatherMinutes = dx::weatherAutoMinutes();
+    char routeUrl[dx::HfRouteUrlSize];
+    dx::hfRouteUrl(routeUrl);
     request->send(200, "text/html", webPage(page, "DX", {
       {"lat", position.valid() ? String(position.latitude / 1e6, 6) : String()},
       {"lon", position.valid() ? String(position.longitude / 1e6, 6) : String()},
       {"fm", dx::databaseStatus(dx::Kind::Fm)}, {"sw", dx::databaseStatus(dx::Kind::Shortwave)},
+      {"cty", dx::databaseStatus(dx::Kind::Cty)},
       {"autolog", dx::autoLog() ? "on" : "off"}, {"hfauto", hfMinutes ? "on" : "off"},
-      {"hfminutes", String(hfMinutes ? hfMinutes : 60)}
+      {"hfminutes", String(hfMinutes ? hfMinutes : 60)}, {"wxauto", weatherMinutes ? "on" : "off"},
+      {"wxminutes", String(weatherMinutes ? weatherMinutes : 60)}, {"hfrurl", routeUrl}
     }, {{"navigation", [](String &out) { webNavigation(out, "/dx"); }}}));
   });
   server.on("/dx", HTTP_POST, [](AsyncWebServerRequest *request) {
@@ -509,7 +838,8 @@ static void webDx()
     request->redirect("/dx");
   });
 
-  server.on("/dx/hf-auto", HTTP_POST, [](AsyncWebServerRequest *request) {
+  for(const char *route : {"/dx/hf-auto", "/dx/weather-auto"})
+    server.on(route, HTTP_POST, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     if(!request->hasParam("action", true)) return request->send(400);
     const auto action = request->getParam("action", true)->value();
@@ -523,13 +853,186 @@ static void webDx()
       if(value < 15 || value > 240 || String(value) != input) return request->send(400);
       minutes = value;
     }
-    if(!dx::setHfAuto(minutes)) return request->send(503, "text/plain", "Settings unavailable");
+    const bool weather = request->url() == "/dx/weather-auto";
+    if(weather && minutes && !dx::home().valid()) return request->send(400, "text/plain", "Save receiver location first");
+    if(!(weather ? dx::setWeatherAuto(minutes) : dx::setHfAuto(minutes)))
+      return request->send(503, "text/plain", "Settings unavailable");
     request->redirect("/dx");
+  });
+  server.on("/dx/hf-route-url", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    const auto *param = request->getParam("url", true);
+    if(!param) return request->send(400);
+    auto url = param->value();
+    url.trim();
+    if(!dx::setHfRouteUrl(url.c_str()))
+      return request->send(400, "text/plain", "Enter a direct HTTPS URL and stop any active update or receiver mode.");
+    request->redirect("/dx");
+  });
+  server.on("/dx/hf-routes", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(request->getResponse()) return;
+    if(!request->_tempFile || !request->hasParam("routes", true, true)) return request->send(400);
+    request->_tempFile.close();
+    if(!dx::installHfRoutes()) return request->send(400, "text/plain", "Invalid HF route file or storage unavailable");
+    request->redirect("/dx");
+  }, [](AsyncWebServerRequest *request, const String &filename, size_t index, uint8_t *bytes, size_t size, bool) {
+    if(!webIsAuthenticated(request) || request->getResponse()) return;
+#ifdef ATS_ADC1_MOD
+    if(digitalRunning()) return request->send(409, "text/plain", "Stop the decoder before uploading route predictions");
+#endif
+    const auto limit = dx::routeUploadLimit();
+    if(!index)
+    {
+      if(request->_tempFile || !filename.endsWith(".hfr") || request->contentLength() > limit + 1024)
+        return request->send(400);
+      if(!diskAvailable() || !dx::takeDatabaseTransfer()) return request->send(409);
+#ifdef ATS_LOCAL_FM_LAB
+      if(!internetRadio::takeLabFlash(false))
+      {
+        dx::releaseDatabaseTransfer();
+        return request->send(409);
+      }
+#endif
+      request->onDisconnect([request]() {
+        request->_tempFile.close();
+        LittleFS.remove(dx::routeUpload);
+#ifdef ATS_LOCAL_FM_LAB
+        internetRadio::releaseLabFlash(false);
+#endif
+        dx::releaseDatabaseTransfer();
+      });
+      request->client()->setRxTimeout(15);
+      LittleFS.remove(dx::routeUpload);
+      const auto total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+      if(used >= total || total - used <= 65536 || request->contentLength() > total - used - 65536)
+        return request->send(507, "text/plain", "Insufficient LittleFS space for safe replacement");
+      request->_tempFile = LittleFS.open(dx::routeUpload, "w");
+    }
+    if(index > limit || size > limit - index) return request->send(413);
+    if(!request->_tempFile || request->_tempFile.write(bytes, size) != size) return request->send(507);
   });
   server.on("/dx/log.csv", HTTP_GET, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     if(!diskAvailable() || !LittleFS.exists(dx::logPath)) return request->send(404);
-    request->send(LittleFS, dx::logPath, "text/csv", true);
+    LogFilter filter;
+    if(request->hasParam("mode")) filter.mode = request->getParam("mode")->value();
+    if(filter.mode.length() > 8) return request->send(400);
+    if(request->hasParam("band"))
+    {
+      const auto band = request->getParam("band")->value();
+      for(unsigned i = 0; *dx::heardBand(i); ++i) if(band == dx::heardBand(i)) filter.band = int(i);
+      if(filter.band < 0) return request->send(400);
+    }
+    if(request->hasParam("since"))
+    {
+      const auto value = request->getParam("since")->value();
+      char *end;
+      errno = 0;
+      const auto since = strtoul(value.c_str(), &end, 10);
+      if(errno || !value.length() || *end || value[0] < '0' || value[0] > '9') return request->send(400);
+      filter.since = since;
+    }
+    if(!filter.mode.length() && filter.band < 0 && !filter.since)
+      return request->send(LittleFS, dx::logPath, "text/csv", true);
+    auto state = std::make_shared<FilteredLog>();
+    state->file = LittleFS.open(dx::logPath);
+    if(!state->file) return request->send(404);
+    state->filter = filter;
+    auto *response = request->beginChunkedResponse("text/csv", [state](uint8_t *out, size_t length, size_t) {
+      return state->next(out, length);
+    });
+    response->addHeader("Content-Disposition", "attachment; filename=dx-rx-filtered.csv");
+    request->send(response);
+  });
+  webDxHistory();
+  server.on("/dx/monitor", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    static const char *page = R"HTML(
+<H1>ETM+ and Band Watch</H1>
+<P>Select the matching AM or FM band on the receiver before starting. Watch plays one frequency at a time.</P>
+<FORM METHOD="POST" ACTION="/dx/monitor">
+<LABEL>Profile <SELECT NAME="slot"><OPTION VALUE="0">1</OPTION><OPTION VALUE="1">2</OPTION></SELECT></LABEL>
+<LABEL>Scan start Hz <INPUT NAME="first" TYPE="number" MIN="0" VALUE="0"></LABEL>
+<LABEL>Scan end Hz <INPUT NAME="last" TYPE="number" MIN="0" VALUE="0"></LABEL>
+<LABEL>Step Hz <INPUT NAME="step" TYPE="number" MIN="0" VALUE="0"></LABEL>
+<LABEL>RSSI minimum <INPUT NAME="rssi" TYPE="number" MIN="0" MAX="127" VALUE="12"></LABEL>
+<LABEL>SNR minimum <INPUT NAME="snr" TYPE="number" MIN="0" MAX="127" VALUE="4"></LABEL>
+<LABEL>Watch frequencies Hz, comma separated <INPUT NAME="frequencies" MAXLENGTH="175"></LABEL>
+<LABEL>Watch decoder <SELECT NAME="decoder"><OPTION VALUE="0">Off (AM/FM)</OPTION><OPTION VALUE="1">FT8</OPTION><OPTION VALUE="2">FT4</OPTION><OPTION VALUE="3">WSPR</OPTION></SELECT></LABEL>
+<LABEL>Listen seconds <INPUT NAME="dwell" TYPE="number" MIN="1" MAX="300" VALUE="10"></LABEL>
+<LABEL>Repeat minutes (0 for one pass) <INPUT NAME="interval" TYPE="number" MIN="0" MAX="1440" VALUE="0"></LABEL>
+<LABEL>Start UTC minute <INPUT NAME="from" TYPE="number" MIN="0" MAX="1439" VALUE="0"></LABEL>
+<LABEL>End UTC minute <INPUT NAME="until" TYPE="number" MIN="0" MAX="1439" VALUE="0"></LABEL>
+<P>Use zero scan limits for the current band. Equal UTC bounds allow any time.</P>
+<BUTTON NAME="action" VALUE="save">Save profile</BUTTON>
+<BUTTON NAME="action" VALUE="scan">Scan saved profile</BUTTON>
+<BUTTON NAME="action" VALUE="watch">Arm saved watch</BUTTON>
+<BUTTON NAME="action" VALUE="stop">Stop</BUTTON>
+</FORM>
+<P><A HREF="/dx/monitor.csv">Download measurements</A></P>
+)HTML";
+    request->send(200, "text/html", webPage(page, "ETM+", {},
+                                           {{"navigation", [](String &out) { webNavigation(out, "/dx"); }}}));
+  });
+  server.on("/dx/monitor.csv", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    request->send(200, "text/csv", etmExport());
+  });
+  server.on("/dx/monitor", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    auto parameter = [&](const char *name) {
+      return request->hasParam(name, true) ? request->getParam(name, true)->value() : String();
+    };
+    auto integer = [](const String &value, unsigned maximum, auto &out) {
+      if(!value.length() || value.length() > 9) return false;
+      unsigned result = 0;
+      for(unsigned i = 0; i < value.length(); ++i)
+      {
+        const char c = value[i];
+        if(c < '0' || c > '9') return false;
+        result = result * 10 + c - '0';
+      }
+      if(result > maximum) return false;
+      out = result;
+      return true;
+    };
+    const auto action = parameter("action");
+    unsigned slot;
+    if(action == "stop") etmRequest(-1);
+    else if(!integer(parameter("slot"), 1, slot)) return request->send(400);
+    else if(action == "scan" || action == "watch") etmRequest(slot + (action == "watch" ? 2 : 0));
+    else if(action == "save")
+    {
+      EtmProfile profile{};
+      if(!integer(parameter("first"), 110000000, profile.firstHz) ||
+         !integer(parameter("last"), 110000000, profile.lastHz) ||
+         !integer(parameter("step"), 110000000, profile.stepHz) ||
+         !integer(parameter("dwell"), 300, profile.dwellSeconds) ||
+         !integer(parameter("interval"), 1440, profile.intervalMinutes) ||
+         !integer(parameter("from"), 1439, profile.utcStart) ||
+         !integer(parameter("until"), 1439, profile.utcEnd) ||
+         !integer(parameter("decoder"), 3, profile.decoder) ||
+         !integer(parameter("rssi"), 127, profile.minRssi) ||
+         !integer(parameter("snr"), 127, profile.minSnr)) return request->send(400);
+      auto list = parameter("frequencies");
+      list.trim();
+      while(list.length())
+      {
+        const auto comma = list.indexOf(',');
+        auto item = comma < 0 ? list : list.substring(0, comma);
+        item.trim();
+        if(profile.count == ITEM_COUNT(profile.watchHz) ||
+           !integer(item, 110000000, profile.watchHz[profile.count]) || !profile.watchHz[profile.count])
+          return request->send(400);
+        ++profile.count;
+        if(comma < 0) break;
+        list = list.substring(comma + 1);
+      }
+      if(!etmConfigure(slot, profile)) return request->send(409, "text/plain", "Invalid profile or receiver busy");
+    }
+    else return request->send(400);
+    request->redirect("/dx/monitor");
   });
   server.on("/dx/log", HTTP_POST, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
@@ -549,9 +1052,70 @@ static void webDx()
     request->redirect("/dx");
   });
 
-  for(auto kind : {dx::Kind::Fm, dx::Kind::Shortwave})
+  server.on("/dx/databases", HTTP_GET, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    String output;
+    const char *names[] = {"FM", "AM/SW", "CTY"};
+    for(auto kind : {dx::Kind::Fm, dx::Kind::Shortwave, dx::Kind::Cty})
+    {
+      output += names[unsigned(kind) - 1];
+      output += ' ';
+      output += dx::databaseStatus(kind);
+      output += '\n';
+      output += dx::databaseUpdateStatus(kind);
+      output += " | Interval (minutes) ";
+      output += String(dx::databaseUpdateInterval(kind));
+      output += " | Last successful check (Unix UTC) ";
+      output += String(dx::databaseUpdateSuccess(kind));
+      output += '\n';
+      char url[240];
+      dx::databaseManifestUrl(kind, url);
+      if(url[0])
+      {
+        output += "Manifest ";
+        output += url;
+        output += '\n';
+      }
+      dx::Header header;
+      size_t size;
+      if(!dx::databaseMetadata(kind, header, size)) continue;
+      char details[180];
+      snprintf(details, sizeof(details), "ATDX %u | %s | Source date %lu | Valid %lu to %lu | %lu records | %lu bytes\n",
+               header.recordSize == 52 ? 2 : 1, header.coverage, (unsigned long)header.source,
+               (unsigned long)header.validFrom, (unsigned long)header.validUntil,
+               (unsigned long)header.count, (unsigned long)size);
+      output += details;
+    }
+    request->send(200, "text/plain; charset=utf-8", output);
+  });
+  server.on("/dx/update", HTTP_POST, [](AsyncWebServerRequest *request) {
+    if(!webIsAuthenticated(request)) return request->requestAuthentication();
+    if(!request->hasParam("action", true) || !request->hasParam("kind", true)) return request->send(400);
+    const auto action = request->getParam("action", true)->value();
+    const auto input = request->getParam("kind", true)->value();
+    if(input != "fm" && input != "sw" && input != "cty") return request->send(400);
+    const auto kind = input == "fm" ? dx::Kind::Fm : input == "sw" ? dx::Kind::Shortwave : dx::Kind::Cty;
+    if(action == "cancel") dx::cancelDatabaseUpdate();
+    else if(action == "refresh")
+    {
+      if(!dx::requestDatabaseUpdate(kind)) return request->send(400, "text/plain", "Save an HTTPS manifest URL first");
+    }
+    else if(action == "save")
+    {
+      if(!request->hasParam("minutes", true) || !request->hasParam("url", true)) return request->send(400);
+      const auto interval = request->getParam("minutes", true)->value();
+      const auto minutes = interval.toInt();
+      if(minutes < 0 || String(minutes) != interval ||
+         !dx::setDatabaseUpdate(kind, request->getParam("url", true)->value().c_str(), minutes))
+        return request->send(400, "text/plain", "Invalid update settings or receiver busy");
+    }
+    else return request->send(400);
+    request->redirect("/dx/databases");
+  });
+  for(auto kind : {dx::Kind::Fm, dx::Kind::Shortwave, dx::Kind::Cty})
   {
-    const char *route = kind == dx::Kind::Fm ? "/dx/fm" : "/dx/sw";
+    const char *routes[] = {"/dx/fm", "/dx/sw", "/dx/cty"};
+    const char *route = routes[unsigned(kind) - 1];
     server.on(route, HTTP_GET, [kind](AsyncWebServerRequest *request) {
       if(!webIsAuthenticated(request)) return request->requestAuthentication();
       if(!LittleFS.exists(dx::databasePath(kind))) return request->send(404);
@@ -574,18 +1138,17 @@ static void webDx()
 #endif
       if(!index)
       {
-        static std::atomic<bool> receiving{false};
         if(request->_tempObject || !filename.endsWith(".atdx")) return request->send(400);
-        if(receiving.exchange(true)) return request->send(409, "text/plain", "Database upload busy");
+        if(!dx::takeDatabaseTransfer()) return request->send(409, "text/plain", "Database transfer busy");
         if(LittleFS.exists(dx::pendingPath(kind)))
         {
-          receiving = false;
+          dx::releaseDatabaseTransfer();
           return request->send(409, "text/plain", "Database verification still pending");
         }
 #ifdef ATS_LOCAL_FM_LAB
         if(!internetRadio::takeLabFlash(false))
         {
-          receiving = false;
+          dx::releaseDatabaseTransfer();
           return request->send(409, "text/plain", "Local FM active");
         }
 #endif
@@ -595,7 +1158,7 @@ static void webDx()
 #ifdef ATS_LOCAL_FM_LAB
           internetRadio::releaseLabFlash(false);
 #endif
-          receiving = false;
+          dx::releaseDatabaseTransfer();
         });
         request->client()->setRxTimeout(15);
         LittleFS.remove(dx::uploadPath(kind));
@@ -653,13 +1216,15 @@ void webInit()
     static const char body[] PROGMEM = R"HTML(
 {{{navigation}}}
 <H1>{{title}}</H1>
-<FORM METHOD="POST" ACTION="/internet-radio" CLASS="CENTER">
-  <LABEL>Station / Stanice <SELECT NAME="slot"><OPTION>1</OPTION><OPTION>2</OPTION><OPTION>3</OPTION></SELECT></LABEL>
+{{{fm_output}}}
+<H2>Stations / Stanice</H2>
+{{{stations}}}
+<FORM METHOD="POST" ACTION="/internet-radio">
+  <LABEL>Name / Název <INPUT NAME="name" MAXLENGTH="64" REQUIRED></LABEL>
   <LABEL>MP3 stream URL <INPUT NAME="url" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
-  <BUTTON>Save URL / Uložit URL</BUTTON>
+  <BUTTON NAME="action" VALUE="add">Add station / Přidat stanici</BUTTON>
 </FORM>
-<P CLASS="CENTER">Start the PCM test on the receiver. Test PCM spusťte na přijímači.</P>
-<H2>PCM test / Test PCM</H2>
+<H2>Playback / Přehrávání</H2>
 <P>{{status_en}} / {{status_cs}}</P>
 <DL>
   <DT>Decoded time / Délka dekódovaného audia</DT><DD>{{seconds}} s</DD>
@@ -694,7 +1259,45 @@ void webInit()
         {"station", *station ? station : "—"},
         {"stream_title", *streamTitle ? streamTitle : "—"}
       }, {
-        {"navigation", [](String &out) { webNavigation(out, "/internet-radio"); }}
+        {"navigation", [](String &out) { webNavigation(out, "/internet-radio"); }},
+        {"stations", [](String &out) {
+          static const char item[] PROGMEM = R"HTML(
+<FORM METHOD="POST" ACTION="/internet-radio">
+  <INPUT TYPE="hidden" NAME="slot" VALUE="{{slot}}">
+  <LABEL>Name / Název <INPUT NAME="name" VALUE="{{name}}" MAXLENGTH="64" REQUIRED></LABEL>
+  <LABEL>MP3 stream URL <INPUT NAME="url" VALUE="{{url}}" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
+  <BUTTON NAME="action" VALUE="edit">Save / Uložit</BUTTON>
+  <BUTTON NAME="action" VALUE="delete" FORMNOVALIDATE>Smazat / Delete</BUTTON>
+</FORM>
+)HTML";
+          internetRadio::Station preset;
+          for(unsigned slot = 0; slot < internetRadio::stationCount; ++slot)
+            if(internetRadio::readStation(slot, preset))
+              pageAppend(out, item, {{"slot", String(slot + 1)}, {"name", preset.name}, {"url", preset.url}});
+        }},
+        {"fm_output", [](String &out) {
+#ifdef ATS_LOCAL_FM_LAB
+          const auto band = internetRadio::playbackBand();
+          pageAppend(out, R"HTML(
+<FORM METHOD="POST" ACTION="/internet-radio">
+  <LABEL>Local FM band / Pásmo Local FM
+    <SELECT NAME="band">
+      <OPTION VALUE="lab" {{lab}}>Follow Local FM setting / Podle nastavení Local FM</OPTION>
+      <OPTION VALUE="ccir" {{ccir}}>CCIR</OPTION>
+      <OPTION VALUE="oirt" {{oirt}}>OIRT</OPTION>
+    </SELECT>
+  </LABEL>
+  <BUTTON NAME="action" VALUE="band">Save band / Uložit pásmo</BUTTON>
+</FORM>
+)HTML", {
+            {"lab", band == internetRadio::PlaybackBand::LocalFm ? "selected" : ""},
+            {"ccir", band == internetRadio::PlaybackBand::Ccir ? "selected" : ""},
+            {"oirt", band == internetRadio::PlaybackBand::Oirt ? "selected" : ""}
+          });
+#else
+          (void)out;
+#endif
+        }}
       }));
     if(!response) return request->send(503, "text/plain", "Unable to load radio status.");
     response->addHeader("Cache-Control", "no-store");
@@ -702,16 +1305,51 @@ void webInit()
   });
   server.on("/internet-radio", HTTP_POST, [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    const auto* param = request->getParam("url", true);
-    const auto* slot = request->getParam("slot", true);
-    if(!param || !slot || slot->value().length() != 1)
-      return request->send(400, "text/plain", "Invalid HTTP(S) URL.");
-    const auto result = internetRadio::setUrl(slot->value()[0] - '1', {param->value().c_str(), param->value().length()});
+    const auto* actionParam = request->getParam("action", true);
+    if(!actionParam) return request->send(400);
+    const auto& action = actionParam->value();
+    auto result = internetRadio::Save::Invalid;
+#ifdef ATS_LOCAL_FM_LAB
+    if(action == "band")
+    {
+      const auto* bandParam = request->getParam("band", true);
+      if(!bandParam) return request->send(400);
+      const auto& band = bandParam->value();
+      if(band == "lab") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::LocalFm);
+      else if(band == "ccir") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::Ccir);
+      else if(band == "oirt") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::Oirt);
+    }
+    else
+#endif
+    {
+      unsigned slot = internetRadio::stationCount;
+      if(action == "edit" || action == "delete")
+      {
+        const auto* param = request->getParam("slot", true);
+        if(!param) return request->send(400);
+        const auto value = param->value().toInt();
+        if(value < 1 || value > long(internetRadio::stationCount) || String(value) != param->value())
+          return request->send(400);
+        slot = value - 1;
+      }
+      if(action == "delete") result = internetRadio::deleteStation(slot);
+      else if(action == "add" || action == "edit")
+      {
+        const auto* nameParam = request->getParam("name", true);
+        const auto* urlParam = request->getParam("url", true);
+        if(!nameParam || !urlParam) return request->send(400);
+        auto name = nameParam->value(), url = urlParam->value();
+        name.trim();
+        url.trim();
+        result = internetRadio::saveStation(slot, {name.c_str(), name.length()}, {url.c_str(), url.length()});
+      }
+    }
     switch(result)
     {
-      case internetRadio::Save::Busy: return request->send(409, "text/plain", "Stop the PCM test first.");
-      case internetRadio::Save::Invalid: return request->send(400, "text/plain", "Invalid URL or station.");
-      case internetRadio::Save::StorageError: return request->send(503, "text/plain", "Unable to save the URL.");
+      case internetRadio::Save::Busy: return request->send(409, "text/plain", "Stop playback or the decoder, or wait for storage.");
+      case internetRadio::Save::Invalid: return request->send(400, "text/plain", "Invalid station name, HTTP(S) URL, or band.");
+      case internetRadio::Save::Full: return request->send(409, "text/plain", "All 16 station slots are occupied.");
+      case internetRadio::Save::StorageError: return request->send(503, "text/plain", "Could not save internet radio settings.");
       case internetRadio::Save::Ok: return request->redirect("/internet-radio");
     }
   });

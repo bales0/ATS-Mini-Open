@@ -26,8 +26,8 @@ namespace {
 
 static_assert(PIN_LCD_BL == 38, "Local FM requires the V4/V4B backlight routing");
 constexpr auto pin = static_cast<gpio_num_t>(PIN_LCD_BL);
-constexpr std::size_t queueBytes = 32768;
-constexpr std::size_t prefillBytes = 24000;
+constexpr std::size_t pcmBytesPerSecond = FmWaveform::pcmRate * sizeof(std::int16_t);
+constexpr std::size_t streamQueueOptions[] = {4 * pcmBytesPerSecond, 240000, 144000};
 constexpr std::size_t sampleBlock = 48;
 constexpr std::size_t wordBlock = FmWaveform::wordsPerSecond / 1000;
 constexpr unsigned dmaFrames = 500, dmaBuffers = 8;
@@ -251,19 +251,35 @@ bool FmOutput::supports(std::uint32_t hz)
   return channelCarrier(hz).hz != 0;
 }
 
-bool FmOutput::start(std::uint32_t hz)
+bool FmOutput::start(std::uint32_t hz, bool stream)
 {
   if(!supports(hz) || !done() || storage_ || !backlightReady()) return false;
   bclkHz_ = 0;
   activeUs_ = 0;
   dma.reset();
-  storage_ = static_cast<std::uint8_t*>(heap_caps_malloc(queueBytes + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  auto reserve = [this](std::size_t bytes) {
+    storage_ = static_cast<std::uint8_t*>(heap_caps_malloc(bytes + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    return storage_ != nullptr;
+  };
+  std::size_t queueBytes = 32768;
+  if(stream)
+  {
+    for(auto bytes : streamQueueOptions)
+    {
+      if(!reserve(bytes)) continue;
+      queueBytes = bytes;
+      break;
+    }
+  }
+  else reserve(queueBytes);
   if(!storage_) return false;
+  prefillBytes_ = stream ? queueBytes * 3 / 4 : 24000;
   queue_ = xStreamBufferCreateStatic(queueBytes + 1, sizeof(std::int16_t), storage_, &queueControl_);
   if(!queue_) { release(); return false; }
   frequency_ = hz;
   stop_ = finished_ = permitted_ = false;
   played_ = 0;
+  peakBufferMs_ = 0;
   done_ = false;
   result_ = Result::Buffering;
   if(xTaskCreatePinnedToCore(task, "local-fm", 6144, this, 4, nullptr, 1) == pdPASS) return true;
@@ -276,7 +292,10 @@ bool FmOutput::start(std::uint32_t hz)
 std::size_t FmOutput::push(const std::int16_t* samples, std::size_t frames)
 {
   if(!queue_ || done() || stop_) return 0;
-  return xStreamBufferSend(queue_, samples, frames * sizeof(*samples), pdMS_TO_TICKS(2)) / sizeof(*samples);
+  const auto bytes = xStreamBufferSend(queue_, samples, frames * sizeof(*samples), pdMS_TO_TICKS(2));
+  const auto queuedMs = unsigned(xStreamBufferBytesAvailable(queue_) * 1000 / pcmBytesPerSecond);
+  if(queuedMs > peakBufferMs_.load()) peakBufferMs_ = queuedMs;
+  return bytes / sizeof(*samples);
 }
 
 void FmOutput::release()
@@ -307,7 +326,7 @@ FmOutput::Result FmOutput::output()
   const auto carrier = channelCarrier(frequency_);
   if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, 25000, carrier.inverted))
     return Result::HardwareError;
-  while(xStreamBufferBytesAvailable(queue_) < prefillBytes && !finished_ && !stop_) vTaskDelay(1);
+  while(xStreamBufferBytesAvailable(queue_) < prefillBytes_ && !finished_ && !stop_) vTaskDelay(1);
 #ifdef ATS_LOCAL_FM_DIAG
   trace.prefill = xStreamBufferBytesAvailable(queue_);
 #endif
@@ -381,14 +400,23 @@ FmOutput::Result FmOutput::output()
     // block size only in aggregate. Send any remainder after enabling.
     while(!stop_) {
       if(refresh()) return Result::Underrun;
-      auto bytes = xStreamBufferReceive(queue_, pcm.data(), sizeof(pcm), ioTicks);
+      std::size_t bytes = 0;
+      const auto readStart = xTaskGetTickCount();
+      auto *block = reinterpret_cast<std::uint8_t*>(pcm.data());
+      do {
+        const auto elapsed = xTaskGetTickCount() - readStart;
+        const auto wait = finished_ || elapsed >= ioTicks ? 0 : ioTicks - elapsed;
+        const auto received = xStreamBufferReceive(queue_, block + bytes, sizeof(pcm) - bytes, wait);
+        bytes += received;
+        if(!received) break;
+      } while(!stop_ && bytes < sizeof(pcm));
       if(stop_) break;
       if(bytes != sizeof(pcm)) {
         if(!finished_) {
 #ifdef ATS_LOCAL_FM_DIAG
           ++trace.starvation;
 #endif
-          return Result::Underrun;
+          return Result::Starved;
         }
         if(!bytes) {
           if(!submitted) return Result::Finished;

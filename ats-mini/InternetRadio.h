@@ -7,9 +7,17 @@
 
 namespace internetRadio {
 
-constexpr unsigned stationCount = 3;
-enum class Save { Ok, Busy, Invalid, StorageError };
-Save setUrl(unsigned slot, std::string_view url);
+constexpr unsigned stationCount = 16;
+struct Station {
+  char name[65]{};
+  char url[513]{};
+};
+enum class Save { Ok, Busy, Invalid, Full, StorageError };
+bool readStation(unsigned slot, Station& station);
+std::uint32_t stationMask();
+unsigned stationRevision();
+Save saveStation(unsigned slot, std::string_view name, std::string_view url);
+Save deleteStation(unsigned slot);
 void start(unsigned slot, unsigned seconds);
 void stop();
 bool busy();
@@ -22,6 +30,11 @@ int httpStatus();
 void copyStationName(char* name, unsigned size);
 void copyStreamTitle(char* title, unsigned size);
 #ifdef ATS_LOCAL_FM_LAB
+enum class PlaybackBand : std::uint8_t { LocalFm, Ccir, Oirt };
+PlaybackBand playbackBand();
+Save setPlaybackBand(PlaybackBand band);
+std::uint32_t playbackChannel();
+void startPlayback(unsigned slot);
 struct LabAudioStatus {
   bool measured, muted;
   unsigned rssi, snr;

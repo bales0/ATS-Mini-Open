@@ -2,50 +2,90 @@
 
 ## Stanice, radar a mapa světa
 
-Otevřete **Menu → Settings → Station Info** na naladěné frekvenci. V FM se zobrazí databázové záznamy pro skutečný kanál tuneru. Stabilní PI dává přednost shodě RDS a při shodě se zohlední dostupná vzdálenost nebo ERP. PS se zobrazuje samostatně. V režimech AM/SW panel používá frekvenci v Hz a vysílací čas podle UTC. Bez platného času nebo mimo platnost databáze ukáže všechny záznamy na frekvenci a stav času či sezóny.
+Otevřete **Menu → Settings → Station Info** na naladěné frekvenci. V FM se zobrazí databázové záznamy pro skutečný kanál tuneru. Stabilní PI dává přednost shodě RDS a při shodě se zohlední dostupná vzdálenost nebo ERP. PS se zobrazuje samostatně. V režimech AM/SW panel používá frekvenci v Hz a platnost vysílání podle UTC, dne a sezóny. Bez platného času nebo mimo sezónu ukáže stav času či sezóny.
 
-Otáčením procházíte kandidáty. Podržením enkodéru na 0,5 až 2 sekundy přepínáte seznam, radar a mapu světa. Radar má sever nahoře a okraj 500 km pro FM nebo 10 000 km pro AM/SW. Na mapě je vlastní poloha azurovým křížem a vybraný bod žlutě. Mapa funguje i bez vlastní polohy a bez sítě. Body s chybějící polohou zůstávají dostupné v seznamu. U frekvence s více kandidáty ukazuje mapa až 24 bodů a vždy také polohu vybraného záznamu, pokud je známá. Shoda RDS včetně sdíleného PI označuje kandidáta. U AM/SW vzdálenost udává geometrii k vysílači. [Natural Earth 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/) · [Veřejná licence](https://www.naturalearthdata.com/about/terms-of-use/)
+Otáčením procházíte kandidáty. Podržením enkodéru na 0,5 až 2 sekundy přepínáte seznam, radar a mapu. Radar má sever nahoře a okraj 500 km pro FM nebo 10 000 km pro AM/SW. Na mapě je vlastní poloha azurovým křížem a vybraný bod žlutě. Číslo v kroužku udává počet překrývajících se bodů. Kandidáti bez souřadnic zůstávají v seznamu. Mapa funguje offline a u frekvence s více kandidáty ukazuje až 24 bodů plus polohu vybraného záznamu.
+
+Na mapě otevře podržení na 2 sekundy další volbu ovládání. Stisk s otočením pak mění vybranou volbu, například projekci, měřítko, posun, hranice nebo krátkou a dlouhou trasu. Dostupná je mapa světa, výřez všech bodů, detail vybraného bodu, Evropa a azimutální ekvidistantní mapa kolem uloženého QTH. Bez QTH je dostupná obdélníková mapa. Stínování soumraku používá platný UTC. Zobrazené krátké a dlouhé trasy udávají geometrii po velké kružnici. Shoda RDS včetně sdíleného PI označuje kandidáta. [Natural Earth 1:110m](https://www.naturalearthdata.com/downloads/110m-physical-vectors/110m-land/) · [Veřejná licence](https://www.naturalearthdata.com/about/terms-of-use/)
 
 Ve webové nabídce **DX** zadejte zeměpisnou šířku, délku nebo lokátor Maidenhead. Uloženou polohu používají výpočty azimutu a vzdálenosti i bez připojení. Pro počasí ji přijímač použije až po stisku volby **Hold: send location** a zaokrouhlí ji na dvě desetinná místa.
 
 ## Balíky stanic
 
-Připravte vlastní CSV a zkonvertujte jej na počítači standardním Pythonem 3. Přiložené příklady jsou syntetické. Pro ČR a okolí lze připravit regionální soubor z dat, která smíte použít. Pro EiBi+ připravte normalizovaný CSV podle příkladu a doplňte souřadnice pouze pro ověřené vysílací kódy. Balíky FMLIST, ČTÚ a EiBi nejsou distribuovány s firmwarem. Před použitím ověřte podmínky konkrétního datasetu. [FMLIST](https://www.fmlist.org/ul_login.php) · [EiBi](https://www.eibispace.de/)
+Stáhněte zdrojová data podle tabulky, po převodu nahrajte `.atdx` v části **Offline databases** na webové stránce **DX**. Převod spouští standardní Python 3 samostatně od sestavení firmwaru. S firmwarem se zdrojové soubory ani hotové datové balíky nedistribuují.
+
+| Zdroj | Pokrytí, formát a podmínky | Ověřený vzorek |
+| --- | --- | --- |
+| ČTÚ | ČR, UTF‑8 CSV, aktualizace denně. Katalog uvádí absenci autorskoprávní a zvláštní databázové ochrany pro tuto distribuci. Převádějí se záznamy FM. [Katalog a podmínky](https://data.ctu.gov.cz/dataset/rozhlasove-vysilace/resource/a15b8fcc-391a-4cdb-9481-553c5e63d288) · [CSV](https://data.ctu.gov.cz/sites/default/files/imports/import_rozhlas/prehled_rozhlasovych_kmitoctu.csv) | 136 547 B → 993 kombinací stanice a kanálu, 1 409 záznamů včetně variant PI, 91 023 B. |
+| EiBi | Celosvětové vysílací plány, sezóny A/B, průběžné revize bez garantované lhůty. README výslovně dovoluje použití a kopírování seznamů. Vzorek je CSV s oddělovačem středník v ISO‑8859‑1. Při ověření zdroje certifikát HTTPS neprošel, soubor B26 byl stažen pro lokální převod. [Sezóny](https://eibispace.de/) · [B26 CSV](http://www.eibispace.de/dx/sked-b26.csv) · [README a podmínky](http://www.eibispace.de/dx/README.TXT) | 482 452 B → 8 212 záznamů, 525 192 B. |
+| CTY.DAT | Celosvětové amatérské entity, prefixy a přesné výjimky. Datový soubor se aktualizuje podle oznámených vydání. Při dalším šíření přiložte autorské a licenční oznámení. [CTY.DAT](https://www.country-files.com/cty/cty.dat) · [Formát](https://www.country-files.com/cty-dat-format/) · [Licence](https://www.country-files.com/copyright/) | 107 562 B → 7 603 klíčů, 380 610 B. |
+| FMLIST | Přístup přes účet. Přímý převod a automatické stahování čekají na doložené oprávnění. Pro vlastní oprávněné zdroje lze použít normalizované CSV. [FMLIST](https://www.fmlist.org/ul_login.php) | `blocked` pro přímý import. |
 
 ```sh
-python scripts/dx_database.py fm tests/fixtures/dx/fm.csv dx-fm.atdx --source-date 2026-12-17 --coverage "Synthetic CZ/DE"
-python scripts/dx_database.py sw tests/fixtures/dx/sw.csv dx-sw.atdx --source-date 2026-12-17 --coverage "Synthetic SW"
+python scripts/dx_database.py fm prehled_rozhlasovych_kmitoctu.csv dx-fm.atdx --input-format ctu --source-date 2026-12-18 --coverage "CTU CZ"
+python scripts/dx_database.py sw sked-b26.csv dx-sw.atdx --input-format eibi --source-date 2026-12-18 --coverage "EiBi B26" --valid-from 2026-10-25 --valid-until 2027-03-27 --eibi-readme README.TXT
+python scripts/dx_database.py cty cty.dat dx-cty.atdx --input-format cty --source-date 2026-12-18 --coverage "AD1C World"
 ```
 
-Vstup je UTF‑8. Frekvence zapisujte jako jejich celé hodnoty v Hz, PI v hexadecimálním tvaru a ERP ve wattech. Souřadnice jsou v desetinných stupních. Pokud skutečné souřadnice neznáte, nechte obě kolonky prázdné. Pro AM/SW zapisujte časy `HH:MM` s koncem `24:00` u vysílání do půlnoci. Dny `Mo Tu We Th Fr Sa Su` oddělte mezerami, prázdná kolonka značí každý den. U vysílání přes půlnoc uveďte den začátku. Volby `--valid-from` a `--valid-until` omezí platnost sezóny.
+Doplňte skutečná data pořízení. Pro sousední země lze přidat vlastní oprávněné soubory opakovanou volbou `--merge-fm SOUBOR` a výběr omezit opakovanou volbou `--country KÓD`. Vedle dalších regionů funguje samostatný převod normalizovaného CSV, viz příklady v `tests/fixtures/dx/`. Normalizované UTF‑8 CSV používá celé Hz, hexadecimální PI, ERP ve W, desetinné stupně a UTC `HH:MM`. U vysílání přes půlnoc zadejte den začátku. EiBi README doplnilo jednoznačné souřadnice vysílačů k 5 691 záznamům vzorku B26. Vlastní ověřené souřadnice lze zadat pomocí `--sites` a CSV se sloupci `country,site,lat,lon`. Neznámé souřadnice zůstanou prázdné. Převod hlásí vyřazené řádky podle důvodu. Nepravidelné a nepodporované rozvrhy se při hledání nevydávají za pravidelná vysílání.
 
-Hotový soubor nahrajte v odpovídající části webové stránky **DX**. Přijímač po dokončení přenosu ověří formát, index a CRC, potom vymění databázi. Zkontrolujte výsledek obnovením stránky. Během dekódování se kontrola odloží. Pro výměnu ponechte místo pro obě verze databáze a 64 KiB volné rezervy. Při USB obnově můžete soubory `dx-fm.atdx` a `dx-sw.atdx` přidat do obrazu LittleFS podle [návodu migrace](RECOVERY.md). Starší plán `schedules.bin` se dál používá v původním režimu Schedule.
+**Schedule** používá pro původní navigaci po celých kHz stejný sezónní index jako **EiBi+**. Při nedostupnosti nové databáze nebo mimo její sezónu obě obrazovky použijí dostupný offline `schedules.bin`. Pro desetinné kHz použijte **Station Info** s databází EiBi+. Pro USB obnovu lze do obrazu LittleFS přidat `dx-fm.atdx`, `dx-sw.atdx` a `dx-cty.atdx`. [Obnova z USB](RECOVERY.md)
 
-## FT8 a RX log
+### Aktualizace
 
-Ve spuštěném dekodéru FT8 otáčením vyberte výsledek. Řádek pod zprávou ukáže přenesený lokátor, dostupnou vzdálenost, azimut a odhad RF podle USB či LSB. Audio offset zůstává u SNR a DT. Podržením enkodéru na 2 sekundy postupně přepnete spektrum, radar a mapu světa. Radar a mapa ukazují středy lokátorů z posledních přijatých zpráv. Dekódování běží i při zobrazení mapy.
+Lokálně lze nahrát i dříve vytvořený ATDX. Pro HTTPS přidejte k převodu volby `--manifest dx-sw.json --source-url https://eibispace.de/` a umístěte JSON a odpovídající ATDX do stejného adresáře na důvěryhodném HTTPS serveru. Projekt vlastní server neposkytuje. Adresu JSON nastavte v **DX → HTTPS database updates**. Interval `0` ponechá pouze tlačítko **Update now**. Interval 15 až 10 080 minut zapne periodickou kontrolu pro zvolenou databázi. Pro vypnutí i ručních aktualizací uložte prázdnou adresu s nulovým intervalem. **Cancel updates** ruší čekající požadavky a probíhající stahování.
 
-V **Settings → RX DX log** podržením zaznamenejte právě slyšený signál. Pokud jste kandidáta na stejné frekvenci ručně vybrali ve **Station Info** a výběr je stále platný, CSV uvede jeho ID jako ruční přiřazení. Na webové stránce **DX** lze zapnout automatické ukládání dekódovaných FT8 volacích znaků a stáhnout CSV. Prázdný UTC označuje nesynchronizovaný čas. Log zaznamenává příjem.
+V **Installed database details** najdete verzi ATDX, pokrytí, zdrojové datum, platnost, velikost, URL manifestu a výsledek kontroly. Čas poslední úspěšné HTTPS kontroly platí pro aktuální běh rádia. Podmíněné dotazy používají ETag, pokud jej HTTPS server poskytuje. Přijímač kontroluje certifikát, délku, SHA‑256, formát, pořadí a CRC. Poslední ověřený soubor zůstává aktivní až do úspěšné výměny. LittleFS musí mít místo na oba balíky a nejméně 64 KiB rezervy. Aktualizace vyžaduje platný UTC a čeká, když je přijímač zaneprázdněný.
 
-Limit je 192 KiB. Automatické záznamy zůstávají ve frontě, která se zapisuje v dávkách po skončení příjmu dekodérem. Fronta má 48 míst, stav i zahozené položky ukazuje panel. Při výpadku napájení může fronta zmizet. Pro smazání exportujte log a na webu potvrďte volbu textem **CLEAR**.
+## Digitální režimy a RX log
 
-## ETM
+Ve spuštěných režimech FT8, FT4, FT2, WSPR, JS8, JT9, JT65, FST4, FST4W, JTTY a AX.25 přepínáte podržením enkodéru na 2 sekundy spektrum, seznam, radar a mapu. Otočením vyberete výsledek. Na mapě kratší podržení volí položku nastavení a stisk s otočením mění její hodnotu. Dekódování pokračuje při zobrazení všech pohledů.
 
-V **Settings → ETM** podržením spusťte scan aktuálního pásma FM nebo AM. Použije nastavený krok se zohledněním rastru tuneru a velikosti pásma. Prah RSSI je alespoň 12 a lze jej zvednout nastavením squelche. Minimální SNR je 4 dB. Otočením nebo kliknutím během scanu jej přerušíte. Po skončení se vrátí původní naladění. Otáčením vyberte z nejvýše 64 změřených výsledků a kliknutím na vybraný výsledek přelaďte. K uložení použijte běžné paměti stanic. Položka **Click: back** vrací nastavení. Čas u seznamu je okamžik spuštění scanu v UTC.
+Poloha používá střed přeneseného lokátoru. Při chybějícím lokátoru se může zobrazit starší lokátor stejné značky s uvedeným stářím nebo přibližná entita CTY s CQ a ITU zónou. U přibližné entity se vzdálenost k vysílači nepočítá. Údaje z typovaných polí rozlišují značku, lokátor a report. `RR73` v adresované výměně se bere jako potvrzení příjmu. U AX.25 se zaznamenává zdrojová adresa a její SSID. Pro CW, RTTY a volný text digitálních režimů je dostupný ruční záznam. Audio offset zůstává u SNR a DT. [Příručka WSJT‑X](https://wsjtx.github.io/wsjtx/guide-full.html)
+
+V **Settings → RX DX log** podržením zaznamenejte slyšený signál. Pokud jste kandidáta na stejné frekvenci ručně vybrali ve **Station Info** a výběr je platný, CSV uvede jeho ID jako ruční přiřazení. Volitelné automatické zapisování do CSV se zapíná na webové stránce **DX**. CSV používá stejné sloupce a webový odkaz umožňuje filtrovat režim, pásmo a časové okno. Prázdný UTC označuje nesynchronizovaný čas.
+
+V **DX → History map and filters** jsou místní souhrny až pro 128 dvojic značky a režimu. Tabulka ukazuje poslední platný lokátor a jeho čas, první a poslední příjem, pásma, počty a nejlepší dostupné SNR. Časový filtr tabulky používá poslední příjem a filtr pásma souhrn všech zaznamenaných pásem. Ve filtrovaném RX CSV odpovídají oba filtry jednotlivým záznamům. Výběrem položky zvýrazníte bod na mapě, kliknutím na shluk projdete jeho záznamy. Historii lze stáhnout jako zálohu DXH1, obnovit potvrzením **REPLACE** nebo smazat potvrzením **CLEAR**.
+
+Souhrny se udržují místně i při vypnutém automatickém CSV. Zápis probíhá při volném přijímači v dávkách, při výpadku napájení se mohou nejnovější příjmy ztratit. CSV má limit 192 KiB a frontu 48 záznamů. Souhrny a CSV mají vlastní volbu smazání.
+
+## ETM+ a Band Watch
+
+V **Settings → ETM** podržením spusťte scan aktuálního pásma FM nebo AM. Otočení nebo kliknutí měření ruší. Po skončení přijímač obnoví původní naladění. Otáčením vyberte z nejvýše 64 výsledků a kliknutím na výsledek přelaďte. K uložení použijte běžné paměti.
+
+Na webu **DX → ETM+ and Band Watch** jsou dva uložené profily s rozsahem, krokem a prahy RSSI/SNR. Scan se omezuje na aktuální pásmo přijímače. Po úpravě uložte profil a spusťte jeho scan nebo Band Watch. U Band Watch zadejte až 16 frekvencí aktuálního pásma, dobu poslechu, interval opakování a případné okno UTC. Band Watch měří jednu frekvenci po druhé a ruší se i opuštěním obrazovky ETM. Pro FT8, FT4 a WSPR je nutný ADC1_MOD, SSB a platný UTC. Doba poslechu se přizpůsobí celým slotům a zahrne čas pro dokončení dekódování. Na exportu CSV je čas jednotlivého měření, frekvence, režim tuneru, šířka pásma, RSSI, SNR a zvolený dekodér. Historie posledních 128 měření je dostupná do restartu.
+
+Na obrazovce ETM v klidu se u naladěné frekvence majáků zobrazuje očekávaný UTC slot vedle RSSI a SNR kanálu. V režimu FM se zobrazí PI, PS, PTY, dostupné RT, nedávný CT a přijatý AF. Počítadlo chybných bloků vychází z indikátorů skupin doručených tunerem. [Plán NCDXF/IARU](https://www.ncdxf.org/beacon/) · [Pořadí majáků](https://ncdxf.org/beacon/beaconlocations.html)
 
 ## Počasí a HF podmínky
 
-**Settings → Weather** otevře samostatnou obrazovku s aktuálním počasím, směrem a nárazy větru, tlakem, 24hodinovým grafem a třídenní předpovědí. Žlutá čára ukazuje teplotu, modré sloupce množství srážek. Graf používá UTC. Podržením na 0,5 až 2 sekundy spustíte jednorázový dotaz. Vyžaduje uloženou polohu, připojenou Wi‑Fi a platný čas pro HTTPS. Data poskytuje Open‑Meteo. Veřejný endpoint je určen pro nekomerční využití, data jsou pod CC BY 4.0. [Dokumentace Open‑Meteo](https://open-meteo.com/en/docs) · [Podmínky](https://open-meteo.com/en/terms) · [Licence dat](https://open-meteo.com/en/license)
+**Settings → Weather** ukazuje aktuální teplotu, srážky, vítr včetně směru a nárazů, relativní vlhkost, rosný bod a tlak přepočtený na hladinu moře. Sedmidenní přehled uvádí teplotní minima a maxima, pravděpodobnost srážek a nejvyšší rychlost větru. Na 24hodinovém grafu značí žlutá čára teplotu a modré sloupce množství srážek. Stisk s otočením přepíná mezi UTC a CET/CEST pro pásma Praha, Bratislava, Berlín, Vídeň a Varšava. Ostatní pásma a staré cache zůstávají v UTC.
+
+Podržení enkodéru spustí jednorázový dotaz. Webové **DX → Weather** umožní automatické dotazy pouze při otevřené obrazovce. Výchozí stav je vypnuto. Povolení platí pro uloženou polohu a při změně polohy je potřeba nový souhlas. Open‑Meteo obdrží souřadnice zaokrouhlené na dvě desetinná místa. Aktualizace vyžaduje připojenou Wi‑Fi a platný UTC. Veřejný endpoint je určen pro nekomerční využití, data jsou pod CC BY 4.0. [Dokumentace Open‑Meteo](https://open-meteo.com/en/docs) · [Podmínky](https://open-meteo.com/en/terms) · [Licence dat](https://open-meteo.com/en/license)
+
+**Tropo DX** zobrazuje stav nedostupnosti. Tlakové hladiny Open‑Meteo 1 000, 975 a 950 hPa odpovídají přibližně 110, 320 a 500 m nad mořem a neposkytují ověřené rozlišení pro mělké vrstvy u země. K výpočtu ductingu je potřeba vertikální gradient modifikované refraktivity podle ITU‑R P.834. [Tlakové hladiny Open‑Meteo](https://open-meteo.com/en/docs#pressure-level-variables) · [ITU‑R P.834](https://www.itu.int/dms_pubrec/itu-r/rec/p/R-REC-P.834-9-201712-I%21%21PDF-E.pdf#page=15)
 
 **Settings → HF conditions** má pět stránek. Otočením přepínáte stránky, kliknutím se vrátíte. Podržením na 0,5 až 2 sekundy spustíte nebo zrušíte aktualizaci. Ve webovém **DX** lze zapnout automatickou aktualizaci během otevřené HF obrazovky a nastavit interval 15 až 240 minut. Nabídka předvyplňuje 60 minut. Aktualizace je z výroby vypnutá a používá stávající připojení Wi‑Fi a platný UTC.
 
-- **HF Overview** ukazuje SFI, denní planetární A a desetinný Kp s UTC a stářím měření. Tabulka 160 až 10 m ukazuje `UNKNOWN`, protože přijímač nemá ověřený model pro konkrétní trasu. [VOACAP Online](https://www.voacap.com/)
+- **HF Overview** ukazuje SFI, denní planetární A a desetinný Kp s UTC a stářím měření. Výsledky importovaného modelu P.533 porovnají základní spolehlivost okruhu s cílem na konkrétní frekvenci. Zobrazují základní a provozní MUF v MHz, UTC hodinu, rok, měsíc a zvolenou krátkou nebo dlouhou trasu. Stisk s otočením prochází dostupné cíle, trasy a frekvence. Výsledek platí pro zadané vstupy modelu v daném měsíci a hodině a pro QTH do 10 km od modelovaného přijímače. Bez odpovídajícího výpočtu zůstane `UNKNOWN`. Pro příjem skutečných signálů použijte **Band Activity**. [Model ITU‑R P.533](https://github.com/ITU-R-Study-Group-3/ITU-R-HF)
 - **Greyline** vypočítává den, občanský soumrak a noc z UTC. Žlutý bod ukazuje podsluneční bod. S uloženou polohou se zobrazuje stav Slunce a přibližný čas do východu nebo západu. Stisk s otočením přepne dvojnásobný výřez kolem vlastní polohy. Bez platného UTC zůstane mapa. Výsledek platí pro idealizovaný horizont. [Rovnice NOAA](https://gml.noaa.gov/grad/solcalc/solareqns.PDF)
 - **Solar History** zobrazuje sedm dní SFI a planetárního A a posledních 24 hodin Kp. Čáry se přerušují v chybějících intervalech. Pokud doplňkový zdroj nedorazí, k dispozici zůstávají platná dřívější měření a hodnoty WWV.
-- **Band Activity** používá stejné typované výsledky FT8 jako DX log. Stisk s otočením mění pásmo. Tabulka ukazuje příjem za 15 minut, 60 minut a 24 hodin, s počtem značek, dekódů, orientačním SNR a dobou sledování. Vzdálenost je ze středu přeneseného lokátoru. Měření bez UTC je uvedeno zvlášť. Historie začíná po zapnutí přijímače a má horní limit. Výsledky posledního ETM scanu se zobrazují odděleně. Nulový počet dekódů popisuje jen sledovaný příjem.
-- **Space Weather** ukazuje SSN, rychlost protonů, Bz GSM, rentgenovou třídu GOES a pozorované R/S/G. Každý údaj má vlastní UTC a stav stáří. `--` znamená chybějící hodnotu, pozorovaný stupeň nula je platný údaj. [Význam stupnic NOAA](https://www.swpc.noaa.gov/noaa-scales-explanation)
+- **Band Activity** používá typované výsledky FT8, FT4, FT2, WSPR a JS8 i při vypnutém RX CSV. Stisk s otočením mění páry pásma a režimu, včetně 60 m. Tabulka ukazuje příjem za 15 minut, 60 minut a 24 hodin, odhad unikátních značek, počet dekódů, orientační SNR a dobu sledování. Značky se odhadují společně za celé okno. Hvězdička označuje neúplná data a plus nasycený odhad. Výsledky bez UTC jsou uvedené zvlášť. Pětiminutové souhrny se ukládají při uvolněném přijímači nejvýše jednou za 30 minut a načtou se po restartu. Výsledky posledního ETM scanu jsou vedeny samostatně.
+- **Space Weather** ukazuje SSN, rychlost protonů, Bz GSM, rentgenovou třídu GOES a pozorované R/S/G s časem UTC a stářím. Stisk s otočením otevře souhrn D‑RAP a dostupné textové výstrahy. D‑RAP uvádí globální maximum a maximum v buňce 20 × 20° kolem QTH pro modelovanou nejvyšší frekvenci s útlumem 1 dB. Watch a warning používají UTC platnost z hlášení. Události typu alert zůstávají v přehledu 24 hodin od vydání. `--` značí chybějící pozorování. [Význam stupnic NOAA](https://www.swpc.noaa.gov/noaa-scales-explanation) · [D‑RAP](https://www.swpc.noaa.gov/products/d-region-absorption-predictions-d-rap) · [Výstrahy NOAA](https://www.swpc.noaa.gov/products/alerts-watches-and-warnings)
 
-Offline se používá poslední platná odpověď. Přijímač odděleně ukazuje čas stažení a čas měření. Podrobné textové výstrahy, MUF, foF2 a D‑RAP se v této verzi nezobrazují.
+Offline se používají poslední platné odpovědi jednotlivých zdrojů. Přijímač zvlášť uvádí čas stažení a čas měření nebo modelu. Měřené foF2 není dostupné. Zkušební dotaz do GIRO/DIDBase skončil HTTP 429 a nezávislé používání živého zdroje nebylo ověřeno. Data GIRO jsou pod CC BY‑NC‑SA 4.0. [FastChar](https://giro.uml.edu/rix/test.html) · [Podmínky GIRO](https://giro.uml.edu/didbase/RulesOfTheRoad.html)
+
+### Offline import P.533
+
+V programu ITURHFProp vytvořte detailní report `DumpPathData` pro každou kombinaci cílového vysílače, frekvence, UTC měsíce a hodiny a krátké nebo dlouhé trasy. Jako přijímací polohu nastavte své QTH. Soubor vytvořte na PC a nahrajte přes **DX → HF conditions → Local ITU-R P.533 route file**.
+
+```sh
+python scripts/dx_hf_routes.py trasy.hfr report-1.txt report-2.txt
+```
+
+Jeden soubor pojme až 1 024 výpočtů. Pro každou kombinaci ponechte jeden report se zvolenými parametry antén, výkonu a požadovaného SNR. Zobrazené REL je základní spolehlivost okruhu podle těchto vstupů. LUF není součástí tohoto reportu. Import je lokální a model ani data nejsou součástí sestavení. [Ukázka zdrojového reportu ITU](https://github.com/ITU-R-Study-Group-3/ITU-R-HF/blob/master/ITURHFProp/ReportsPDD190122-124921.txt)
+
+Ve stejné části webu lze uložit přímou HTTPS adresu vlastního připraveného souboru `.hfr`. Přijímač ho stáhne při ruční nebo povolené automatické aktualizaci HF Conditions. Úspěšně ověřený soubor se uloží pro offline použití. Při chybě zůstane poslední platný soubor. Prázdná adresa vypne stahování. Provozovatel adresy musí poskytovat již vypočtený soubor pro vaše QTH. Souřadnice se v dotazu neposílají.
 
 ### Zdroje NOAA SWPC
 
@@ -57,7 +97,16 @@ Offline se používá poslední platná odpověď. Přijímač odděleně ukazuj
 | [Vítr](https://services.swpc.noaa.gov/products/summary/solar-wind-speed.json) a [Bz](https://services.swpc.noaa.gov/products/summary/solar-wind-mag-field.json) | `proton_speed` v km/s a `bz_gsm` v nT, každý s časem zdroje. | 30 min |
 | [GOES X-ray](https://services.swpc.noaa.gov/json/goes/primary/xray-flares-latest.json) | `current_class` a `time_tag`, například třída B1.5. | 60 min |
 | [R/S/G](https://services.swpc.noaa.gov/products/noaa-scales.json) | Pozorovaná položka `0` s UTC a stupni R, S a G. Ostatní položky jsou předpovědi nebo historické souhrny mimo tuto obrazovku. | 60 min |
+| [D‑RAP](https://services.swpc.noaa.gov/text/drap_global_frequencies.txt) | Čas platnosti a agregace globální tabulky NOAA. | 15 min |
+| [Výstrahy](https://services.swpc.noaa.gov/products/alerts.json) | Typ, UTC, platnost, stručný text. Nejvýše šest platných položek. | Stáří poslední kontroly po 60 min, každá výstraha má vlastní expiraci |
 
 NOAA/NWS poskytuje vlastní veřejná data jako public domain, pokud u produktu není uvedeno jinak. [Podmínky NOAA/NWS](https://www.weather.gov/disclaimer)
 
-Pobřeží pro detail mapy lze znovu připravit z [připnutého Natural Earth 1:110m](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_land.geojson) příkazem `python scripts/dx_world.py ne_110m_land.geojson ats-mini/DxWorldCoast.h`. Sestavení ve VS Code používá hotový podklad.
+Aktualizace běží na pozadí s ověřováním TLS. Běžné odpovědi mají limit 8 KiB, tabulka D‑RAP 60 KiB a výstrahy 128 KiB. Časový rozpočet 24 s se kontroluje mezi síťovými operacemi, timeout klienta je 3 s. Při zrušení může trvat dokončení probíhajícího volání klienta včetně blokujícího DNS. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/release-v5.5/esp32/api-reference/protocols/esp_http_client.html) · [DNS v ESP‑TLS](https://github.com/espressif/esp-idf/blob/release/v5.5/components/esp-tls/esp_tls.c)
+
+Sestavení ve VS Code používá připravený podklad. Pro opakované vygenerování použijte soubory Natural Earth v5.1.2. Hranice pro evropský výřez jsou čáry Natural Earth. [Svět 1:110m](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_110m_land.geojson) · [Pobřeží 1:50m](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_50m_coastline.geojson) · [Hranice 1:50m](https://github.com/nvkelso/natural-earth-vector/blob/v5.1.2/geojson/ne_50m_admin_0_boundary_lines_land.geojson)
+
+```sh
+python scripts/dx_world.py ne_110m_land.geojson ats-mini/DxWorldCoast.h
+python scripts/dx_world.py ne_50m_coastline.geojson ats-mini/DxEurope.h --europe-borders ne_50m_admin_0_boundary_lines_land.geojson --tolerance 0.12
+```

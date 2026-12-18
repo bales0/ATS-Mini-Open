@@ -2,21 +2,51 @@
 
 #include "DxFormat.h"
 
+struct StationSchedule;
+
 namespace dx {
 
 const char *databasePath(Kind kind);
 const char *uploadPath(Kind kind);
 const char *pendingPath(Kind kind);
 const char *databaseStatus(Kind kind);
+bool databaseMetadata(Kind kind, Header &header, std::size_t &size);
+enum class ScheduleSearch { Exact, Next, Previous, Same, NextSame };
+bool indexedSchedule(ScheduleSearch search, std::uint16_t frequency, std::size_t *offset,
+                     StationSchedule &entry, bool &active);
+bool scheduleAvailable();
+struct Entity {
+  char name[maxTextSize];
+  char code[maxTextSize];
+  Location point;
+  unsigned cq, itu;
+};
+bool callsignEntity(const char *call, Entity &entity);
 bool setHome(Location position);
 Location home();
 
 void openInfo();
 void rotateInfo(int amount);
 void nextStationView();
+bool adjustStationMap(int amount);
+bool controlStationMap();
 bool stationMapVisible();
 void drawStationMap();
 struct SolarPosition;
+enum class MapPreset { World, Fit, Detail, Europe, Azimuthal };
+struct MapView {
+  MapPreset preset = MapPreset::World;
+  int control = 0, zoom = 0, east = 0, north = 0;
+  bool borders = false, longPath = false;
+  void nextControl();
+  void adjust(int amount);
+  const char *label(bool czech = false) const;
+};
+void drawDxMap(const char *title, Location origin, const Location *points, unsigned count,
+               Location selected, const MapView &view, bool drawPath = true);
+void dxMapCaption(const char *caption, const char *details, const char *controls);
+void radarStations(Location origin, const Location *points, unsigned count, Location selected,
+                   int x, int y, int radius, double scale);
 void drawWorldMap(const char *title, Location origin, const SolarPosition *sun = nullptr, bool zoom = false);
 void worldMarker(Location point, bool selected = false);
 void worldCaption(const char *caption, const char *controls);

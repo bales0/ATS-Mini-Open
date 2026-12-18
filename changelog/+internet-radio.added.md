@@ -1,6 +1,7 @@
-Add a PCM diagnostic for MP3 internet streams to the universal receiver builds.
-Link internet radio settings from the receiver's web navigation.
-Choose a PCM test duration on the receiver and check progress, connection retries and station metadata on the web.
+Play MP3 internet stations through Local FM in CCIR or OIRT from the main menu. The playback screen shows the station name reported by the stream when available.
+Add, edit and delete named internet stations and select the Local FM band in the web interface.
+Internet radio can resume after a connection loss or a Local FM underrun. It distinguishes certificate, connection and unsupported format errors.
+Internet radio buffers up to four seconds of audio and can refill after a short interruption while the stream stays connected.
 In Local FM lab mode, show when playback starts and when the stream finishes.
 Tune the receiver and see its frequency directly in the Local FM lab menu.
 Open Local FM LAB from its own Settings entry in the standard universal firmware.

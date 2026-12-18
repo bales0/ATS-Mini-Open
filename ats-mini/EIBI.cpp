@@ -1,24 +1,13 @@
 #include "Common.h"
-#include "Draw.h"
-#include "Utils.h"
 #include "EIBI.h"
-#include "Button.h"
+#include "DxStations.h"
 
-#include <HTTPClient.h>
-#include <WiFi.h>
 #include <LittleFS.h>
 #include <FS.h>
 
-#include <ctype.h>
 #include <string.h>
 
 #define EIBI_PATH "/schedules.bin"
-#define TEMP_PATH "/schedules.tmp"
-#ifndef EIBI_URL
-#define EIBI_URL  "http://eibispace.de/dx/eibi.txt"
-#endif
-
-extern ButtonTracker pb1;
 
 const BandLabel bandLabels[] =
 {
@@ -70,8 +59,10 @@ const BandLabel bandLabels[] =
 // FIXME: this might be slow
 bool eibiAvailable()
 {
-  return(LittleFS.exists(EIBI_PATH));
+  return dx::scheduleAvailable() || eibiLegacyAvailable();
 }
+
+bool eibiLegacyAvailable() { return LittleFS.exists(EIBI_PATH); }
 
 static bool entryIsNow(const StationSchedule *entry, int now)
 {
@@ -99,6 +90,11 @@ const StationSchedule *eibiNext(uint16_t freq, uint8_t hour, uint8_t minute, siz
 
   // Must have valid offset
   if(!offset) return(NULL);
+
+  bool active;
+  if(dx::indexedSchedule(dx::ScheduleSearch::Next, freq, offset, entry, active)) return &entry;
+  if(active) return nullptr;
+  if(*offset & (SIZE_MAX / 2 + 1)) *offset = SIZE_MAX;
 
   // If no valid offset yet, find some
   if(*offset==(size_t)-1) eibiLookup(freq, hour, minute, offset);
@@ -139,6 +135,11 @@ const StationSchedule *eibiPrev(uint16_t freq, uint8_t hour, uint8_t minute, siz
   // Must have valid offset
   if(!offset) return(NULL);
 
+  bool active;
+  if(dx::indexedSchedule(dx::ScheduleSearch::Previous, freq, offset, entry, active)) return &entry;
+  if(active) return nullptr;
+  if(*offset & (SIZE_MAX / 2 + 1)) *offset = SIZE_MAX;
+
   // If no valid offset yet, find some
   if(*offset==(size_t)-1) eibiLookup(freq, hour, minute, offset);
 
@@ -172,6 +173,11 @@ const StationSchedule *eibiAtSameFreq(uint8_t hour, uint8_t minute, size_t *offs
 
   // Must have valid offset
   if(!offset) return(NULL);
+
+  bool active;
+  const auto search = same ? dx::ScheduleSearch::Same : dx::ScheduleSearch::NextSame;
+  if(dx::indexedSchedule(search, currentFrequency / 1000, offset, entry, active)) return &entry;
+  if(active || (*offset & (SIZE_MAX / 2 + 1))) return nullptr;
 
   // Open file with EIBI data
   fs::File file = LittleFS.open(EIBI_PATH, "rb");
@@ -216,6 +222,10 @@ const StationSchedule *eibiLookup(uint16_t freq, uint8_t hour, uint8_t minute, s
 {
   // Will return this static entry
   static StationSchedule entry;
+
+  bool active;
+  if(dx::indexedSchedule(dx::ScheduleSearch::Exact, freq, offset, entry, active)) return &entry;
+  if(active) return nullptr;
 
   // Open file with EIBI data
   fs::File file = LittleFS.open(EIBI_PATH, "rb");
@@ -310,199 +320,4 @@ const StationSchedule *eibiLookup(uint16_t freq, uint8_t hour, uint8_t minute, s
   // Not found
   file.close();
   return(NULL);
-}
-
-char replace_accented_char(char c)
-{
-  switch((unsigned char)c)
-  {
-    // Lowercase vowels with accents
-    case 0xE1: case 0xE0: case 0xE2: case 0xE3: case 0xE4: return 'a'; // á, à, â, ã, ä
-    case 0xE9: case 0xE8: case 0xEA: case 0xEB: return 'e';             // é, è, ê, ë
-    case 0xED: case 0xEC: case 0xEE: case 0xEF: return 'i';            // í, ì, î, ï
-    case 0xF3: case 0xF2: case 0xF4: case 0xF5: case 0xF6: return 'o';  // ó, ò, ô, õ, ö
-    case 0xFA: case 0xF9: case 0xFB: case 0xFC: return 'u';             // ú, ù, û, ü
-    // Uppercase vowels with accents
-    case 0xC1: case 0xC0: case 0xC2: case 0xC3: case 0xC4: return 'A';  // Á, À, Â, Ã, Ä
-    case 0xC9: case 0xC8: case 0xCA: case 0xCB: return 'E';             // É, È, Ê, Ë
-    case 0xCD: case 0xCC: case 0xCE: case 0xCF: return 'I';             // Í, Ì, Î, Ï
-    case 0xD3: case 0xD2: case 0xD4: case 0xD5: case 0xD6: return 'O';  // Ó, Ò, Ô, Õ, Ö
-    case 0xDA: case 0xD9: case 0xDB: case 0xDC: return 'U';             // Ú, Ù, Û, Ü
-    // Other special chars
-    case 0xF1: return 'n';  // ñ
-    case 0xD1: return 'N';  // Ñ
-    case 0xE7: return 'c';  // ç
-    case 0xC7: return 'C';  // Ç
-    default: return c;      // No change
-  }
-}
-
-static bool eibiParseLine(const char *line, StationSchedule &entry)
-{
-  char nameStr[sizeof(entry.name) + 1];
-  char freqStr[15] = {0};
-  char timeStr[10] = {0};
-  char tmpCol[12]  = {0};
-  char *p, *t;
-
-  // Scan line for data
-  if(sscanf(line, "%14c%9c%11c%24c", freqStr, timeStr, tmpCol, nameStr)<3)
-    return(false);
-
-  // Terminate found data
-  freqStr[14] = '\0';
-  timeStr[9] = '\0';
-  nameStr[24] = '\0';
-
-  // Parse frequency
-  entry.freq = (uint16_t)atof(freqStr);
-  if(!entry.freq) return(false);
-
-  // Parse time
-  int sh, sm, eh, em;
-  if(sscanf(timeStr, "%2d%2d-%2d%2d", &sh, &sm, &eh, &em) != 4) return(false);
-  entry.start_h = sh;
-  entry.start_m = sm;
-  entry.end_h   = eh;
-  entry.end_m   = em;
-
-  // Remove jammers
-  if(strstr(nameStr, "Jammer")) return(false);
-
-  // Remove leading and trailing white space from name
-  for(p = nameStr ; *p==' ' || *p=='\t' ; ++p);
-  for(t = p + strlen(p) - 1 ; t>=p && (*t==' ' || *t=='\t') ; *t--='\0');
-
-  // Replace accented characters
-  for (t = p; *t != '\0'; t++) {
-    *t = replace_accented_char(*t);
-  }
-
-  // Copy name
-  strncpy(entry.name, p, sizeof(entry.name) - 1);
-  entry.name[sizeof(entry.name)-1] = '\0';
-
-  // Done
-  return(true);
-}
-
-bool eibiLoadSchedule()
-{
-  static const char *eibiMessage = "Loading EiBi Schedule";
-  HTTPClient http;
-
-  // Need to be connected to the network
-  consumeAbortPending();
-  if(getWiFiStatus() < 2)
-    return(false);
-
-  statusShow(eibiMessage, "Connecting...", 0);
-  drawScreen();
-
-  // Open HTTP connection to EiBi site
-  http.setUserAgent(getUserAgent());
-  http.begin(EIBI_URL);
-  if(http.GET() != HTTP_CODE_OK)
-  {
-    statusShow(eibiMessage, "Failed connecting to EiBi!");
-    http.end();
-    return(false);
-  }
-
-  // Open file in the local flash file system
-  fs::File file = LittleFS.open(TEMP_PATH, "wb");
-  if(!file)
-  {
-    statusShow(eibiMessage, "Failed opening local storage!");
-    http.end();
-    return(false);
-  }
-
-  // Start loading data
-  WiFiClient *stream = http.getStreamPtr();
-  int totalLen = http.getSize();
-  int byteCnt, lineCnt, charCnt;
-  char charBuf[200];
-
-  for(byteCnt = charCnt = lineCnt = 0 ; http.connected() && (totalLen<0 || byteCnt<totalLen) ; )
-  {
-    if(consumeAbortPending())
-    {
-      file.close();
-      http.end();
-      LittleFS.remove(TEMP_PATH);
-      statusShow(eibiMessage, "CANCELED!");
-      return(false);
-    }
-
-    size_t room = sizeof(charBuf) - charCnt;
-    if(totalLen>=0 && room>size_t(totalLen-byteCnt)) room = totalLen-byteCnt;
-    int count = stream->read((uint8_t *)charBuf + charCnt, room);
-    if(count<=0)
-    {
-      delay(1);
-      continue;
-    }
-
-    // Consume the new bytes in place. After a newline, charCnt trails the read position.
-    const int end = charCnt + count;
-    for(int pos = charCnt ; pos<end ; ++pos)
-    {
-      char c = charBuf[pos];
-      byteCnt++;
-
-      if(c!='\n' && charCnt<sizeof(charBuf)-1) charBuf[charCnt++] = c;
-      else
-      {
-        char *p, *t;
-
-        // Remove whitespace
-        charBuf[charCnt] = '\0';
-        for(p = charBuf ; *p && *p<=' ' ; ++p);
-        for(t = charBuf + charCnt - 1 ; t>=p && *t<=' ' ; *t--='\0');
-
-        // If valid non-empty schedule line...
-        if(t-p+1>0 && isdigit(*p))
-        {
-          // Remove LFs
-          for(t = p ; *t ; ++t)
-            if(*t=='\r') *t = ' ';
-
-          // If parsed a new entry...
-          StationSchedule entry;
-          if(eibiParseLine(p, entry))
-          {
-            // Write it to the output file
-            file.write((uint8_t*)&entry, sizeof(entry));
-            lineCnt++;
-
-            if(!(lineCnt & 31))
-            {
-              char statusMessage[64];
-              sprintf(statusMessage, "... %d bytes, %d entries ...", byteCnt, lineCnt);
-              statusShow(eibiMessage, statusMessage, 0);
-              drawScreen();
-            }
-          }
-        }
-
-        // Done with the current buffer, start a new one
-        charCnt = 0;
-        if(c!='\n') charBuf[charCnt++] = c;
-      }
-    }
-  }
-
-  // Done with file and HTTP connection
-  file.close();
-  http.end();
-
-  // Move new schedule to its permanent place
-  LittleFS.remove(EIBI_PATH);
-  LittleFS.rename(TEMP_PATH, EIBI_PATH);
-
-  // Success
-  identifyFrequency(currentFrequency);
-  statusShow(eibiMessage, "DONE!");
-  return(true);
 }

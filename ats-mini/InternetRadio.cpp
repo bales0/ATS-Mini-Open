@@ -34,7 +34,7 @@ namespace {
 using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
-                   NoMemory, Busy, Network, HttpStatus, Format, Ended,
+                   NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
                    LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
                    LabTunerError, LabFlashBusy };
 constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
@@ -52,8 +52,9 @@ std::mutex stationMutex;
 StreamUrl activeUrl{};
 PreEmphasis activeEmphasis = PreEmphasis::Us50;
 std::uint32_t activeTargetSamples;
-constexpr const char* stationKeys[] = {"station1", "station2", "station3"};
-static_assert(sizeof(stationKeys) / sizeof(*stationKeys) == stationCount);
+constexpr const char* oldStationKeys[] = {"station1", "station2", "station3"};
+static_assert(sizeof(Station{}.url) == StreamUrl{}.size());
+std::atomic<unsigned> revision{0};
 std::array<char, 97> stationName{};
 std::array<char, 129> streamTitle{};
 std::atomic<bool> running{false};
@@ -94,6 +95,7 @@ LabCheck labCheck = LabCheck::Tune;
 std::uint32_t labTunedAt = 0, labLastQualityAt = 0;
 LabAudioStatus labAudio{};
 bool transitionMute = false, labTone = false;
+bool recoverPlayback = false;
 
 #ifdef ATS_LOCAL_FM_DIAG
 struct ReceiverTrace {
@@ -183,6 +185,7 @@ uint16_t labReadFrequency(uint8_t mode)
 
 struct OutputSession {
   bool opened = false;
+  unsigned refills = 0;
   ~OutputSession() { if(opened) fmOutput.release(); }
 };
 
@@ -192,6 +195,7 @@ State outputResult()
   {
     case FmOutput::Result::Stopped: return State::Canceled;
     case FmOutput::Result::Finished: return State::LabFinished;
+    case FmOutput::Result::Starved:
     case FmOutput::Result::Underrun: return State::LabDrop;
     default: return State::LabOutput;
   }
@@ -200,18 +204,34 @@ State outputResult()
 bool openOutput(OutputSession& output)
 {
   if(canceled.requested()) return false;
-  output.opened = fmOutput.start(labFrequency);
+  output.opened = fmOutput.start(labFrequency, !labTone);
   labStarted = output.opened;
   return output.opened;
 }
 
-bool feedOutput(const std::int16_t* samples, std::size_t count)
+bool ensureOutput(OutputSession& output)
+{
+  if(!fmOutput.done()) return true;
+  if(!recoverPlayback || canceled.requested() || fmOutput.result() != FmOutput::Result::Starved) return false;
+  if(fmOutput.played() >= 30 * PcmTransport::outputRate) output.refills = 0;
+  if(output.refills >= 2) return false;
+  ++output.refills;
+  state = State::Buffering;
+  fmOutput.release();
+  output.opened = false;
+  return openOutput(output);
+}
+
+bool feedOutput(OutputSession& output, const std::int16_t* samples, std::size_t count)
 {
   std::size_t written = 0;
-  while(written < count && !canceled.requested() && !fmOutput.done())
+  while(written < count && !canceled.requested())
+  {
+    if(!ensureOutput(output)) return false;
     written += fmOutput.push(samples + written, count - written);
+  }
   if(fmOutput.result() == FmOutput::Result::Playing) state = State::LabPlaying;
-  return !canceled.requested() && !fmOutput.done();
+  return !canceled.requested();
 }
 
 State drainOutput()
@@ -244,7 +264,7 @@ State playTone()
     const unsigned gain = std::min({fadeMs, ms, durationMs - 1 - ms});
     for(unsigned i = 0; i < tone.size(); ++i)
       pcm[i] = static_cast<std::int16_t>(static_cast<int>(tone[i]) * static_cast<int>(gain) / static_cast<int>(fadeMs));
-    if(!feedOutput(pcm.data(), pcm.size())) return outputResult();
+    if(!feedOutput(output, pcm.data(), pcm.size())) return outputResult();
   }
   return drainOutput();
 }
@@ -256,7 +276,11 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   const auto error = source.open(url.data());
   if(error == EspStream::Error::Canceled) return State::Canceled;
   if(error == EspStream::Error::OutOfMemory) return State::NoMemory;
-  if(error == EspStream::Error::Content || error == EspStream::Error::Playlist) return State::Format;
+  if(error == EspStream::Error::Certificate) return State::Certificate;
+  if(error == EspStream::Error::Tls) return State::Tls;
+  if(error == EspStream::Error::Content) return State::Unsupported;
+  if(error == EspStream::Error::Playlist || error == EspStream::Error::InvalidUrl ||
+     error == EspStream::Error::Headers) return State::Format;
   if(error == EspStream::Error::Status)
   {
     responseCode = source.status();
@@ -282,7 +306,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   {
     if(WiFi.status() != WL_CONNECTED || esp_timer_get_time() >= deadline) return State::Network;
 #ifdef ATS_LOCAL_FM_LAB
-    if(output.opened && fmOutput.done()) return outputResult();
+    if(output.opened && !ensureOutput(output)) return outputResult();
 #endif
     using Step = StreamDecoder::Step;
     const auto step = job.decoder.step();
@@ -338,7 +362,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
         kbps = job.decoder.mp3().bitrate();
         deadline = esp_timer_get_time() + idleTimeout;
 #ifdef ATS_LOCAL_FM_LAB
-        if(output.opened) { if(!feedOutput(job.pcm.data(), count)) return outputResult(); }
+        if(output.opened) { if(!feedOutput(output, job.pcm.data(), count)) return outputResult(); }
         else
 #endif
         {
@@ -380,7 +404,7 @@ void worker(void*)
         const auto resumeAt = esp_timer_get_time() + (500000LL << (attempt - 1));
         while(!canceled.requested() && esp_timer_get_time() < resumeAt) vTaskDelay(pdMS_TO_TICKS(40));
         if(canceled.requested()) break;
-        if(WiFi.status() != WL_CONNECTED) continue;
+        if(WiFi.status() != WL_CONNECTED) { result = State::Network; continue; }
         delivered = kbps = 0;
         {
           std::lock_guard<std::mutex> lock(stationMutex);
@@ -389,10 +413,12 @@ void worker(void*)
         state = State::Connecting;
       }
       result = run(*job, url, targetSamples);
+      bool retry = result == State::Network || result == State::Tls;
 #ifdef ATS_LOCAL_FM_LAB
-      if(labFrequency) break;
+      if(labFrequency)
+        retry = recoverPlayback && (retry || result == State::LabDrop);
 #endif
-      if(result != State::Network) break;
+      if(!retry) break;
     }
     job->~Job();
     heap_caps_free(memory);
@@ -406,28 +432,96 @@ void worker(void*)
   vTaskDelete(nullptr);
 }
 
-} // namespace
-
-Save setUrl(unsigned slot, std::string_view url)
+void stationKey(unsigned slot, char (&key)[12])
 {
-  if(slot >= stationCount || !validStreamUrl(url)) return Save::Invalid;
+  snprintf(key, sizeof(key), "preset%u", slot);
+}
+
+bool readPreset(Preferences& settings, unsigned slot, Station& station)
+{
+  station = {};
+  if(slot >= stationCount) return false;
+  char key[12];
+  stationKey(slot, key);
+  if(settings.getType(key) == PT_BLOB)
+  {
+    // An empty blob-backed preset shadows the legacy URL after deletion.
+    if(settings.getBytes(key, &station, sizeof(station)) != sizeof(station)) return false;
+  }
+  else if(slot < std::size(oldStationKeys) && settings.isKey(oldStationKeys[slot]))
+  {
+    settings.getString(oldStationKeys[slot], station.url, sizeof(station.url));
+    snprintf(station.name, sizeof(station.name), "Station %u", slot + 1);
+  }
+  return memchr(station.name, 0, sizeof(station.name)) && memchr(station.url, 0, sizeof(station.url)) &&
+         validStreamUrl(station.url);
+}
+
+Save writePreset(unsigned slot, const Station& station)
+{
   std::lock_guard<std::mutex> lock(stationMutex);
 #ifdef ATS_LOCAL_FM_LAB
   FlashWriteGuard flash;
   if(!flash) return Save::Busy;
 #endif
-  if(running.load()) return Save::Busy;
-  StreamUrl copy{};
-  std::copy(url.begin(), url.end(), copy.begin());
+  if(running.load() || digitalRunning()) return Save::Busy;
   Preferences settings;
   if(!settings.begin("internetRadio", false, STORAGE_PARTITION)) return Save::StorageError;
-  StreamUrl previous{};
-  settings.getString(stationKeys[slot], previous.data(), previous.size());
-  const bool saved = url == previous.data() || settings.putString(stationKeys[slot], copy.data()) == url.size();
-  return saved ? Save::Ok : Save::StorageError;
+  Station previous;
+  if(slot == stationCount)
+  {
+    slot = 0;
+    while(slot < stationCount && readPreset(settings, slot, previous)) ++slot;
+    if(slot == stationCount) return Save::Full;
+  }
+  else if(!readPreset(settings, slot, previous)) return Save::Invalid;
+  char key[12];
+  stationKey(slot, key);
+  if(settings.putBytes(key, &station, sizeof(station)) != sizeof(station)) return Save::StorageError;
+  ++revision;
+  return Save::Ok;
 }
 
-static void startSession(unsigned slot, unsigned seconds, bool playback, bool tone)
+} // namespace
+
+bool readStation(unsigned slot, Station& station)
+{
+  std::lock_guard<std::mutex> lock(stationMutex);
+  Preferences settings;
+  return settings.begin("internetRadio", true, STORAGE_PARTITION) && readPreset(settings, slot, station);
+}
+
+uint32_t stationMask()
+{
+  std::lock_guard<std::mutex> lock(stationMutex);
+  Preferences settings;
+  uint32_t mask = 0;
+  if(!settings.begin("internetRadio", true, STORAGE_PARTITION)) return mask;
+  Station station;
+  for(unsigned i = 0; i < stationCount; ++i)
+    if(readPreset(settings, i, station)) mask |= uint32_t(1) << i;
+  return mask;
+}
+
+unsigned stationRevision() { return revision.load(); }
+
+Save saveStation(unsigned slot, std::string_view name, std::string_view url)
+{
+  Station station;
+  if(slot > stationCount || name.empty() || name.size() >= sizeof(station.name) || !validStreamUrl(url) ||
+     std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }))
+    return Save::Invalid;
+  std::copy(name.begin(), name.end(), station.name);
+  std::copy(url.begin(), url.end(), station.url);
+  return writePreset(slot, station);
+}
+
+Save deleteStation(unsigned slot)
+{
+  return slot < stationCount ? writePreset(slot, {}) : Save::Invalid;
+}
+
+static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, bool tone, bool recover = false)
 {
   std::lock_guard<std::mutex> lock(stationMutex);
   if(running.load()) return;
@@ -445,9 +539,10 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
   activeUrl.front() = '\0';
   if(!tone) {
     Preferences settings;
-    if(settings.begin("internetRadio", true, STORAGE_PARTITION))
-      settings.getString(stationKeys[slot], activeUrl.data(), activeUrl.size());
-    if(!validStreamUrl(activeUrl.data())) { state = State::NoUrl; return; }
+    Station station;
+    if(!settings.begin("internetRadio", true, STORAGE_PARTITION) || !readPreset(settings, slot, station))
+    { state = State::NoUrl; return; }
+    std::copy_n(station.url, activeUrl.size(), activeUrl.begin());
     if(WiFi.status() != WL_CONNECTED) { state = State::NoWifi; return; }
   }
   if(digitalRunning()) { state = State::Busy; return; }
@@ -457,12 +552,13 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
 #ifdef ATS_LOCAL_FM_LAB
   labFailure = State::Idle;
   labTone = tone;
+  recoverPlayback = recover;
   labCheck = LabCheck::Tune;
-  if(playback)
+  if(playbackHz)
   {
     if(!digital::idle()) { state = State::Busy; return; }
     if(!fmOutput.backlightReady()) { state = State::LabOutput; return; }
-    if(!FmOutput::supports(labChannel())) { state = State::LabChannel; return; }
+    if(!FmOutput::supports(playbackHz)) { state = State::LabChannel; return; }
     if(!takeLabFlash(true)) { state = State::LabFlashBusy; return; }
     uint8_t patch;
     bool patchBusy;
@@ -472,8 +568,8 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
       state = State::LabFlashBusy;
       return;
     }
-    labFrequency = labChannel();
-    tuning = {labFrequency.load(), 0, 0, tone};
+    labFrequency = playbackHz;
+    tuning = {playbackHz, 0, 0, tone};
     lastRsq = {};
     const auto coarse = labReadFrequency(currentMode);
     if(!coarse || coarse != getReceiverFrequency(currentFrequency)) {
@@ -496,7 +592,8 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
     muteOn(MUTE_TEMP, true, true);
   }
 #else
-  (void)playback;
+  (void)playbackHz;
+  (void)recover;
 #endif
   activeEmphasis = fmRegions[FmRegionIdx].value == 2 ? PreEmphasis::Us75 : PreEmphasis::Us50;
   activeTargetSamples = seconds * PcmTransport::outputRate;
@@ -510,7 +607,7 @@ static void startSession(unsigned slot, unsigned seconds, bool playback, bool to
   }
 }
 
-void start(unsigned slot, unsigned seconds) { startSession(slot, seconds, false, false); }
+void start(unsigned slot, unsigned seconds) { startSession(slot, seconds, 0, false); }
 
 void stop()
 {
@@ -531,7 +628,13 @@ std::uint32_t secondsDecoded()
   return delivered.load() / PcmTransport::outputRate;
 }
 unsigned bitrate() { return kbps.load(); }
-unsigned peakBufferMs() { return peakFrames.load() * 1000 / PcmTransport::outputRate; }
+unsigned peakBufferMs()
+{
+#ifdef ATS_LOCAL_FM_LAB
+  if(labFrequency && labStarted.load()) return fmOutput.peakBufferMs();
+#endif
+  return peakFrames.load() * 1000 / PcmTransport::outputRate;
+}
 unsigned reconnectAttempts() { return reconnects.load(); }
 int httpStatus() { return responseCode.load(); }
 
@@ -553,8 +656,40 @@ void startLab(unsigned slot, bool tone)
 #endif
   labReportFrequency = labChannel();
   labReportReadback = 0;
-  startSession(slot, 0, true, tone);
+  startSession(slot, 0, labChannel(), tone);
 }
+
+PlaybackBand playbackBand()
+{
+  Preferences settings;
+  if(settings.begin("internetRadio", true, STORAGE_PARTITION) && settings.isKey("FmOutputBand"))
+  {
+    const auto value = settings.getUChar("FmOutputBand");
+    if(value <= unsigned(PlaybackBand::Oirt)) return PlaybackBand(value);
+  }
+  return PlaybackBand::LocalFm;
+}
+
+Save setPlaybackBand(PlaybackBand band)
+{
+  if(unsigned(band) > unsigned(PlaybackBand::Oirt)) return Save::Invalid;
+  std::lock_guard<std::mutex> lock(stationMutex);
+  FlashWriteGuard flash;
+  if(!flash || busy() || digitalRunning()) return Save::Busy;
+  Preferences settings;
+  if(!settings.begin("internetRadio", false, STORAGE_PARTITION) ||
+     settings.putUChar("FmOutputBand", unsigned(band)) != 1) return Save::StorageError;
+  ++revision;
+  return Save::Ok;
+}
+
+uint32_t playbackChannel()
+{
+  const auto band = playbackBand();
+  return labChannel(band == PlaybackBand::LocalFm ? labOirt() : band == PlaybackBand::Oirt);
+}
+
+void startPlayback(unsigned slot) { startSession(slot, 0, playbackChannel(), false, true); }
 std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
 std::uint32_t labChannel() { return labChannel(labUseOirt); }
 bool setLabChannel(std::uint32_t hz, bool oirt)
@@ -652,6 +787,13 @@ static void checkLabChannel()
 #endif
       return;
     case LabCheck::Allowed:
+      if(fmOutput.awaitingPermission())
+      {
+        if(currentMode != FM || labReadFrequency(FM) != labFrequency.load() / 10000)
+          reject(lastTune.valid() ? State::LabTuneFailed : State::LabTunerError);
+        else if(!labChannelQuiet()) reject(State::LabOccupied);
+        else fmOutput.allowOutput();
+      }
       return;
   }
 }
@@ -807,9 +949,12 @@ const char* description(bool czech)
     case State::NoClock: return czech ? "Nastavte cas" : "Set the clock";
     case State::NoMemory: return czech ? "Malo pameti" : "Out of memory";
     case State::Busy: return czech ? "Ukoncete dekoder" : "Stop digital audio";
-    case State::Network: return czech ? "Chyba site/TLS" : "Network/TLS error";
+    case State::Network: return czech ? "Vypadek spojeni" : "Connection interrupted";
+    case State::Certificate: return czech ? "Certifikat HTTPS" : "HTTPS certificate error";
+    case State::Tls: return czech ? "Chyba navazani TLS" : "TLS handshake failed";
     case State::HttpStatus: return czech ? "Chyba odpovedi" : "HTTP response error";
-    case State::Format: return czech ? "Chyba formatu" : "Invalid stream";
+    case State::Unsupported: return czech ? "Format nepodporovan" : "Unsupported stream format";
+    case State::Format: return czech ? "Neplatny MP3 / seznam" : "Invalid MP3 or playlist";
     case State::LabChannel: return czech ? "Neplatny kanal LAB" : "Invalid LAB channel";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";
     case State::LabTuneFailed: return czech ? "Ladeni nepotvrzeno" : "Tune not confirmed";

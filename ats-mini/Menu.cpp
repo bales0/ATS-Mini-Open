@@ -126,8 +126,15 @@ static int findBand(uint32_t freq, uint8_t mode, int preferredBand, int8_t prefe
 #define MENU_AVC         11
 #define MENU_SOFTMUTE    12
 #define MENU_SETTINGS    13
+#ifdef ATS_UNIVERSAL
+#define MENU_INET_RADIO  14
+#endif
 #ifdef ATS_ADC1_MOD
+#ifdef ATS_UNIVERSAL
+#define MENU_DIGITAL     15
+#else
 #define MENU_DIGITAL     14
+#endif
 #endif
 
 int8_t menuIdx = MENU_VOLUME;
@@ -148,6 +155,9 @@ static const char *menu[] =
   "AVC",
   "SoftMute",
   "Settings",
+#ifdef ATS_UNIVERSAL
+  "Internet radio",
+#endif
 #ifdef ATS_ADC1_MOD
   "Digital audio",
 #endif
@@ -184,10 +194,9 @@ static const char *menu[] =
 #define MENU_ABOUT        24
 #ifdef ATS_UNIVERSAL
 #define MENU_HW_WIRING    25
-#define MENU_STREAM_DIAG   26
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-#define MENU_LOCAL_FM_LAB  27
+#define MENU_LOCAL_FM_LAB  26
 #endif
 
 
@@ -214,7 +223,7 @@ static const char *settings[] =
   "Amp Class",
   "Calibration",
   "DSP Patches",
-  "Load EiBi",
+  "Update EiBi",
   "Station Info",
   "USB Port",
   "TCP Port",
@@ -223,7 +232,6 @@ static const char *settings[] =
   "About",
 #ifdef ATS_UNIVERSAL
   "HW wiring",
-  "Internet radio",
 #endif
 #ifdef ATS_LOCAL_FM_LAB
   "Local FM LAB",
@@ -1445,6 +1453,9 @@ static void clickMenu(int cmd, bool shortPress)
     case MENU_AGC_ATT:  currentCmd = CMD_AGC;       break;
     case MENU_BAND:     currentCmd = CMD_BAND;      break;
     case MENU_SETTINGS: currentCmd = CMD_SETTINGS;  break;
+#ifdef ATS_UNIVERSAL
+    case MENU_INET_RADIO: currentCmd = CMD_STREAM_DIAG; break;
+#endif
 #ifdef ATS_ADC1_MOD
     case MENU_DIGITAL:
       if(usesAdc1Audio()) currentCmd = CMD_DIGITAL;
@@ -1491,14 +1502,45 @@ static bool pendingModifiedWiring;
 static bool wiringConfirmed;
 static bool wiringSaveFailed;
 static uint8_t internetStation;
+#ifndef ATS_LOCAL_FM_LAB
 static constexpr unsigned internetTestSeconds[] = {10, 60, 3600};
 static uint8_t internetTestDuration;
-#ifdef ATS_LOCAL_FM_LAB
+#else
+static uint32_t internetStationMask;
+static unsigned internetStationRevision = UINT_MAX;
+static char internetPresetName[65];
 static bool internetLabArmed;
 enum LabMenuItem { LabTone, LabStream, LabBand };
 static int internetLabItem;
 static bool internetLabAttempted;
 static uint32_t internetLabArmedAt;
+
+static void selectInternetStation(int advance)
+{
+  const auto revision = internetRadio::stationRevision();
+  if(revision != internetStationRevision)
+  {
+    internetStationMask = internetRadio::stationMask();
+    internetStationRevision = revision;
+  }
+  if(!internetStationMask)
+  {
+    internetPresetName[0] = 0;
+    return;
+  }
+  uint8_t populated[internetRadio::stationCount];
+  int count = 0, selected = -1;
+  for(unsigned slot = 0; slot < internetRadio::stationCount; ++slot)
+  {
+    if(!(internetStationMask & (uint32_t(1) << slot))) continue;
+    if(slot == internetStation) selected = count;
+    populated[count++] = slot;
+  }
+  internetStation = populated[selected < 0 ? 0 : wrap_range(selected, advance % count, 0, count - 1)];
+  internetRadio::Station station;
+  if(internetRadio::readStation(internetStation, station))
+    strlcpy(internetPresetName, station.name, sizeof(internetPresetName));
+}
 
 static bool labArmed()
 {
@@ -1507,6 +1549,7 @@ static bool labArmed()
 
 bool internetRadioPhysical(bool shortPress)
 {
+  if(currentCmd == CMD_STREAM_DIAG) return false;
   if(internetRadio::ownsRadio() && !sleepOn()) {
     if(!shortPress && internetRadio::labRestoreFailed()) internetRadio::retryLabRestore();
     else internetRadio::stop();
@@ -1552,6 +1595,13 @@ bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz)
 
 bool rotateInternetRadioHeld(int16_t enc)
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(currentCmd == CMD_STREAM_DIAG)
+  {
+    doVolume(enc);
+    return true;
+  }
+#endif
   if(internetRadio::busy()) return false;
 #ifdef ATS_LOCAL_FM_LAB
   if(currentCmd == CMD_LOCAL_FM_LAB)
@@ -1571,9 +1621,10 @@ bool rotateInternetRadioHeld(int16_t enc)
     internetRadioDisarm();
     return true;
   }
-#endif
+#else
   internetTestDuration = wrap_range(internetTestDuration, scrollDirection * enc, 0,
                                     ITEM_COUNT(internetTestSeconds) - 1);
+#endif
   return true;
 }
 
@@ -1649,7 +1700,6 @@ static void clickSettings(int cmd, bool shortPress)
       wiringConfirmed = wiringSaveFailed = false;
       currentCmd = CMD_HW_WIRING;
       break;
-    case MENU_STREAM_DIAG: currentCmd = CMD_STREAM_DIAG; break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
     case MENU_LOCAL_FM_LAB:
@@ -1672,9 +1722,7 @@ static void clickSettings(int cmd, bool shortPress)
     case MENU_RX_LOG: currentCmd = CMD_RX_LOG; break;
 
     case MENU_LOADEIBI:
-      WiFi.setSleep(false);
-      eibiLoadSchedule();
-      WiFi.setSleep(true);
+      statusShow("EiBi Schedule", "Update from the DX web page");
       break;
   }
 }
@@ -1694,8 +1742,12 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
       wiringConfirmed = wiringSaveFailed = false;
       break;
     case CMD_STREAM_DIAG:
+#ifdef ATS_LOCAL_FM_LAB
+      if(!internetRadio::busy() && !internetRadio::ownsRadio()) selectInternetStation(scrollDirection * enc);
+#else
       if(!internetRadio::busy())
         internetStation = wrap_range(internetStation, scrollDirection * enc, 0, internetRadio::stationCount - 1);
+#endif
       break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
@@ -1780,13 +1832,24 @@ bool clickHandler(uint16_t cmd, bool shortPress)
 #ifdef ATS_UNIVERSAL
     case CMD_HW_WIRING: clickHardwareWiring(shortPress); break;
     case CMD_STREAM_DIAG:
+#ifdef ATS_LOCAL_FM_LAB
+      if(internetRadio::labRestoreFailed()) internetRadio::retryLabRestore();
+      else if(internetRadio::busy() || internetRadio::ownsRadio()) internetRadio::stop();
+      else if(shortPress) currentCmd = CMD_MENU;
+      else
+      {
+        selectInternetStation(0);
+        internetRadio::startPlayback(internetStation);
+      }
+#else
       if(shortPress)
       {
         internetRadio::stop();
-        currentCmd = CMD_SETTINGS;
+        currentCmd = CMD_MENU;
       }
       else if(internetRadio::busy()) internetRadio::stop();
       else internetRadio::start(internetStation, internetTestSeconds[internetTestDuration]);
+#endif
       break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
@@ -1957,7 +2020,7 @@ static void drawHardwareWiring(int x, int y)
 }
 #endif
 
-#ifdef ATS_UNIVERSAL
+#if defined(ATS_UNIVERSAL) && !defined(ATS_LOCAL_FM_LAB)
 static void drawStreamDiagnostic(int x, int y)
 {
   const bool czech = digitalCzech();
@@ -1982,6 +2045,79 @@ static void drawStreamDiagnostic(int x, int y)
 #endif
 
 #ifdef ATS_LOCAL_FM_LAB
+void drawInternetRadioScreen()
+{
+  const bool czech = digitalCzech();
+  const bool playing = internetRadio::busy() || internetRadio::ownsRadio();
+  if(!playing && internetStationRevision != internetRadio::stationRevision()) selectInternetStation(0);
+  const auto tune = internetRadio::labTuning();
+  const bool confirmed = playing && tune.confirmed && millis() - tune.measuredAt < 1200;
+  const auto hz = (confirmed ? tune.confirmed : playing && tune.requested ? tune.requested :
+                   internetRadio::playbackChannel()) / 1000;
+  char line[64];
+  const auto draw = [](const char *text, int y, const lgfx::IFont *font, uint16_t color) {
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(color);
+    spr.drawString(text, 12, y, font);
+  };
+  draw(czech ? "Internetove radio" : "Internet radio", 6, FONT_SMALL, TH.menu_hdr);
+  drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+  spr.drawFastHLine(8, 29, 304, TH.menu_border);
+  spr.setClipRect(12, 35, 296, 32);
+  draw(internetStationMask ? internetPresetName : czech ? "Zadne stanice" : "No stations",
+       37, FONT_LARGE, TH.text);
+  spr.clearClipRect();
+
+  if(playing)
+  {
+    char source[97];
+    internetRadio::copyStationName(source, sizeof(source));
+    if(*source && strcmp(source, internetPresetName))
+    {
+      char station[112];
+      snprintf(station, sizeof(station), "%s: %s", czech ? "Zdroj" : "Stream", source);
+      spr.setClipRect(12, 65, 296, 10);
+      draw(station, 65, FONT_DEFAULT, TH.text_muted);
+      spr.clearClipRect();
+    }
+  }
+
+  snprintf(line, sizeof(line), "%s %lu.%02lu MHz%s", hz < 75000 ? "OIRT" : "CCIR",
+           static_cast<unsigned long>(hz / 1000), static_cast<unsigned long>(hz % 1000 / 10),
+           playing && !confirmed ? (czech ? "  Ladim" : "  Tuning") : "");
+  draw(line, 79, FONT_SMALL, TH.text);
+  if(internetRadio::labRestoreFailed())
+    draw(czech ? "Chyba obnovy tuneru" : "Tuner restore failed", 100, FONT_DEFAULT, TH.text_warn);
+  else
+    draw(internetRadio::description(czech), 100, FONT_DEFAULT, TH.text);
+  if(playing)
+  {
+    const auto audio = internetRadio::labAudioStatus();
+    if(audio.measured && confirmed)
+      snprintf(line, sizeof(line), "%lus  %u kbps  R%u S%u%s", static_cast<unsigned long>(internetRadio::secondsDecoded()),
+               internetRadio::bitrate(), audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
+    else
+      snprintf(line, sizeof(line), "%lus  %u kbps", static_cast<unsigned long>(internetRadio::secondsDecoded()),
+               internetRadio::bitrate());
+    draw(line, 111, FONT_DEFAULT, TH.text_muted);
+    char title[129];
+    internetRadio::copyStreamTitle(title, sizeof(title));
+    if(*title)
+    {
+      spr.setClipRect(12, 126, 296, 16);
+      draw(title, 126, FONT_SMALL, TH.text);
+      spr.clearClipRect();
+    }
+  }
+  else if(!internetStationMask)
+    draw(czech ? "Pridejte stanici na /internet-radio" : "Add a station at /internet-radio", 113, FONT_DEFAULT, TH.text_muted);
+
+  const char *help = internetRadio::labRestoreFailed() ? (czech ? "Klik: obnovit tuner" : "Click: restore tuner") :
+    playing ? (czech ? "Klik: stop  Stisk+otoc: hlasitost" : "Click: stop  Hold+turn: volume") :
+    (czech ? "Otoc: stanice  Klik: hrat  Podrz: zpet" : "Turn: station  Click: play  Hold: back");
+  draw(help, 151, FONT_DEFAULT, TH.text_muted);
+}
+
 static void drawLocalFmLab(int x, int y)
 {
   const bool czech = digitalCzech();
@@ -2673,7 +2809,9 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_SETTINGS:   drawSettings(x, y);   break;
 #ifdef ATS_UNIVERSAL
     case CMD_HW_WIRING:  drawHardwareWiring(x, y); break;
+#ifndef ATS_LOCAL_FM_LAB
     case CMD_STREAM_DIAG: drawStreamDiagnostic(x, y); break;
+#endif
 #endif
 #ifdef ATS_LOCAL_FM_LAB
     case CMD_LOCAL_FM_LAB: drawLocalFmLab(x, y); break;

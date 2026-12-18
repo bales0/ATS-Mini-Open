@@ -293,20 +293,7 @@ std::size_t Ft8Decoder::bufferedSamples() const {
 static Ft8Message receivedMessage(float hz, float dt, int score, const char* text,
                                  float snr, const ftx_message_offsets_t& fields) {
     Ft8Message message{hz, dt, score, text, snr};
-    auto copy = [](auto& out, const char* field) {
-        const auto count = std::strcspn(field, " ");
-        if (count < out.size()) std::memcpy(out.data(), field, count);
-    };
-    if (fields.offsets[1] >= 0 && fields.types[1] == FTX_FIELD_CALL) {
-        const char* sender = text + fields.offsets[1];
-        if (*sender != '<') copy(message.sender, sender);
-    }
-    if (fields.offsets[2] >= 0) {
-        const char* extra = text + fields.offsets[2];
-        if (fields.types[2] == FTX_FIELD_GRID)
-            copy(message.grid, std::strncmp(extra, "R ", 2) == 0 ? extra + 2 : extra);
-        else if (fields.types[2] == FTX_FIELD_RST) copy(message.report, extra);
-    }
+    ftxStationFields(message.station, text, fields);
     return message;
 }
 

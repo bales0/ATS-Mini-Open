@@ -1,6 +1,7 @@
 #pragma once
 
 #include "text_decoder.h"
+#include "station_fields.h"
 
 #include <array>
 #include <memory>
@@ -27,7 +28,7 @@ struct PacketStats {
 };
 
 // Printable TNC2 for UI/F0. Other frames include link-layer metadata and escaped bytes.
-std::string formatPacket(const PacketFrame& frame);
+std::string formatPacket(const PacketFrame& frame, StationFields* station = nullptr);
 
 class PacketStream {
 public:

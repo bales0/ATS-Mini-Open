@@ -72,9 +72,11 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
 StreamHeaders::Content StreamHeaders::content() const {
     const std::string_view value(mime.data());
     if (value.empty() || equal(value, "audio/mpeg") || equal(value, "audio/mp3") ||
+        equal(value, "audio/x-mpeg") || equal(value, "audio/x-mp3") ||
         equal(value, "application/octet-stream")) return Content::Mp3;
     if (equal(value, "audio/x-mpegurl") || equal(value, "audio/mpegurl") ||
-        equal(value, "audio/x-scpls")) return Content::Playlist;
+        equal(value, "application/x-mpegurl") || equal(value, "application/vnd.apple.mpegurl") ||
+        equal(value, "audio/x-scpls") || equal(value, "application/x-scpls")) return Content::Playlist;
     return Content::Unsupported;
 }
 

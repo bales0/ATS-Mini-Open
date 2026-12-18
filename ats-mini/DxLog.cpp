@@ -1,6 +1,8 @@
 #include "DxLog.h"
 #include "Common.h"
 #include "Digital.h"
+#include "DxDatabaseUpdate.h"
+#include "DxHfActivity.h"
 #include "DxStations.h"
 #include "InternetRadio.h"
 #include "Menu.h"
@@ -11,7 +13,9 @@
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <atomic>
+#include <algorithm>
 #include <ctime>
+#include <memory>
 #include <mutex>
 
 namespace dx {
@@ -19,14 +23,19 @@ namespace {
 constexpr unsigned Limit = 192 * 1024;
 constexpr unsigned Capacity = 48;
 constexpr char Columns[] = "utc_epoch_s,mode,rf_hz,identity,source,rssi,snr,snr_db,dt_s,audio_hz,locator,km,azimuth,report\r\n";
+constexpr char heardTemporary[] = "/dx-heard.tmp";
+constexpr uint32_t maxLocatorAge = 30 * 86400;
+HeardStation *heard = nullptr;
+unsigned heardCount, heardNext;
+bool heardDirty = false;
 
 struct Row {
   uint32_t time, hz;
   float audio, snr, dt;
   Direction path;
   uint8_t mode, rssi, rsqSnr;
-  bool ft8, selected;
-  char identity[32], grid[5], report[8];
+  bool decoded, selected;
+  char identity[32], grid[9], report[8];
 };
 Row *queue = nullptr;
 unsigned used = 0, head = 0, dropped = 0;
@@ -34,7 +43,36 @@ const char *message = "";
 std::atomic<bool> logFt8Enabled{false};
 std::mutex logLock;
 
-bool busy()
+struct LogTransfer {
+  const bool held = takeDatabaseTransfer();
+  ~LogTransfer() { if(held) releaseDatabaseTransfer(); }
+};
+
+bool readHeard(const char *path, HeardStation *rows, unsigned &count)
+{
+  fs::File file = LittleFS.open(path, "r");
+  HeardHeader header{};
+  if(!file || file.read(reinterpret_cast<uint8_t *>(&header), sizeof(header)) != sizeof(header) ||
+     !validHeardHeader(header, file.size()))
+    return false;
+  const size_t size = header.count * sizeof(HeardStation);
+  auto *bytes = reinterpret_cast<uint8_t *>(rows);
+  if(file.read(bytes, size) != size || !validHeardRows(header, rows)) return false;
+  count = header.count;
+  return true;
+}
+
+bool initHeard()
+{
+  if(heard) return true;
+  if(!diskAvailable()) return false;
+  heard = static_cast<HeardStation *>(ps_calloc(HeardCapacity, sizeof(HeardStation)));
+  if(!heard) return false;
+  if(LittleFS.exists(heardPath)) readHeard(heardPath, heard, heardCount);
+  return true;
+}
+
+bool receiverBusy()
 {
 #ifdef ATS_UNIVERSAL
   if(internetRadio::busy()) return true;
@@ -42,10 +80,12 @@ bool busy()
 #ifdef ATS_LOCAL_FM_LAB
   if(internetRadio::ownsRadio()) return true;
 #endif
-#ifdef ATS_ADC1_MOD
+#if defined(ATS_ADC1_MOD) && defined(ATS_LOCAL_FM_LAB)
+  if(!digital::idle()) return true;
+#elif defined(ATS_ADC1_MOD)
   if(digitalRunning()) return true;
 #endif
-  return etmActive();
+  return false;
 }
 
 void enqueue(const Row &row)
@@ -85,7 +125,7 @@ bool writeRow(fs::File &file, const Row &row)
   csvText(id, row.identity);
   if(row.time) snprintf(utc, sizeof(utc), "%lu", (unsigned long)row.time);
   if(row.hz) snprintf(rf, sizeof(rf), "%lu", (unsigned long)row.hz);
-  if(!row.ft8)
+  if(!row.decoded)
   {
     snprintf(rssiText, sizeof(rssiText), "%u", row.rssi);
     snprintf(snrText, sizeof(snrText), "%u", row.rsqSnr);
@@ -97,16 +137,175 @@ bool writeRow(fs::File &file, const Row &row)
   decimal(azimuth, row.path.azimuth, "%.0f");
   char line[270];
   const int count = snprintf(line, sizeof(line), "%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\r\n",
-    utc, row.ft8 ? "FT8" : bandModeDesc[row.mode], rf, id,
-    row.ft8 ? "decoded_rx" : row.selected ? "user_heard_selected_db" : "user_heard_rx",
+    utc, row.decoded ? heardMode(row.mode) : bandModeDesc[row.mode], rf, id,
+    row.decoded ? "decoded_rx" : row.selected ? "user_heard_selected_db" : "user_heard_rx",
     rssiText, snrText, db, timing, audio,
     row.grid, km, azimuth, row.report);
   return count > 0 && size_t(count) < sizeof(line) && file.write(reinterpret_cast<const uint8_t *>(line), count) == size_t(count);
 }
 } // namespace
 
+const char *heardMode(uint8_t mode)
+{
+  using digital::Mode;
+  switch(Mode(mode))
+  {
+    case Mode::Ft8: return "FT8";
+    case Mode::Ft4: return "FT4";
+    case Mode::Ft2: return "FT2";
+    case Mode::Wspr: return "WSPR";
+    case Mode::Js8: return "JS8";
+    case Mode::Jt9: return "JT9";
+    case Mode::Jt65A: return "JT65A";
+    case Mode::Jt65B: return "JT65B";
+    case Mode::Fst4: return "FST4";
+    case Mode::Fst4w: return "FST4W";
+    case Mode::Jtty: return "JTTY";
+    case Mode::Packet1200: return "AX.25";
+    default: return "";
+  }
+}
+
+int heardBandOf(uint32_t hz)
+{
+  return hfBandOf(hz);
+}
+
+const char *heardBand(unsigned band)
+{
+  if(band < HfBandCount) return HfBands[band];
+  return "";
+}
+
+void noteHeard(uint8_t mode, uint32_t utc, uint32_t hz, float snr, const char *call, const char *grid)
+{
+  if(!ats::stationCall(call) || !digital::hasStationFields(digital::Mode(mode))) return;
+  const std::lock_guard<std::mutex> lock(logLock);
+  if(!heard) return;
+  unsigned index = 0;
+  while(index < heardCount && (heard[index].mode != mode || strcmp(heard[index].call, call))) ++index;
+  if(index == heardCount)
+  {
+    if(heardCount < HeardCapacity) ++heardCount;
+    else
+    {
+      index = heardNext;
+      heardNext = (heardNext + 1) % HeardCapacity;
+      for(unsigned i = 0; i < heardCount; ++i)
+        if(heard[i].lastUtc && heard[index].lastUtc && heard[i].lastUtc < heard[index].lastUtc) index = i;
+    }
+    heard[index] = {};
+    heard[index].mode = mode;
+    heard[index].bestSnr = UnknownSnr;
+    strlcpy(heard[index].call, call, sizeof(heard[index].call));
+  }
+  auto &row = heard[index];
+  const int band = heardBandOf(hz);
+  if(band >= 0) row.bands |= 1u << band;
+  if(row.count < UINT32_MAX) ++row.count;
+  if(utc && (!row.firstUtc || utc < row.firstUtc)) row.firstUtc = utc;
+  if(utc >= row.lastUtc && hz) row.hz = hz;
+  if(utc > row.lastUtc) row.lastUtc = utc;
+  const auto snrTenths = std::isfinite(snr) && std::abs(snr) <= 100 ? lround(snr * 10) : UnknownSnr;
+  if(snrTenths > row.bestSnr) row.bestSnr = snrTenths;
+  Location point;
+  if(utc >= row.locatorUtc && locator(grid, point))
+  {
+    strlcpy(row.grid, grid, sizeof(row.grid));
+    row.locatorUtc = utc;
+  }
+  heardDirty = true;
+}
+
+bool heardLocator(const char *call, uint32_t utc, char (&grid)[9], uint32_t &age)
+{
+  if(!utc || !*call) return false;
+  const std::lock_guard<std::mutex> lock(logLock);
+  const HeardStation *previous = nullptr;
+  for(unsigned i = 0; i < heardCount; ++i)
+  {
+    const auto &row = heard[i];
+    if(row.locatorUtc && row.locatorUtc < utc && utc - row.locatorUtc <= maxLocatorAge &&
+       (!previous || row.locatorUtc > previous->locatorUtc) && !strcmp(call, row.call)) previous = &row;
+  }
+  if(!previous) return false;
+  strlcpy(grid, previous->grid, sizeof(grid));
+  age = utc - previous->locatorUtc;
+  return true;
+}
+
+unsigned copyHeard(HeardStation *output, unsigned capacity)
+{
+  const std::lock_guard<std::mutex> lock(logLock);
+  const unsigned count = std::min(capacity, heardCount);
+  if(count) memcpy(output, heard, count * sizeof(*output));
+  return count;
+}
+
+bool clearHeard()
+{
+  if(receiverBusy() || !diskAvailable()) return false;
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return false;
+#endif
+  const std::lock_guard<std::mutex> lock(logLock);
+  if(LittleFS.exists(heardPath) && !LittleFS.remove(heardPath)) return false;
+  heardCount = heardNext = 0;
+  heardDirty = false;
+  return true;
+}
+
+bool importHeard(const char *path)
+{
+  if(receiverBusy() || !diskAvailable()) return false;
+  const std::lock_guard<std::mutex> lock(logLock);
+  std::unique_ptr<HeardStation, decltype(&free)> candidate(
+      static_cast<HeardStation *>(ps_malloc(HeardCapacity * sizeof(HeardStation))), free);
+  unsigned count = 0;
+  if(!candidate || !initHeard() || !readHeard(path, candidate.get(), count) || receiverBusy() ||
+     !LittleFS.rename(path, heardPath)) return false;
+  memcpy(heard, candidate.get(), count * sizeof(HeardStation));
+  heardCount = count;
+  heardNext = 0;
+  heardDirty = false;
+  return true;
+}
+
+bool flushHeard()
+{
+  if(receiverBusy() || !diskAvailable()) return false;
+  const LogTransfer transfer;
+  if(!transfer.held) return false;
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return false;
+#endif
+  const std::lock_guard<std::mutex> lock(logLock);
+  if(!initHeard()) return false;
+  if(!heardDirty) return LittleFS.exists(heardPath);
+  const size_t size = heardCount * sizeof(HeardStation);
+  const auto total = LittleFS.totalBytes(), usedBytes = LittleFS.usedBytes();
+  if(usedBytes >= total || total - usedBytes < 65536 + 4096 + size + sizeof(HeardHeader)) return false;
+  const auto *bytes = reinterpret_cast<const uint8_t *>(heard);
+  const HeardHeader header{HeardMagic, sizeof(HeardStation), heardCount, crc32(0, bytes, size)};
+  auto file = LittleFS.open(heardTemporary, "w");
+  if(!file) return false;
+  const bool written = file.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header)) == sizeof(header) &&
+                       file.write(bytes, size) == size;
+  file.close();
+  if(!written || !LittleFS.rename(heardTemporary, heardPath))
+  {
+    LittleFS.remove(heardTemporary);
+    return false;
+  }
+  heardDirty = false;
+  return true;
+}
+
 void logInit()
 {
+  initHeard();
   Preferences settings;
   if(settings.begin("dx", true, STORAGE_PARTITION)) logFt8Enabled = settings.getBool("AutoFt8");
 }
@@ -147,7 +346,7 @@ bool clearLog()
 
 void logReceived()
 {
-  if(busy() || !diskAvailable()) return;
+  if(receiverBusy() || etmActive() || !diskAvailable()) return;
   Row row{};
   row.time = clockAvailable() ? uint32_t(time(nullptr)) : 0;
   row.hz = currentFrequency;
@@ -164,25 +363,27 @@ void logReceived()
   enqueue(row);
 }
 
-void logFt8(uint32_t utc, uint32_t hz, float audio, float snrDb, float dt,
+void logDecoded(uint8_t mode, uint32_t utc, uint32_t hz, float audio, float snrDb, float dt,
             const char *call, const char *grid, const char *report, Location origin)
 {
   if(!autoLog() || !diskAvailable() || !*call) return;
-  struct Recent { uint32_t at, hz; char call[12], grid[5], report[8]; };
+  struct Recent { uint32_t at, hz; uint8_t mode; char call[12], grid[9], report[8]; };
   static Recent recent[16];
   static unsigned next = 0;
   const auto when = millis();
   for(const auto &item : recent)
-    if(when - item.at < 120000 && std::abs(int64_t(item.hz) - hz) < 20 &&
+    if(item.mode == mode && when - item.at < 120000 && std::abs(int64_t(item.hz) - hz) < 20 &&
        !strcmp(item.call, call) && !strcmp(item.grid, grid) && !strcmp(item.report, report)) return;
   auto &item = recent[next++ % ITEM_COUNT(recent)];
   item.at = when;
   item.hz = hz;
+  item.mode = mode;
   strlcpy(item.call, call, sizeof(item.call));
   strlcpy(item.grid, grid, sizeof(item.grid));
   strlcpy(item.report, report, sizeof(item.report));
   Row row{};
-  row.ft8 = true;
+  row.decoded = true;
+  row.mode = mode;
   row.time = utc;
   row.hz = hz;
   row.audio = audio;
@@ -201,10 +402,18 @@ void logFt8(uint32_t utc, uint32_t hz, float audio, float snrDb, float dt,
 bool logTick()
 {
   static uint32_t last;
-  if(millis() - last < 2500 || busy() || !diskAvailable()) return false;
+  static uint32_t lastHistory;
+  if(millis() - last < 2500 || receiverBusy() || etmActive() || !diskAvailable()) return false;
   last = millis();
+  if(last - lastHistory >= 60000 || !lastHistory)
+  {
+    lastHistory = last;
+    flushHeard();
+  }
   const std::lock_guard<std::mutex> lock(logLock);
   if(!used) return false;
+  const LogTransfer transfer;
+  if(!transfer.held) return false;
 #ifdef ATS_LOCAL_FM_LAB
   internetRadio::FlashWriteGuard flash;
   if(!flash) return false;
@@ -247,7 +456,7 @@ void drawLog(int x, int y, int width)
   spr.setTextColor(TH.menu_hdr);
   spr.drawString("RX DX log", cx, y + 11, FONT_SMALL);
   spr.setTextColor(TH.menu_item);
-  spr.drawString(autoLog() ? "FT8 auto log on" : "FT8 auto log off", cx, y + 29, FONT_DEFAULT);
+  spr.drawString(autoLog() ? "Digital auto log on" : "Digital auto log off", cx, y + 29, FONT_DEFAULT);
   char text[38];
   snprintf(text, sizeof(text), "Queued %u  dropped %u", used, dropped);
   spr.drawString(text, cx, y + 43, FONT_DEFAULT);

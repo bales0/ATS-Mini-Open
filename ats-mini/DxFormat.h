@@ -8,12 +8,12 @@
 namespace dx {
 
 constexpr std::size_t headerSize = 64;
-constexpr std::size_t maxRecordSize = 44;
+constexpr std::size_t maxRecordSize = 52;
 constexpr std::size_t maxTextSize = 96;
 constexpr std::int32_t unknownCoordinate = INT32_MIN;
 constexpr std::uint32_t unknownErp = UINT32_MAX;
 
-enum class Kind : std::uint8_t { Fm = 1, Shortwave = 2 };
+enum class Kind : std::uint8_t { Fm = 1, Shortwave = 2, Cty = 3 };
 
 struct Location {
   std::int32_t latitude = unknownCoordinate;
@@ -31,6 +31,9 @@ struct Direction {
   double azimuth;
 };
 
+constexpr double EarthRadiusKm = 6371.0088;
+constexpr double Pi = 3.14159265358979323846;
+
 inline Direction direction(Location from, Location to)
 {
   constexpr double radians = 0.017453292519943295;
@@ -43,8 +46,45 @@ inline Direction direction(Location from, Location to)
   const double north = std::cos(a) * std::sin(b) - std::sin(a) * std::cos(b) * std::cos(delta);
   const double cross = std::hypot(east, north);
   const double dot = std::sin(a) * std::sin(b) + std::cos(a) * std::cos(b) * std::cos(delta);
-  const double km = 6371.0088 * std::atan2(cross, dot);
+  const double km = EarthRadiusKm * std::atan2(cross, dot);
   return {km, cross < 1e-12 ? NAN : std::fmod(std::atan2(east, north) / radians + 360, 360)};
+}
+
+inline Location destination(Location origin, double azimuth, double kilometres)
+{
+  if(!origin.valid() || !std::isfinite(azimuth) || !std::isfinite(kilometres)) return {};
+  constexpr double rad = Pi / 180;
+  const double a = origin.latitude * rad / 1e6, b = azimuth * rad, distance = kilometres / EarthRadiusKm;
+  const double north = std::sin(distance) * std::cos(b), east = std::sin(distance) * std::sin(b);
+  const double x = std::cos(distance) * std::cos(a) - north * std::sin(a);
+  const double z = std::cos(distance) * std::sin(a) + north * std::cos(a);
+  const double lat = std::atan2(z, std::hypot(x, east));
+  const double difference = std::atan2(east, x);
+  return {std::int32_t(std::lround(lat * 1e6 / rad)),
+          std::int32_t(std::lround(std::remainder(origin.longitude + difference * 1e6 / rad, 360e6)))};
+}
+
+struct MapExtent { double longitude, latitude, scale; };
+
+inline MapExtent fitMap(const Location *points, unsigned count, Location anchor)
+{
+  if(!anchor.valid())
+    for(unsigned i = 0; i < count && !anchor.valid(); ++i) anchor = points[i];
+  if(!anchor.valid()) return {0, 0, 1};
+  double west = 0, east = 0, south = anchor.latitude / 1e6, north = south;
+  for(unsigned i = 0; i < count; ++i)
+  {
+    if(!points[i].valid()) continue;
+    const double lon = std::remainder((double(points[i].longitude) - anchor.longitude) / 1e6, 360.);
+    west = std::fmin(west, lon);
+    east = std::fmax(east, lon);
+    south = std::fmin(south, points[i].latitude / 1e6);
+    north = std::fmax(north, points[i].latitude / 1e6);
+  }
+  const double scale = std::fmax(1., std::fmin(12., std::fmin(300 / std::fmax(1., east - west),
+                                                           150 / std::fmax(1., north - south))));
+  if(scale == 1) return {0, 0, 1};
+  return {std::remainder(anchor.longitude / 1e6 + (west + east) / 2, 360.), (south + north) / 2, scale};
 }
 
 inline bool locator(const char *text, Location &point)
@@ -119,12 +159,13 @@ inline bool dateValid(std::uint32_t date)
 
 inline bool parseHeader(const std::uint8_t *data, std::size_t fileSize, Kind kind, Header &header)
 {
-  if(fileSize < headerSize || std::memcmp(data, "ATDX", 4) || data[4] != 1 ||
+  if(fileSize < headerSize || std::memcmp(data, "ATDX", 4) ||
+     (data[4] != 1 && !(kind == Kind::Shortwave && data[4] == 2)) ||
      data[5] != static_cast<std::uint8_t>(kind)) return false;
   const auto size = u16(data + 6);
   const auto count = u32(data + 8);
   const auto strings = u32(data + 12);
-  if(size != (kind == Kind::Fm ? 40 : 44) || !count ||
+  if(size != (kind == Kind::Fm ? 40 : data[4] == 2 ? 52 : 44) || !count ||
      count > (fileSize - headerSize) / size || strings != headerSize + std::size_t(count) * size ||
      strings >= fileSize || !data[32] || !std::memchr(data + 32, 0, 32)) return false;
   header = {count, strings, u32(data + 16), u32(data + 20), u32(data + 24), u32(data + 28),
@@ -138,13 +179,14 @@ inline bool parseHeader(const std::uint8_t *data, std::size_t fileSize, Kind kin
 struct Record {
   std::uint32_t hz;
   Location point;
-  std::uint32_t erp;
+  std::uint32_t erp, validFrom, validUntil;
   std::uint16_t pi, start, end;
   std::uint8_t days;
   std::uint32_t text[6]; // Name, site, country, transmitter ID, polarization/language, target.
 };
 
-inline bool parseRecord(const std::uint8_t *data, Kind kind, std::size_t stringSize, Record &record)
+inline bool parseRecord(const std::uint8_t *data, Kind kind, std::size_t stringSize, Record &record,
+                        std::size_t size = 0)
 {
   record = {};
   record.hz = u32(data);
@@ -160,7 +202,7 @@ inline bool parseRecord(const std::uint8_t *data, Kind kind, std::size_t stringS
     textOffset = 20;
     textCount = 5;
   }
-  else
+  else if(kind == Kind::Shortwave)
   {
     if(record.hz < 100000 || record.hz >= 60000000) return false;
     record.erp = unknownErp;
@@ -171,13 +213,86 @@ inline bool parseRecord(const std::uint8_t *data, Kind kind, std::size_t stringS
        record.days > 127 || data[17] || u16(data + 18)) return false;
     textOffset = 20;
     textCount = 6;
+    if(size == 52)
+    {
+      record.validFrom = u32(data + 44);
+      record.validUntil = u32(data + 48);
+      if((record.validFrom && !dateValid(record.validFrom)) ||
+         (record.validUntil && !dateValid(record.validUntil)) ||
+         (record.validUntil && record.validFrom > record.validUntil)) return false;
+    }
+  }
+  else
+  {
+    record.start = u16(data + 12); // CQ zone
+    record.end = u16(data + 14);   // ITU zone
+    if(record.hz || !record.point.valid() || record.start < 1 || record.start > 40 ||
+       record.end < 1 || record.end > 90 || u32(data + 16) || u32(data + 36) || u32(data + 40)) return false;
+    textOffset = 20;
+    textCount = 4;
   }
   for(unsigned i = 0; i < textCount; ++i)
   {
     record.text[i] = u32(data + textOffset + 4 * i);
     if(record.text[i] >= stringSize) return false;
   }
-  return record.text[0] && record.text[3];
+  return record.text[0] && record.text[3] && (kind != Kind::Cty || (record.text[1] && record.text[2]));
+}
+
+inline bool dateInRange(unsigned date, unsigned first, unsigned last)
+{
+  return (!first || date >= first) && (!last || date <= last);
+}
+
+inline bool scheduled(const Header &header, const Record &record, unsigned weekday,
+                      unsigned minute, unsigned date, unsigned yesterday)
+{
+  const unsigned startDate = record.start > record.end && minute < record.end ? yesterday : date;
+  return startDate && dateInRange(startDate, header.validFrom, header.validUntil) &&
+         dateInRange(startDate, record.validFrom, record.validUntil) &&
+         onAir(record.start, record.end, record.days, weekday, minute);
+}
+
+template<typename Match>
+inline bool resolveCallsign(const char *call, Match find)
+{
+  char key[24];
+  const auto length = strlen(call);
+  if(length < 3 || length >= sizeof(key) - 1) return false;
+  key[0] = '=';
+  for(size_t i = 0; i <= length; ++i)
+  {
+    const auto c = call[i];
+    key[i + 1] = c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c;
+  }
+  if(strspn(key + 1, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789/") != length) return false;
+  if(find(key)) return true;
+  char *base = key + 1;
+  char *slash = strchr(base, '/');
+  if(slash)
+  {
+    auto suffix = slash + 1;
+    if(strchr(suffix, '/') || !strcmp(suffix, "MM") || !strcmp(suffix, "AM")) return false;
+    if(!strcmp(suffix, "P") || !strcmp(suffix, "M") || !strcmp(suffix, "QRP"))
+    {
+      *slash = 0;
+      if(find(key)) return true;
+    }
+    else
+    {
+      if(find(base)) return true;
+      *slash = 0;
+      const bool leftCall = strlen(base) >= 4 && strpbrk(base, "0123456789");
+      const bool rightCall = strlen(suffix) >= 4 && strpbrk(suffix, "0123456789");
+      if(leftCall == rightCall) return false;
+      const char *portable = leftCall ? suffix : base;
+      if(!*portable || strspn(portable, "0123456789") == strlen(portable)) return false;
+      return find(portable);
+    }
+  }
+  for(auto end = base + strlen(base); end > base; *--end = 0)
+    if(find(base)) return true;
+  return false;
 }
 
 inline std::uint32_t crc32(std::uint32_t crc, const std::uint8_t *bytes, std::size_t length)

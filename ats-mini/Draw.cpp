@@ -456,6 +456,11 @@ void drawScreen()
   spr.fillSprite(TH.bg);
 
 #ifdef ATS_LOCAL_FM_LAB
+  if(currentCmd == CMD_STREAM_DIAG) {
+    drawInternetRadioScreen();
+    spr.pushSprite(0, 0);
+    return;
+  }
   if(internetRadio::ownsRadio()) {
     const bool czech = digitalCzech();
     const auto tune = internetRadio::labTuning();

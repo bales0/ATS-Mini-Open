@@ -191,6 +191,7 @@ bool rotateInternetRadioHeld(int16_t enc);
 #ifdef ATS_LOCAL_FM_LAB
 bool internetRadioPhysical(bool shortPress);
 void internetRadioDisarm();
+void drawInternetRadioScreen();
 bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz);
 #endif
 void doSquelch(int16_t enc);

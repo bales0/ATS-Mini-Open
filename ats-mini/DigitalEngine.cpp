@@ -83,7 +83,7 @@ portMUX_TYPE irqLock = portMUX_INITIALIZER_UNLOCKED;
 portMUX_TYPE snapshotLock = portMUX_INITIALIZER_UNLOCKED;
 Snapshot output{};
 uint8_t historyWrite;
-uint32_t ft8Sequence;
+uint32_t stationSequence;
 
 void reportSignal(uint32_t generation, Signal signal, int64_t sampleUs, int64_t holdUs) {
   const int64_t until = sampleUs + holdUs;
@@ -1017,7 +1017,7 @@ void captureTask(void *) {
 void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
              int64_t signalUs = 0, float duplicateHz = 18, bool requireCurrentClock = false,
              float duplicateCenterHz = NAN, float quality = NAN, float driftHz = NAN, bool appendText = false,
-             const ats::Ft8Message *station = nullptr) {
+             const ats::StationFields *station = nullptr) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
@@ -1034,9 +1034,11 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
         const uint32_t dial = session.dial;
         const int sideband = int(dial & 3) - 1;
         result.rfHz = dx::sidebandFrequency(dial >> 2, sideband, hz);
-        std::memcpy(result.sender, station->sender.data(), sizeof(result.sender));
-        std::memcpy(result.grid, station->grid.data(), sizeof(result.grid));
-        std::memcpy(result.report, station->report.data(), sizeof(result.report));
+        if(!result.rfHz && sideband == 0) result.rfHz = dial >> 2;
+        std::memcpy(result.sender, station->sender, sizeof(result.sender));
+        std::memcpy(result.grid, station->grid, sizeof(result.grid));
+        std::memcpy(result.report, station->report, sizeof(result.report));
+        result.mode = session.config.mode;
       }
       const bool clockCurrent = window.clockRevision == session.clockRevision && session.haveClock;
       if(!clockCurrent && (requireCurrentClock || (usesTimeSync(session.config.mode) && session.config.timeSync == TimeSync::Utc))) {
@@ -1073,7 +1075,10 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
       }
       appendText = false;
       if(!duplicate) {
-        if(station) result.sequence = ++ft8Sequence;
+        if(station && (isFt(session.config.mode) || result.sender[0] || result.grid[0])) {
+          if(!++stationSequence) ++stationSequence;
+          result.sequence = stationSequence;
+        }
         output.history[historyWrite] = result;
         historyWrite = (historyWrite + 1) % HistoryRows;
         if(output.count < HistoryRows) ++output.count;
@@ -1169,7 +1174,7 @@ void publishFt(Window window, const ats::Ft8Message &message, int64_t origin, fl
     const auto protocol = ft8 ? ats::FtProtocol::Ft8 : ft2 ? ats::FtProtocol::Ft2 : ats::FtProtocol::Ft4;
     publish(window, message.audioHz, dt, message.snrDb, message.syncScore, message.text, signalUs,
             retry ? ats::ftRetryFrequencyTolerance(protocol) : 18, requireCurrentClock, retryHz,
-            NAN, NAN, false, ft8 ? &message : nullptr);
+            NAN, NAN, false, &message.station);
   }
 }
 
@@ -1476,7 +1481,7 @@ struct WsprReception {
     window.utcUs = slot;
     reportSignal(window.generation, Signal::Data, esp_timer_get_time(), 2200000);
     publish(window, message.audioHz, dt, NAN, message.sync, message.text, signalUs, 18,
-            sync == TimeSync::Utc, NAN, message.confidence, message.driftHz);
+            sync == TimeSync::Utc, NAN, message.confidence, message.driftHz, false, &message.station);
   }
 };
 
@@ -1503,7 +1508,10 @@ struct PacketReception {
     }
     window.utcUs = utc;
     reportSignal(window.generation, Signal::Data, mono, 1400000);
-    publish(window, 1700, NAN, NAN, ats::PacketStream::baud, ats::formatPacket(packet).substr(0, 94), mono);
+    ats::StationFields station{};
+    const auto text = ats::formatPacket(packet, &station);
+    publish(window, 1700, NAN, NAN, ats::PacketStream::baud, text.substr(0, 94), mono,
+            18, false, NAN, NAN, NAN, false, &station);
   }
 };
 
@@ -1520,7 +1528,8 @@ struct FramedReception {
     const auto start = rx.originUs + relative;
     if(window.utcUs) window.utcUs += relative - elapsed;
     reportSignal(window.generation, Signal::Data, esp_timer_get_time(), 1600000);
-    publish(window, frame.audioHz, NAN, NAN, frame.syncScore, frame.text, start);
+    publish(window, frame.audioHz, NAN, NAN, frame.syncScore, frame.text, start,
+            18, false, NAN, NAN, NAN, false, &frame.station);
   }
 };
 
@@ -2180,8 +2189,8 @@ void setDial(uint32_t hz, int sideband) {
   session.dial = (hz << 2) | uint32_t(sideband + 1);
 }
 
-bool ft8Monitoring() {
-  if(!session.requested || session.config.mode != Mode::Ft8 || session.rfBusy || !session.capturing) return false;
+bool digitalMonitoring() {
+  if(!session.requested || session.rfBusy || !session.capturing) return false;
   portENTER_CRITICAL(&snapshotLock);
   const bool active = output.state == State::Receiving || output.state == State::Busy;
   portEXIT_CRITICAL(&snapshotLock);
@@ -2197,11 +2206,11 @@ void snapshot(Snapshot &copy) {
   if(copy.signalUntilUs <= esp_timer_get_time()) copy.signal = Signal::None;
 }
 
-unsigned ft8ResultsSince(uint32_t &sequence, Result *results, unsigned capacity) {
+unsigned stationResultsSince(uint32_t &sequence, Result *results, unsigned capacity) {
   unsigned count = 0;
   portENTER_CRITICAL(&snapshotLock);
-  if(!capacity) sequence = ft8Sequence;
-  else if(output.mode == Mode::Ft8) {
+  if(!capacity) sequence = stationSequence;
+  else {
     for(unsigned i = 0; i < output.count && count < capacity; ++i) {
       const auto &entry = output.history[(historyWrite + HistoryRows - output.count + i) % HistoryRows];
       if(!entry.sequence || int32_t(entry.sequence - sequence) <= 0) continue;

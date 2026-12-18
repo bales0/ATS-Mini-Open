@@ -13,6 +13,7 @@
 #include "DxStations.h"
 #include "DxConditions.h"
 #include "DxLog.h"
+#include "DxHfActivity.h"
 #include "Memories.h"
 #include "Patches.h"
 #include "Draw.h"
@@ -187,7 +188,6 @@ void setup()
   }
 
   // Initialize flash file system
-  dx::logInit();
   if(!diskInit())
   {
     Serial.println("LittleFS unavailable. Back up files before USB recovery.");
@@ -198,6 +198,8 @@ void setup()
     tft.println("See USB recovery guide");
     delay(1500);
   }
+  dx::logInit();
+  dx::hfActivityInit();
 #ifdef ATS_UNIVERSAL
   loadHardwareProfile();
   batteryFactor = defaultBatteryFactor();
@@ -403,11 +405,12 @@ int getCurrentBFO()
   return isSSB()? (int32_t)currentFrequency - (int32_t)freqToHz(getReceiverFrequency(currentFrequency), currentMode) : 0;
 }
 
-static void applyBFO()
+void setDialBFO(uint32_t hz)
 {
   const Band *band = getCurrentBand();
   int calibration = currentMode == USB? band->usbCal : currentMode == LSB? band->lsbCal : 0;
-  rx.setSSBBfo(-(getCurrentBFO() + calibration));
+  const int offset = int32_t(hz) - int32_t(freqToHz(getReceiverFrequency(hz), currentMode));
+  rx.setSSBBfo(-(offset + calibration));
 }
 
 //
@@ -476,7 +479,7 @@ bool useBand(Band *band, bool confirmFm)
     bool tuned = changed ? rx.setFrequencyConfirmed(receiverFreq)
                          : rx.waitFrequencyConfirmed(receiverFreq);
     if(!tuned) return false;
-    if(isSSB()) applyBFO();
+    if(isSSB()) setDialBFO(currentFrequency);
 
     // G8PTN: Enable GPIO1 as output
     rx.setGpioCtl(1, 0, 0);
@@ -529,7 +532,7 @@ bool updateFrequency(int64_t newFreq, bool wrap)
   }
 
   currentFrequency = isSSB()? newFreq : freqToHz(receiverFreq, currentMode);
-  if(isSSB()) applyBFO();
+  if(isSSB()) setDialBFO(currentFrequency);
   band->currentFreq = currentFrequency;
   return true;
 }
@@ -742,7 +745,9 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
   {
     switch(currentCmd)
     {
+      case CMD_STATION_INFO: changed = dx::adjustStationMap(enc); break;
       case CMD_HF_CONDITIONS:
+      case CMD_WEATHER:
         dx::adjustConditions(enc);
         changed = true;
         break;
@@ -756,7 +761,7 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
 #endif
 #ifdef ATS_ADC1_MOD
       case CMD_DIGITAL:
-        if(digitalRunning()) { doVolume(accelerated); changed = true; }
+        if(digitalRunning()) { if(!digitalAdjustMap(enc)) doVolume(accelerated); changed = true; }
         break;
 #endif
       case CMD_NONE:
@@ -866,6 +871,8 @@ void loop()
   else if(!rotatedDuringPress && button.isLongPressed && !physicalLongHandled)
   {
     physicalLongHandled = true;
+    if(!sleepOn() && currentCmd == CMD_STATION_INFO && dx::controlStationMap()) needRedraw = true;
+    else
 #ifdef ATS_ADC1_MOD
     if(!sleepOn() && digitalLongPress()) needRedraw = true;
     else
@@ -921,7 +928,7 @@ void loop()
   {
     if(internetRadio::busy()
 #ifdef ATS_LOCAL_FM_LAB
-       && !internetRadio::ownsRadio()
+       && (currentCmd == CMD_STREAM_DIAG || !internetRadio::ownsRadio())
 #endif
     ) elapsedSleep = currentTime;
     static uint32_t lastStreamRefresh = 0;
@@ -1020,6 +1027,7 @@ void loop()
   needRedraw |= dx::tick(currentCmd == CMD_STATION_INFO && !sleepOn());
   needRedraw |= dx::conditionsTick(currentCmd == CMD_WEATHER || currentCmd == CMD_HF_CONDITIONS);
   needRedraw |= dx::logTick() && currentCmd == CMD_RX_LOG;
+  dx::hfActivityTick();
 
   // Periodically refresh the main screen
   // This covers the case where there is nothing else triggering a refresh

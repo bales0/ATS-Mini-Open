@@ -1,6 +1,7 @@
 #pragma once
 
 #include "text_decoder.h"
+#include "station_fields.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,7 @@ struct WsprMessage {
     float driftHz = 0;
     float sync = 0;
     float confidence = 0;
+    StationFields station{};
 };
 
 class WsprStream {

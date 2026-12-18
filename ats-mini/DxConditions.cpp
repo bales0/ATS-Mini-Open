@@ -11,6 +11,9 @@
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
+#include "DxForecast.h"
+#include "DxDatabaseUpdate.h"
+#include "DxSpace.h"
 
 #include <LittleFS.h>
 #include <Preferences.h>
@@ -28,9 +31,11 @@ namespace dx {
 namespace {
 
 constexpr unsigned BodyLimit = 8192;
+constexpr unsigned ConditionsStackSize = 12 * 1024;
 constexpr uint32_t LegacyCacheVersion = 0x44584132;
 constexpr uint32_t PreviousCacheVersion = 0x44584133;
-constexpr uint32_t CacheVersion = 0x44584134;
+constexpr uint32_t ExtendedCacheVersion = 0x44584134;
+constexpr uint32_t CacheVersion = 0x44584135;
 constexpr unsigned Hours = 24;
 constexpr unsigned Samples = 12;
 struct Sample {
@@ -49,10 +54,20 @@ struct Reading {
   uint32_t xrayTime{}, scaleTime{};
   char xray[8]{};
   uint8_t scales[3]{};
+  uint8_t zone{};
+  uint32_t days[7]{};
+  float forecast[7][4]{};
+  float humidity = NAN, dewPoint = NAN;
+  int32_t dailyOffset{};
 };
 constexpr size_t LegacySize = offsetof(Reading, firstHour);
 constexpr size_t PreviousSize = offsetof(Reading, ssn);
+static_assert(offsetof(Reading, days) % 4 == 0);
+constexpr size_t ExtendedSize = offsetof(Reading, days);
 Reading current[2], download;
+SpaceWeather space, spaceDownload;
+constexpr const char *SpacePath = "/dx-space.bin";
+bool spaceLoaded, spaceChanged, hfChanged;
 Location weatherLocation;
 Location hfLocation;
 bool weather = true;
@@ -60,15 +75,190 @@ std::atomic<int> worker{0};
 std::atomic<bool> cancel{false};
 std::atomic<unsigned> hfAuto{0};
 std::atomic<bool> hfAutoLoaded{false};
+bool weatherLocal = false;
+bool weatherNeedsCheck;
 const char *messages[2] = {"", ""};
 uint32_t nextRequest[2]{};
 unsigned failures[2]{};
 enum class HfPage { Overview, Greyline, History, Activity, SpaceWeather };
 HfPage hfPage = HfPage::Overview;
 unsigned activityBand = 4;
+unsigned activityMode;
 bool greylineZoom;
 uint32_t lastHfSuccessMs;
 bool gotHfThisBoot;
+uint32_t lastWeatherSuccessMs;
+bool gotWeatherThisBoot;
+constexpr const char *RoutePath = "/dx-routes.hfr";
+constexpr const char *RouteDownloadPath = "/dx-routes-net.tmp";
+std::atomic<bool> routesDirty{true};
+std::atomic<unsigned> routeGeneration{0};
+unsigned downloadedAtGeneration;
+char routeSource[HfRouteUrlSize];
+size_t routeDownloadSize;
+std::unique_ptr<uint8_t, decltype(&heap_caps_free)> routeDownload(nullptr, heap_caps_free);
+std::unique_ptr<RouteRecord, decltype(&heap_caps_free)> routes(nullptr, heap_caps_free);
+unsigned routeCount, routeSelection, matchingRoutes, alertSelection;
+
+bool validRouteUrl(const char *url)
+{
+  if(strncmp(url, "https://", 8) || strlen(url) >= HfRouteUrlSize) return false;
+  const char *host = url + 8;
+  const auto hostSize = strcspn(host, "/?");
+  if(!hostSize || memchr(host, '@', hostSize)) return false;
+  for(auto p = reinterpret_cast<const unsigned char *>(host); *p; ++p)
+    if(*p <= 32 || *p >= 127 || *p == '#' || *p == '\\') return false;
+  return true;
+}
+
+template<typename Read> unsigned readRoutes(size_t size, Read read, bool load = false)
+{
+  RouteHeader header{};
+  if(size < sizeof(header) || size > RouteLimit || !read(&header, sizeof(header)) ||
+     memcmp(header.magic, "HFR1", 4) || header.reserved || !header.count || header.count > 1024 ||
+     size != sizeof(header) + header.count * sizeof(RouteRecord)) return 0;
+  std::unique_ptr<RouteRecord, decltype(&heap_caps_free)> records(nullptr, heap_caps_free);
+  if(load)
+  {
+    records.reset(static_cast<RouteRecord *>(heap_caps_malloc(header.count * sizeof(RouteRecord),
+                                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+    if(!records) return 0;
+  }
+  RouteRecord previous{};
+  uint32_t checksum{};
+  for(unsigned i = 0; i < header.count; ++i)
+  {
+    RouteRecord record{};
+    auto *bytes = reinterpret_cast<uint8_t *>(&record);
+    if(!read(bytes, sizeof(record)) || !record.valid() ||
+       (i && previous.key() >= record.key())) return 0;
+    checksum = crc32(checksum, bytes, sizeof(record));
+    if(load) new(records.get() + i) RouteRecord(record);
+    previous = record;
+  }
+  if(checksum != header.checksum) return 0;
+  if(load) routes = std::move(records);
+  return header.count;
+}
+
+unsigned readRouteFile(const char *path, bool load = false)
+{
+  auto file = LittleFS.open(path, "r");
+  return file ? readRoutes(file.size(), [&](void *bytes, size_t count) {
+    return file.read(static_cast<uint8_t *>(bytes), count) == count;
+  }, load) : 0;
+}
+
+void routesChanged()
+{
+  ++routeGeneration;
+  routesDirty = true;
+}
+
+bool cacheRouteDownload()
+{
+  if(!diskAvailable() || !takeDatabaseTransfer()) return false;
+  const bool saved = [&] {
+    if(downloadedAtGeneration != routeGeneration.load()) return false;
+    auto active = LittleFS.open(RoutePath, "r");
+    if(active && active.size() == routeDownloadSize)
+    {
+      uint8_t bytes[256];
+      size_t offset = 0;
+      while(offset < routeDownloadSize)
+      {
+        const auto count = std::min(sizeof(bytes), routeDownloadSize - offset);
+        if(active.read(bytes, count) != count || memcmp(bytes, routeDownload.get() + offset, count)) break;
+        offset += count;
+      }
+      if(offset == routeDownloadSize) return true;
+    }
+    active.close();
+    LittleFS.remove(RouteDownloadPath);
+    const auto total = LittleFS.totalBytes(), used = LittleFS.usedBytes();
+    if(used >= total || total - used < routeDownloadSize + 65536) return false;
+    auto file = LittleFS.open(RouteDownloadPath, "w");
+    const bool written = file && file.write(routeDownload.get(), routeDownloadSize) == routeDownloadSize;
+    file.close();
+    if(!written || !LittleFS.rename(RouteDownloadPath, RoutePath))
+    {
+      LittleFS.remove(RouteDownloadPath);
+      return false;
+    }
+    routesChanged();
+    return true;
+  }();
+  releaseDatabaseTransfer();
+  return saved;
+}
+
+void loadRoutes()
+{
+  routes.reset();
+  routeCount = diskAvailable() ? readRouteFile(RoutePath, true) : 0;
+  routeSelection = 0;
+}
+
+const RouteRecord *selectedRoute()
+{
+  const time_t now = time(nullptr);
+  struct tm utc{};
+  matchingRoutes = 0;
+  if(!hfLocation.valid() || !clockAvailable() || !gmtime_r(&now, &utc)) return nullptr;
+  const RouteRecord *first = nullptr, *option = nullptr;
+  for(unsigned i = 0; i < routeCount; ++i)
+  {
+    const auto &route = routes.get()[i];
+    if(route.year != utc.tm_year + 1900 || route.month != utc.tm_mon + 1 || route.hour != utc.tm_hour ||
+       std::abs(route.rx.latitude - hfLocation.latitude) > 100000 ||
+       direction(route.rx, hfLocation).kilometres > 10) continue;
+    if(!first) first = &route;
+    if(matchingRoutes++ == routeSelection) option = &route;
+  }
+  if(option) return option;
+  routeSelection = 0;
+  return first;
+}
+
+unsigned activeAlerts(const SpaceAlert **out)
+{
+  if(!clockAvailable()) return 0;
+  const uint32_t now = time(nullptr);
+  if(!space.alertsChecked || space.alertsChecked > now + 300) return 0;
+  unsigned count = 0;
+  for(const auto &alert : space.alerts)
+    if(alert.issue && alert.issue <= now + 300 && alert.expires > now) out[count++] = &alert;
+  return count;
+}
+
+struct WeatherPermission {
+  Location location;
+  uint32_t minutes{};
+};
+
+WeatherPermission weatherPermission()
+{
+  Preferences prefs;
+  WeatherPermission permission;
+  if(prefs.begin("dx", true, STORAGE_PARTITION) &&
+     prefs.getBytesLength("WeatherAuto") == sizeof(permission))
+    prefs.getBytes("WeatherAuto", &permission, sizeof(permission));
+  if(!permission.location.valid() || permission.minutes < 15 || permission.minutes > 240)
+    return {};
+  return permission;
+}
+
+bool sameLocation(Location a, Location b)
+{
+  return a.latitude == b.latitude && a.longitude == b.longitude;
+}
+
+Location roundedWeather(Location position)
+{
+  if(!position.valid()) return {};
+  return {int32_t(std::lround(position.latitude / 10000.0)) * 10000,
+          int32_t(std::lround(position.longitude / 10000.0)) * 10000};
+}
 
 bool inRange(double number, double minimum, double maximum)
 {
@@ -102,7 +292,7 @@ bool readWeather(const char *text, Reading &result)
   const cJSON *daily = cJSON_GetObjectItemCaseSensitive(json.get(), "daily");
   auto number = [](const cJSON *entry) { return cJSON_IsNumber(entry) ? entry->valuedouble : NAN; };
   const auto timestamp = number(cJSON_GetObjectItemCaseSensitive(now, "time"));
-  if(!inRange(timestamp, 1577836800, UINT32_MAX)) return false;
+  if(!inRange(timestamp, 1577836800, UINT32_MAX) || std::floor(timestamp) != timestamp) return false;
   result.measured = timestamp;
   const char *fields[] = {"temperature_2m", "precipitation", "wind_speed_10m"};
   constexpr float low[] = {-100, 0, 0}, high[] = {75, 1000, 600};
@@ -112,22 +302,36 @@ bool readWeather(const char *text, Reading &result)
     if(!inRange(value, low[i], high[i])) return false;
     result.values[i] = value;
   }
-  const char *forecast[] = {"temperature_2m_min", "temperature_2m_max", "precipitation_probability_max"};
-  for(unsigned column = 0; column < 3; ++column)
-  {
-    const auto *days = cJSON_GetObjectItemCaseSensitive(daily, forecast[column]);
-    for(unsigned day = 0; day < 3; ++day)
-    {
-      const auto value = number(cJSON_GetArrayItem(days, day));
-      if(!inRange(value, column < 2 ? -100 : 0, column < 2 ? 75 : 100)) return false;
-      result.values[3 + day * 3 + column] = value;
-    }
-  }
   auto epoch = [&](const cJSON *item) -> uint32_t {
     const auto value = number(item);
-    return inRange(value, 1577836800, UINT32_MAX) ? uint32_t(value) : 0;
+    return inRange(value, 1577836800, UINT32_MAX) && std::floor(value) == value ? uint32_t(value) : 0;
   };
-  result.firstDay = epoch(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(daily, "time"), 0));
+  const auto *days = cJSON_GetObjectItemCaseSensitive(daily, "time");
+  const auto offset = number(cJSON_GetObjectItemCaseSensitive(json.get(), "utc_offset_seconds"));
+  if(inRange(offset, -50400, 50400)) result.dailyOffset = int32_t(offset);
+  const char *zone = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(json.get(), "timezone"));
+  if(zone && (!strcmp(zone, "Europe/Prague") || !strcmp(zone, "Europe/Bratislava") ||
+              !strcmp(zone, "Europe/Berlin") || !strcmp(zone, "Europe/Vienna") ||
+              !strcmp(zone, "Europe/Warsaw"))) result.zone = 1;
+  const char *columns[] = {"temperature_2m_min", "temperature_2m_max",
+                           "precipitation_probability_max", "wind_speed_10m_max"};
+  constexpr float minimum[] = {-100, -100, 0, 0}, maximum[] = {75, 75, 100, 600};
+  for(unsigned day = 0; day < 7; ++day)
+  {
+    result.days[day] = epoch(cJSON_GetArrayItem(days, day));
+    if(day && (!result.days[day - 1] || !inRange(double(result.days[day]) - result.days[day - 1], 82800, 90000)))
+      result.days[day] = 0;
+    for(unsigned column = 0; column < 4; ++column)
+    {
+      const auto value = number(cJSON_GetArrayItem(cJSON_GetObjectItemCaseSensitive(daily, columns[column]), day));
+      result.forecast[day][column] = result.days[day] && inRange(value, minimum[column], maximum[column]) ?
+                                     float(value) : NAN;
+      if(day < 3 && column < 3) result.values[3 + day * 3 + column] = result.forecast[day][column];
+    }
+    if(result.forecast[day][0] > result.forecast[day][1])
+      result.forecast[day][0] = result.forecast[day][1] = NAN;
+  }
+  result.firstDay = result.days[0];
   auto optional = [&](const char *name, double lo, double hi) {
     const auto value = number(cJSON_GetObjectItemCaseSensitive(now, name));
     return inRange(value, lo, hi) ? float(value) : NAN;
@@ -135,6 +339,8 @@ bool readWeather(const char *text, Reading &result)
   result.windDirection = optional("wind_direction_10m", 0, 360);
   result.gust = optional("wind_gusts_10m", 0, 600);
   result.pressure = optional("pressure_msl", 800, 1150);
+  result.humidity = optional("relative_humidity_2m", 0, 100);
+  result.dewPoint = optional("dew_point_2m", -100, 75);
   const auto *hourly = cJSON_GetObjectItemCaseSensitive(json.get(), "hourly");
   const auto *times = cJSON_GetObjectItemCaseSensitive(hourly, "time");
   const auto *temps = cJSON_GetObjectItemCaseSensitive(hourly, "temperature_2m");
@@ -200,8 +406,9 @@ bool validCache(Reading value, unsigned kind, size_t size)
   const uint32_t checksum = value.checksum;
   value.checksum = 0;
   const bool version = size == LegacySize ? value.version == LegacyCacheVersion :
-    size == PreviousSize ? value.version == PreviousCacheVersion : value.version == CacheVersion;
-  return version && value.kind == kind && value.fetched && value.measured &&
+    size == PreviousSize ? value.version == PreviousCacheVersion :
+    size == ExtendedSize ? value.version == ExtendedCacheVersion : value.version == CacheVersion;
+  return version && value.kind == kind && value.fetched && (kind || value.measured) &&
     checksum == crc32(0, reinterpret_cast<const uint8_t *>(&value), size);
 }
 
@@ -314,7 +521,7 @@ void readHfFeed(HfFeed feed, const char *body, Reading &data)
       const auto *value = stringField(field(observed, names[i]), "Scale");
       scales[i] = value && *value >= '0' && *value <= '5' && !value[1] ? uint8_t(*value - '0') : 255;
     }
-    if(const auto utc = parseUtc(stamp))
+    if(const auto utc = parseUtc(stamp); utc && utc >= data.scaleTime)
     {
       data.scaleTime = utc;
       memcpy(data.scales, scales, sizeof(scales));
@@ -379,7 +586,16 @@ void mergeHf(Reading &value, const Reading &previous)
   }
 }
 
-bool fetch(const char *url, char *buffer, uint32_t started)
+struct ConditionsWorkspace {
+  char response[BodyLimit + 1];
+  char chunk[512];
+  char weatherUrl[460];
+  DrapReader drap;
+  Reading scratch;
+};
+
+template<typename Write> bool fetchBody(const char *url, uint32_t started, size_t limit,
+                                        char (&chunk)[512], Write write)
 {
   if(cancel || millis() - started >= 24000) return false;
   esp_http_client_config_t config{};
@@ -391,49 +607,127 @@ bool fetch(const char *url, char *buffer, uint32_t started)
   if(!client) return false;
   size_t used = 0;
   bool complete = false;
-  if(esp_http_client_open(client, 0) == ESP_OK && !cancel)
+  if(esp_http_client_open(client, 0) == ESP_OK && !cancel && millis() - started < 24000)
   {
     const auto declared = esp_http_client_fetch_headers(client);
-    if(declared <= BodyLimit && esp_http_client_get_status_code(client) == 200)
+    if((declared < 0 || uint64_t(declared) <= limit) && esp_http_client_get_status_code(client) == 200)
     {
-      while(!cancel && millis() - started < 24000 && used <= BodyLimit)
+      bool valid = true;
+      while(!cancel && millis() - started < 24000)
       {
-        const int count = esp_http_client_read(client, buffer + used, BodyLimit + 1 - used);
+        const int count = esp_http_client_read(client, chunk, sizeof(chunk));
         if(count <= 0) break;
+        if(size_t(count) > limit - used || !write(chunk, count)) { valid = false; break; }
         used += count;
         if(esp_http_client_is_complete_data_received(client)) break;
       }
-      complete = !cancel && used > 0 && used <= BodyLimit &&
+      complete = valid && !cancel && millis() - started < 24000 && used > 0 &&
                  esp_http_client_is_complete_data_received(client);
     }
   }
   esp_http_client_cleanup(client);
-  if(complete) buffer[used] = 0;
   return complete;
+}
+
+bool fetch(const char *url, ConditionsWorkspace &work, uint32_t started)
+{
+  size_t used = 0;
+  const bool complete = fetchBody(url, started, BodyLimit, work.chunk, [&](const char *bytes, size_t count) {
+    memcpy(work.response + used, bytes, count);
+    used += count;
+    return true;
+  });
+  if(complete) work.response[used] = 0;
+  return complete;
+}
+
+void downloadRoutes(uint32_t started, ConditionsWorkspace &work)
+{
+  if(!routeSource[0] || cancel || millis() - started >= 24000) return;
+  routeDownload.reset(static_cast<uint8_t *>(heap_caps_malloc(RouteLimit, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)));
+  if(!routeDownload) return;
+  size_t used = 0;
+  if(fetchBody(routeSource, started, RouteLimit, work.chunk, [&](const char *bytes, size_t count) {
+    memcpy(routeDownload.get() + used, bytes, count);
+    used += count;
+    return true;
+  }))
+  {
+    size_t offset = 0;
+    if(readRoutes(used, [&](void *bytes, size_t count) {
+      if(count > used - offset) return false;
+      memcpy(bytes, routeDownload.get() + offset, count);
+      offset += count;
+      return true;
+    })) routeDownloadSize = used;
+  }
+  if(!routeDownloadSize) routeDownload.reset();
+}
+
+void downloadSpace(uint32_t started, uint32_t now, ConditionsWorkspace &work)
+{
+  auto &drap = work.drap;
+  if(fetchBody("https://services.swpc.noaa.gov/text/drap_global_frequencies.txt", started, 60 * 1024,
+               work.chunk,
+               [&](const char *bytes, size_t size) { return drap.write(bytes, size); }) &&
+     drap.finish() && drap.summary.utc <= now + 300 && drap.summary.utc >= spaceDownload.drap.utc &&
+     now <= drap.summary.utc + 1800)
+  {
+    spaceDownload.drap = drap.summary;
+    spaceChanged = true;
+  }
+  auto *memory = heap_caps_malloc(sizeof(AlertReader), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if(!memory) return;
+  auto *alerts = new(memory) AlertReader(now);
+  if(fetchBody("https://services.swpc.noaa.gov/products/alerts.json", started, 128 * 1024,
+               work.chunk,
+               [&](const char *bytes, size_t size) { return alerts->write(bytes, size); }) &&
+     now >= spaceDownload.alertsChecked && alerts->finish(spaceDownload)) spaceChanged = true;
+  alerts->~AlertReader();
+  heap_caps_free(memory);
 }
 
 void downloadConditions(void *argument)
 {
   const bool wx = argument != nullptr;
-  char url[460];
-  if(wx)
-    snprintf(url, sizeof(url),
-             "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
-             "&current=temperature_2m,precipitation,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl"
-             "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max"
-             "&hourly=temperature_2m,precipitation&forecast_hours=24&forecast_days=3&timezone=GMT&timeformat=unixtime",
-             weatherLocation.latitude / 1e6, weatherLocation.longitude / 1e6);
-  else strlcpy(url, "https://services.swpc.noaa.gov/text/wwv.txt", sizeof(url));
-  auto buffer = static_cast<char *>(heap_caps_malloc(BodyLimit + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
   bool ok = false;
-  if(buffer)
+  const uint32_t started = millis(), now = time(nullptr);
+  if(auto *memory = heap_caps_malloc(sizeof(ConditionsWorkspace), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
   {
-    const uint32_t started = millis();
-    if(fetch(url, buffer, started)) ok = wx ? readWeather(buffer, download) : readHf(buffer, download);
-    if(ok && !wx)
+    auto &work = *new(memory) ConditionsWorkspace;
+    if(wx)
+    {
+      snprintf(work.weatherUrl, sizeof(work.weatherUrl),
+               "https://api.open-meteo.com/v1/forecast?latitude=%.2f&longitude=%.2f"
+               "&current=temperature_2m,precipitation,wind_speed_10m,wind_direction_10m,wind_gusts_10m,pressure_msl,relative_humidity_2m,dew_point_2m"
+               "&daily=temperature_2m_min,temperature_2m_max,precipitation_probability_max,wind_speed_10m_max"
+               "&hourly=temperature_2m,precipitation&forecast_hours=24&forecast_days=7&timezone=auto&timeformat=unixtime",
+               weatherLocation.latitude / 1e6, weatherLocation.longitude / 1e6);
+      ok = fetch(work.weatherUrl, work, started) && readWeather(work.response, download) &&
+           download.measured <= now + 3600;
+    }
+    else
+    {
+      auto &wwv = work.scratch;
+      if(fetch("https://services.swpc.noaa.gov/text/wwv.txt", work, started) && readHf(work.response, wwv) &&
+         wwv.secondTime <= now &&
+         wwv.secondTime >= download.secondTime && wwv.measured >= download.measured)
+      {
+        download.measured = wwv.measured;
+        download.secondTime = wwv.secondTime;
+        std::copy_n(wwv.values, 3, download.values);
+        ok = true;
+      }
+      downloadRoutes(started, work);
+      downloadSpace(started, now, work);
+      work.scratch = download;
       for(const auto &feed : Feeds)
-        if(fetch(feed.url, buffer, started)) readHfFeed(feed.type, buffer, download);
-    heap_caps_free(buffer);
+        if(fetch(feed.url, work, started)) readHfFeed(feed.type, work.response, download);
+      hfChanged = ok || memcmp(&work.scratch, &download, sizeof(download)) != 0;
+      ok = hfChanged || spaceChanged || routeDownloadSize;
+    }
+    work.~ConditionsWorkspace();
+    heap_caps_free(memory);
   }
   ok = ok && !cancel;
   if(ok)
@@ -443,7 +737,7 @@ void downloadConditions(void *argument)
       download.latitude = weatherLocation.latitude;
       download.longitude = weatherLocation.longitude;
     }
-    download.fetched = time(nullptr);
+    if(wx || hfChanged) download.fetched = time(nullptr);
   }
   worker = cancel ? 4 : ok ? 2 : 3;
   vTaskDelete(nullptr);
@@ -452,6 +746,40 @@ void downloadConditions(void *argument)
 } // namespace
 
 bool conditionsBusy() { return worker.load() == 1; }
+
+std::size_t routeUploadLimit() { return RouteLimit; }
+
+bool installHfRoutes()
+{
+  if(!readRouteFile(routeUpload) || !LittleFS.rename(routeUpload, RoutePath)) return false;
+  routesChanged();
+  return true;
+}
+
+void hfRouteUrl(char (&url)[HfRouteUrlSize])
+{
+  url[0] = 0;
+  Preferences prefs;
+  if(prefs.begin("dx", true, STORAGE_PARTITION) && prefs.isKey("HfrUrl"))
+    prefs.getString("HfrUrl", url, sizeof(url));
+  if(!validRouteUrl(url)) url[0] = 0;
+}
+
+bool setHfRouteUrl(const char *url)
+{
+  if((*url && !validRouteUrl(url)) || worker.load()) return false;
+#ifdef ATS_ADC1_MOD
+  if(digitalRunning()) return false;
+#endif
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return false;
+#endif
+  Preferences prefs;
+  if(!prefs.begin("dx", false, STORAGE_PARTITION)) return false;
+  if(*url) return prefs.putString("HfrUrl", url) == strlen(url);
+  return !prefs.isKey("HfrUrl") || prefs.remove("HfrUrl");
+}
 
 void cancelConditions()
 {
@@ -498,31 +826,70 @@ void rotateConditions(int amount)
 
 void adjustConditions(int amount)
 {
-  if(weather) return;
+  if(weather)
+  {
+    if(amount) weatherLocal = !weatherLocal;
+    return;
+  }
   if(hfPage == HfPage::Activity)
-    activityBand = (int(activityBand) + amount % int(HfBandCount) + int(HfBandCount)) % int(HfBandCount);
+    {
+      constexpr int options = HfModeCount * HfBandCount;
+      const auto position = (int(activityMode * HfBandCount + activityBand) + amount % options + options) % options;
+      activityBand = position % HfBandCount;
+      activityMode = position / HfBandCount;
+    }
   else if(hfPage == HfPage::Greyline && amount) greylineZoom = !greylineZoom;
+  else if(hfPage == HfPage::Overview && amount)
+  {
+    if(selectedRoute())
+      routeSelection = (int(routeSelection) + amount % int(matchingRoutes) + int(matchingRoutes)) % int(matchingRoutes);
+  }
+  else if(hfPage == HfPage::SpaceWeather && amount)
+  {
+    const SpaceAlert *alerts[6];
+    const int views = 2 + activeAlerts(alerts);
+    alertSelection = (int(alertSelection % views) + amount % views + views) % views;
+  }
 }
 
 void openConditions(bool wx)
 {
   weather = wx;
+  weatherNeedsCheck = wx;
   if(!wx)
   {
     hfLocation = home();
     hfPage = HfPage::Overview;
     hfAutoMinutes();
+    if(routesDirty.exchange(false) || !routes) loadRoutes();
+    if(!spaceLoaded && diskAvailable())
+    {
+      auto file = LittleFS.open(SpacePath, "r");
+      if(file && file.size() == sizeof(space) &&
+         file.read(reinterpret_cast<uint8_t *>(&space), sizeof(space)) == sizeof(space))
+      {
+        const auto expected = space.checksum;
+        space.checksum = 0;
+        if(space.version != SpaceWeather{}.version ||
+           expected != crc32(0, reinterpret_cast<const uint8_t *>(&space), sizeof(space))) space = {};
+      }
+      spaceLoaded = true;
+    }
   }
   const unsigned kind = !wx;
   if(!current[kind].fetched && diskAvailable())
   {
     auto file = LittleFS.open(cachePath(wx), "r");
-    if(file && (file.size() == sizeof(Reading) || file.size() == PreviousSize || file.size() == LegacySize))
+    if(file && (file.size() == sizeof(Reading) || file.size() == ExtendedSize ||
+                file.size() == PreviousSize || file.size() == LegacySize))
     {
       Reading value{};
       const auto size = file.size();
       if(file.read(reinterpret_cast<uint8_t *>(&value), size) == size && validCache(value, kind, size))
+      {
+        if(size != sizeof(Reading)) value.zone = 0;
         current[kind] = value;
+      }
     }
   }
 }
@@ -544,7 +911,28 @@ static bool receiverBusy()
   return false;
 }
 
-void refreshConditions()
+unsigned weatherAutoMinutes()
+{
+  const auto permission = weatherPermission();
+  return sameLocation(permission.location, home()) ? permission.minutes : 0;
+}
+
+bool setWeatherAuto(unsigned minutes)
+{
+  const auto position = minutes ? home() : Location{};
+  if(minutes && (minutes < 15 || minutes > 240 || !position.valid())) return false;
+  if(receiverBusy()) return false;
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return false;
+#endif
+  Preferences prefs;
+  const WeatherPermission permission{position, minutes};
+  return prefs.begin("dx", false, STORAGE_PARTITION) &&
+         prefs.putBytes("WeatherAuto", &permission, sizeof(permission)) == sizeof(permission);
+}
+
+static void startConditions(Location permitted = {})
 {
   const unsigned kind = !weather;
   auto &message = messages[kind];
@@ -557,24 +945,44 @@ void refreshConditions()
     { message = "Wait before retry"; return; }
   if(weather)
   {
-    weatherLocation = home();
+    const auto position = home();
+    if(permitted.valid() && !sameLocation(position, permitted)) return;
+    weatherLocation = roundedWeather(permitted.valid() ? permitted : position);
     if(!weatherLocation.valid()) { message = "Set location on DX web page"; return; }
   }
-  download = {};
+  download = kind ? current[kind] : Reading{};
+  if(kind)
+  {
+    spaceDownload = space;
+    hfRouteUrl(routeSource);
+    downloadedAtGeneration = routeGeneration.load();
+  }
+  routeDownloadSize = 0;
+  spaceChanged = hfChanged = false;
   download.version = CacheVersion;
   download.kind = kind;
   cancel = false;
   worker = 1;
   message = "Downloading";
-  if(xTaskCreate(downloadConditions, "dx-https", 6144, weather ? &weatherLocation : nullptr, 1, nullptr) != pdPASS)
+  if(xTaskCreate(downloadConditions, "dx-https", ConditionsStackSize,
+                 weather ? &weatherLocation : nullptr, 1, nullptr) != pdPASS)
   {
     worker = 0;
     message = "No memory for HTTPS";
   }
 }
 
+void refreshConditions() { startConditions(); }
+
 bool conditionsTick(bool visible)
 {
+  if(!visible && routes)
+  {
+    routes.reset();
+    routeCount = 0;
+  }
+  const bool modelChanged = visible && !weather && routesDirty.exchange(false);
+  if(modelChanged) loadRoutes();
   const auto state = worker.load();
   if(state == 1)
   {
@@ -585,23 +993,31 @@ bool conditionsTick(bool visible)
   if(!state)
   {
     const time_t minute = clockAvailable() ? time(nullptr) / 60 : -1;
-    const bool redraw = visible && lastMinute != minute;
+    const bool redraw = visible && (lastMinute != minute || modelChanged || weatherNeedsCheck);
+    weatherNeedsCheck = false;
     lastMinute = minute;
-    const uint32_t interval = hfAuto.load() * 60000u;
-    if(!visible || weather || !interval || WiFi.status() != WL_CONNECTED || !clockAvailable() || receiverBusy())
+    if(!visible || !clockAvailable() || WiFi.status() != WL_CONNECTED || receiverBusy() ||
+       (weather && !redraw))
       return redraw;
+    const auto permission = weather ? weatherPermission() : WeatherPermission{};
+    if(weather && !sameLocation(permission.location, home())) return redraw;
+    const uint32_t interval = (weather ? permission.minutes : hfAuto.load()) * 60000u;
+    if(!interval) return redraw;
+    const unsigned kind = !weather;
     const uint32_t now = millis();
-    const auto age = time(nullptr) - current[1].fetched;
-    if((nextRequest[1] && int32_t(now - nextRequest[1]) < 0) ||
-       (gotHfThisBoot && now - lastHfSuccessMs < interval) ||
-       (current[1].fetched && age >= 0 && age < interval / 1000)) return redraw;
-    refreshConditions();
+    const auto &cached = current[kind];
+    const auto age = time(nullptr) - cached.fetched;
+    const bool same = !weather || sameLocation(roundedWeather(permission.location), {cached.latitude, cached.longitude});
+    if((nextRequest[kind] && int32_t(now - nextRequest[kind]) < 0) ||
+       (same && (weather ? gotWeatherThisBoot : gotHfThisBoot) &&
+        now - (weather ? lastWeatherSuccessMs : lastHfSuccessMs) < interval) ||
+       (same && cached.fetched && age >= 0 && age < interval / 1000)) return redraw;
+    startConditions(permission.location);
     return true;
   }
   const auto kind = download.kind;
   auto &message = messages[kind];
-  if(state == 2 && !cancel && (kind == 0 || (download.secondTime <= download.fetched &&
-      download.secondTime >= current[kind].secondTime && download.measured >= current[kind].measured)))
+  if(state == 2 && !cancel)
   {
 #ifdef ATS_LOCAL_FM_LAB
     internetRadio::FlashWriteGuard flash;
@@ -614,21 +1030,40 @@ bool conditionsTick(bool visible)
       gotHfThisBoot = true;
       lastHfSuccessMs = millis();
     }
-    download.checksum = 0;
-    download.checksum = crc32(0, reinterpret_cast<const uint8_t *>(&download), sizeof(download));
-    current[kind] = download;
+    else
+    {
+      gotWeatherThisBoot = true;
+      lastWeatherSuccessMs = millis();
+    }
     failures[kind] = 0;
     message = "Updated";
-    if(diskAvailable())
-    {
-      auto file = LittleFS.open("/dx-conditions.tmp", "w");
-      const bool written = file && file.write(reinterpret_cast<const uint8_t *>(&download), sizeof(download)) == sizeof(download);
+    auto save = [&](auto &value, const char *tmp, const char *path) {
+      value.checksum = 0;
+      value.checksum = crc32(0, reinterpret_cast<const uint8_t *>(&value), sizeof(value));
+      if(!diskAvailable()) return;
+      auto file = LittleFS.open(tmp, "w");
+      const bool written = file && file.write(reinterpret_cast<const uint8_t *>(&value), sizeof(value)) == sizeof(value);
       file.close();
-      if(!written || !LittleFS.rename("/dx-conditions.tmp", cachePath(!kind)))
+      if(!written || !LittleFS.rename(tmp, path))
       {
         message = "Cache write failed";
-        LittleFS.remove("/dx-conditions.tmp");
+        LittleFS.remove(tmp);
       }
+    };
+    if(kind == 0 || hfChanged)
+    {
+      save(download, "/dx-conditions.tmp", cachePath(!kind));
+      current[kind] = download;
+    }
+    if(kind && spaceChanged)
+    {
+      save(spaceDownload, "/dx-space.tmp", SpacePath);
+      space = spaceDownload;
+    }
+    if(kind && routeSource[0])
+    {
+      if(!routeDownloadSize) message = "Route download failed";
+      else if(!cacheRouteDownload()) message = "Route cache unchanged";
     }
   }
   else if(state == 4 || cancel) message = "Cancelled";
@@ -637,6 +1072,8 @@ bool conditionsTick(bool visible)
     if(failures[kind] < 4) ++failures[kind];
     message = state == 2 ? "NOAA data out of date" : "Download failed";
   }
+  routeDownload.reset();
+  routeDownloadSize = 0;
   nextRequest[kind] = millis() + (30000u << failures[kind]);
   worker = 0;
   return visible;
@@ -657,6 +1094,31 @@ void stamp(char *text, size_t size, uint32_t epoch, const char *format)
   struct tm utc{};
   if(epoch && gmtime_r(&time, &utc)) strftime(text, size, format, &utc);
   else strlcpy(text, "--", size);
+}
+
+void weatherStamp(char *text, size_t size, const Reading &data, uint32_t epoch)
+{
+  const time_t time = epoch;
+  struct tm utc{};
+  if(epoch && weatherLocal && data.zone && gmtime_r(&time, &utc))
+  {
+    auto lastSunday = [&](int month, unsigned day) {
+      uint32_t boundary{};
+      if(!clockUTCDateTimeToEpoch(utc.tm_year + 1900, month, day, 1, 0, 0, &boundary)) return uint32_t(0);
+      const time_t end = boundary;
+      struct tm weekday{};
+      gmtime_r(&end, &weekday);
+      return boundary - weekday.tm_wday * 86400;
+    };
+    const auto spring = lastSunday(3, 31), autumn = lastSunday(10, 31);
+    if(spring && autumn)
+    {
+      const bool summer = epoch >= spring && epoch < autumn;
+      stamp(text, size, epoch + (summer ? 7200 : 3600), summer ? "%H:%M CEST" : "%H:%M CET");
+      return;
+    }
+  }
+  stamp(text, size, epoch, "%H:%MZ");
 }
 
 void drawWeatherChart(const Reading &data)
@@ -717,9 +1179,9 @@ void drawWeatherChart(const Reading &data)
     previousX = x;
     previousY = y;
   }
-  stamp(text, sizeof(text), data.firstHour, "%d %b %H:%MZ");
+  weatherStamp(text, sizeof(text), data, data.firstHour);
   label(text, Left, 134, TH.text_muted);
-  stamp(text, sizeof(text), data.firstHour + (Hours - 1) * 3600, "%d %b %H:%MZ");
+  weatherStamp(text, sizeof(text), data, data.firstHour + (Hours - 1) * 3600);
   label(text, 132, 134, TH.text_muted);
 }
 
@@ -729,8 +1191,8 @@ void drawWeather(const Reading &data)
   char text[60];
   snprintf(text, sizeof(text), "%.1f C   %.1f mm", v[0], v[1]);
   label(text, 9, 29, TH.text, FONT_SMALL);
-  stamp(text, sizeof(text), data.measured, "%H:%MZ");
-  label(text, 157, 36, TH.text_muted);
+  weatherStamp(text, sizeof(text), data, data.measured);
+  label(text, 137, 36, TH.text_muted);
   snprintf(text, sizeof(text), "Wind %.0f km/h", v[2]);
   if(std::isfinite(data.windDirection))
   {
@@ -743,23 +1205,33 @@ void drawWeather(const Reading &data)
     const auto offset = strlen(text);
     snprintf(text + offset, sizeof(text) - offset, "   Gust %.0f", data.gust);
   }
-  label(text, 9, 47, TH.text);
-  label("3-day forecast", 210, 30, TH.menu_hdr, FONT_SMALL);
-  for(unsigned day = 0; day < 3; ++day)
+  label(text, 9, 45, TH.text);
+  char rh[8] = "--", dew[8] = "--", pressure[8] = "--";
+  if(std::isfinite(data.humidity)) snprintf(rh, sizeof(rh), "%.0f%%", data.humidity);
+  if(std::isfinite(data.dewPoint)) snprintf(dew, sizeof(dew), "%.0fC", data.dewPoint);
+  if(std::isfinite(data.pressure)) snprintf(pressure, sizeof(pressure), "%.0f", data.pressure);
+  snprintf(text, sizeof(text), "RH %s DP %s MSL %s hPa", rh, dew, pressure);
+  label(text, 9, 55, TH.text_muted);
+  label("7-day forecast", 201, 30, TH.menu_hdr, FONT_SMALL);
+  label("Min/Max C   Rain   km/h", 201, 48, TH.text_muted);
+  for(unsigned day = 0; day < 7; ++day)
   {
-    const int y = 52 + day * 26;
-    char date[14];
-    if(data.firstDay) stamp(date, sizeof(date), data.firstDay + day * 86400, "%a %d %b");
-    else snprintf(date, sizeof(date), "Day %u", day + 1);
-    label(date, 210, y, TH.text_muted);
-    snprintf(text, sizeof(text), "%.0f..%.0f C   %.0f%%", v[3 + day * 3], v[4 + day * 3], v[5 + day * 3]);
-    label(text, 210, y + 10, TH.text);
+    const bool legacy = !data.days[0] && day < 3 && data.version != CacheVersion;
+    const auto dayTime = data.days[day] ? uint32_t(int64_t(data.days[day]) + data.dailyOffset) :
+                         legacy && data.firstDay ? data.firstDay + day * 86400 : 0;
+    char date[8], cells[4][8] = {"--", "--", "--", "--"};
+    if(dayTime) stamp(date, sizeof(date), dayTime, "%a");
+    else snprintf(date, sizeof(date), "%u", day + 1);
+    for(unsigned i = 0; i < 4; ++i)
+    {
+      const auto value = legacy && i < 3 ? v[3 + day * 3 + i] :
+                         data.days[day] ? data.forecast[day][i] : NAN;
+      if(std::isfinite(value)) snprintf(cells[i], sizeof(cells[i]), i == 2 ? "%.0f%%" : "%.0f", value);
+    }
+    snprintf(text, sizeof(text), "%s %s/%s %s %s", date, cells[0], cells[1], cells[2], cells[3]);
+    label(text, 201, 59 + day * 12, dayTime ? TH.text : TH.text_muted);
   }
-  if(std::isfinite(data.pressure))
-  {
-    snprintf(text, sizeof(text), "MSL %.0f hPa", data.pressure);
-    label(text, 210, 133, TH.text_muted);
-  }
+  label("Tropo unavailable", 201, 141, TH.text_muted);
   drawWeatherChart(data);
 }
 
@@ -775,7 +1247,7 @@ const char *age(uint32_t utc, uint32_t limit)
 void drawOverview(const Reading &data)
 {
   char text[52], date[23];
-  if(data.fetched)
+  if(data.secondTime)
   {
     snprintf(text, sizeof(text), "SFI %.0f     Kp %.2f     A %.0f", data.values[0], data.values[2], data.values[1]);
     label(text, 9, 29, TH.text, FONT_SMALL);
@@ -790,7 +1262,32 @@ void drawOverview(const Reading &data)
     label(text, 9, 61, TH.text_muted);
   }
   else label("No cached NOAA measurements", 9, 34, TH.text);
-  label("Band estimate / route model unavailable", 9, 79, TH.menu_hdr);
+  if(const auto *prediction = selectedRoute())
+  {
+    const auto &route = *prediction;
+    snprintf(text, sizeof(text), "P.533 %s / %s path", route.target, route.path ? "long" : "short");
+    label(text, 9, 74, TH.menu_hdr);
+    const int band = hfBandOf(route.hz);
+    snprintf(text, sizeof(text), "%s  %.3f MHz  %02uZ / %04u-%02u", band >= 0 ? HfBands[band] : "HF",
+             route.hz / 1e6, route.hour, route.year, route.month);
+    label(text, 9, 87, TH.text);
+    if(route.basicMufHz && route.operationalMufHz)
+    {
+      snprintf(text, sizeof(text), "MUF %.2f / operational %.2f MHz", route.basicMufHz / 1e6, route.operationalMufHz / 1e6);
+      label(text, 9, 100, TH.text);
+    }
+    else label("MUF incomplete", 9, 100, TH.text_muted);
+    const bool meets = route.reliability >= route.required * 100;
+    snprintf(text, sizeof(text), "Basic REL %.2f%% (target %u%%)  %s", route.reliability / 100.0,
+             route.required, meets ? "MEETS" : "BELOW");
+    label(text, 9, 113, meets ? TH.text : TH.text_warn);
+    label("Monthly model  |  Other frequencies UNKNOWN", 9, 126, TH.text_muted);
+    label("Hold+turn: target/path/frequency", 9, 137, TH.text_muted);
+    return;
+  }
+  label(!clockAvailable() ? "Set UTC for route model" : !hfLocation.valid() ? "Set receiver QTH" :
+        routeCount ? "No P.533 result for this QTH / UTC slot" : "Import P.533 route reports in the DX web page",
+        9, 79, TH.menu_hdr);
   for(unsigned i = 0; i < HfBandCount; ++i)
   {
     const int x = 9 + (i / 3) * 104, y = 94 + (i % 3) * 14;
@@ -840,16 +1337,16 @@ void drawGreyline()
 void drawActivity()
 {
   char text[57], date[23];
-  const uint32_t now = clockAvailable() ? uint32_t(time(nullptr)) : 0;
-  snprintf(text, sizeof(text), "%s FT8 / this boot", HfBands[activityBand]);
+  const uint32_t now = clockGetDate(nullptr, nullptr, nullptr, nullptr) ? uint32_t(time(nullptr)) : 0;
+  snprintf(text, sizeof(text), "%s %s / RX history", HfBands[activityBand], HfModes[activityMode]);
   label(text, 9, 29, TH.text, FONT_SMALL);
-  label("Window    Heard   Calls    Monitoring    Best SNR", 9, 51, TH.text_muted);
+  label("Window    Heard   Calls~   Monitoring    Best SNR", 9, 51, TH.text_muted);
   constexpr unsigned windows[] = {900, 3600, 86400};
   const char *const names[] = {"15 min", "60 min", "24 h"};
   HfActivitySummary day{};
   for(unsigned i = 0; i < 3; ++i)
   {
-    const auto data = hfActivity(activityBand, now > windows[i] ? now - windows[i] : 0, now);
+    const auto data = hfActivity(activityBand, now > windows[i] ? now - windows[i] : 0, now, activityMode);
     if(i == 2) day = data;
     const int y = 67 + i * 15;
     if(!data.monitoredSeconds && !data.decodes)
@@ -858,7 +1355,8 @@ void drawActivity()
     {
       char snr[10] = "--";
       if(std::isfinite(data.snr)) snprintf(snr, sizeof(snr), "%+.0f dB", data.snr);
-      snprintf(text, sizeof(text), "%-9s %5u   %5u   %5um%02us    %s", names[i], data.decodes, data.calls,
+      snprintf(text, sizeof(text), "%-6s %c %5u   %4u%c   %5um%02us    %s", names[i], data.partial ? '*' : ' ',
+               data.decodes, data.calls, data.saturated ? '+' : ' ',
                data.monitoredSeconds / 60, data.monitoredSeconds % 60, snr);
     }
     label(text, 9, y, TH.text);
@@ -866,7 +1364,7 @@ void drawActivity()
   stamp(date, sizeof(date), day.last, "%d %b %H:%MZ");
   char path[13] = "--";
   if(std::isfinite(day.kilometres)) snprintf(path, sizeof(path), "%.0f km", day.kilometres);
-  snprintf(text, sizeof(text), "Last %s  Max %s  No UTC %u", date, path, hfUndated(activityBand));
+  snprintf(text, sizeof(text), "Last %s  Max %s  No UTC %u", date, path, hfUndated(activityBand, activityMode));
   label(text, 9, 116, TH.text);
   uint32_t etmTime;
   const auto count = etmLastCount(etmTime);
@@ -874,12 +1372,66 @@ void drawActivity()
   if(etmTime || count) snprintf(text, sizeof(text), "ETM / separate scan: %u hits @ %s", count, date);
   else strlcpy(text, "ETM / no saved scan", sizeof(text));
   label(text, 9, 130, TH.text_muted);
-  label(hfActivityLimited() ? "Limited history | Hold+turn: band" : "Hold+turn: band  |  Zero means no decode", 9, 145, TH.text_muted);
+  label("* Partial window  |  Hold+turn: band/mode", 9, 145, TH.text_muted);
 }
 
 void drawSpaceWeather(const Reading &data)
 {
   char text[50], date[23], value[15];
+  const SpaceAlert *alerts[6];
+  const unsigned count = activeAlerts(alerts);
+  if(alertSelection >= count + 2) alertSelection = 1;
+  if(alertSelection == 1)
+  {
+    label("D-RAP  /  modeled D-region absorption", 9, 32, TH.menu_hdr);
+    if(space.drap.utc)
+    {
+      unsigned peak = 0;
+      for(const auto &row : space.drap.cells)
+        for(const auto cell : row) peak = std::max(peak, unsigned(cell));
+      snprintf(text, sizeof(text), "Global maximum %.1f MHz", peak / 10.0);
+      label(text, 9, 49, TH.text, FONT_SMALL);
+      if(hfLocation.valid())
+      {
+        snprintf(text, sizeof(text), "QTH 20 x 20 deg cell max %.1f MHz", space.drap.regional(hfLocation) / 10.0);
+        label(text, 9, 69, TH.text);
+      }
+      label("Estimated highest frequency with 1 dB loss", 9, 82, TH.text_muted);
+      stamp(date, sizeof(date), space.drap.utc, "%d %b %H:%MZ");
+      snprintf(text, sizeof(text), "Model %s  %s", date, age(space.drap.utc, 900));
+      label(text, 9, 96, TH.text);
+    }
+    else label("No cached D-RAP grid", 9, 55, TH.text_muted);
+    stamp(date, sizeof(date), space.alertsChecked, "%d %b %H:%MZ");
+    snprintf(text, sizeof(text), "NOAA alerts %u  |  Checked %s", count, date);
+    label(text, 9, 115, TH.text);
+    label("foF2: no ionosonde data", 9, 128, TH.text_muted);
+    label("Hold+turn: observations / D-RAP / alerts", 9, 139, TH.text_muted);
+    return;
+  }
+  if(alertSelection > 1)
+  {
+    const auto &alert = *alerts[alertSelection - 2];
+    const char *kinds[] = {"WATCH", "WARNING", "ALERT"};
+    snprintf(text, sizeof(text), "%s %s  #%u  [%u/%u]", kinds[unsigned(alert.kind)], alert.code,
+             alert.serial, alertSelection - 1, count);
+    label(text, 9, 33, TH.menu_hdr, FONT_SMALL);
+    label(alert.title, 9, 55, TH.text);
+    stamp(date, sizeof(date), alert.issue, "%d %b %H:%MZ");
+    snprintf(text, sizeof(text), "Issued %s", date);
+    label(text, 9, 73, TH.text);
+    stamp(date, sizeof(date), alert.starts, "%d %b %H:%MZ");
+    snprintf(text, sizeof(text), "From %s", date);
+    label(text, 9, 87, TH.text);
+    stamp(date, sizeof(date), alert.expires, "%d %b %H:%MZ");
+    snprintf(text, sizeof(text), "%s %s", alert.kind == AlertKind::Alert ? "Shown until" : "Expires", date);
+    label(text, 9, 101, TH.text);
+    stamp(date, sizeof(date), space.alertsChecked, "%d %b %H:%MZ");
+    snprintf(text, sizeof(text), "Feed %s  %s", date, age(space.alertsChecked, 3600));
+    label(text, 9, 117, TH.text_muted);
+    label("Hold+turn: observations / D-RAP / alerts", 9, 134, TH.text_muted);
+    return;
+  }
   const char *const names[] = {"Sunspot number", "Wind speed", "Bz GSM", "GOES X-ray class", "NOAA scales (obs.)"};
   const char *const units[] = {"", " km/s", " nT"};
   const char *const hints[] = {"Daily SWPC count", "Solar wind proton speed", "Negative Bz points south", "Reported X-ray class", "R radio / S radiation / G geomag"};
@@ -905,6 +1457,7 @@ void drawSpaceWeather(const Reading &data)
     label(text, 201, y, TH.text);
     label(hints[i], 9, y + 9, TH.text_muted);
   }
+  label("Hold+turn: D-RAP / alerts", 9, 139, TH.text_muted);
 }
 
 void drawHfHistory(const Reading &data)
@@ -993,7 +1546,7 @@ void drawConditions()
     }
     if(*messages[!weather]) label(messages[!weather], 181, 149, TH.text_warn);
   }
-  label(weather ? "Click: back   Hold: send location & refresh" :
+  label(weather ? "Click: back  Hold: send & refresh  Hold+turn: time" :
         conditionsBusy() ? "Turn: pages  Click: back  Hold: cancel" : "Turn: pages  Click: back  Hold: refresh",
         9, 160, TH.text);
 }

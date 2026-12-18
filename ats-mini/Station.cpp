@@ -73,6 +73,25 @@ static uint16_t piCode = 0x0000;
 static uint16_t dxPi = 0;
 static uint8_t dxPiGroups = 0;
 static uint32_t dxPiSeen = 0;
+static uint32_t analyzerSeen, analyzerAfSeen, analyzerCtSeen;
+static uint8_t analyzerPty, analyzerAf, analyzerAfLeft;
+static uint16_t analyzerBlocks, analyzerRejected;
+
+void rdsAnalysis(char *info, size_t capacity)
+{
+  const auto age = millis() - analyzerSeen;
+  if(currentMode != FM || !analyzerSeen || age >= 3500 || getRDSMode() == RDS_OFF)
+  {
+    snprintf(info, capacity, "RDS unavailable");
+    return;
+  }
+  char af[17] = "AF --";
+  if(analyzerAf && millis() - analyzerAfSeen < 30000)
+    snprintf(af, sizeof(af), "AF %u.%u", (875 + analyzerAf) / 10, (875 + analyzerAf) % 10);
+  snprintf(info, capacity, "PTY %u  %s  CT %s  bad %u/%u", analyzerPty, af,
+           analyzerCtSeen && millis() - analyzerCtSeen < 120000 ? "ok" : "--",
+           analyzerRejected, analyzerBlocks);
+}
 
 uint16_t getStableRdsPiCode()
 {
@@ -125,6 +144,9 @@ void clearStationInfo()
   piCode = dxPi = 0;
   dxPiGroups = 0;
   dxPiSeen = 0;
+  analyzerSeen = analyzerAfSeen = analyzerCtSeen = 0;
+  analyzerPty = analyzerAf = analyzerAfLeft = 0;
+  analyzerBlocks = analyzerRejected = 0;
 }
 
 static bool showStationName(const char *stationName, bool isLong = false)
@@ -251,6 +273,39 @@ bool checkRds()
     if(!count) break;
 
     const uint8_t *group = rx.getRdsRawGroup();
+    if(rx.getRdsSync())
+    {
+      if(analyzerBlocks >= 1024) analyzerBlocks = analyzerRejected = 0;
+      analyzerBlocks += 4;
+      for(unsigned block = 0; block < 4; ++block)
+        if(((group[8] >> (6 - 2 * block)) & 3) == 3) ++analyzerRejected;
+      if((group[8] & 0x30) != 0x30)
+      {
+        analyzerSeen = millis();
+        analyzerPty = rx.getRdsProgramTypeX();
+        if((group[2] & 0xf8) == 0 && (group[8] & 0x0c) != 0x0c)
+          for(unsigned i = 4; i <= 5; ++i)
+          {
+            const auto code = group[i];
+            if(code >= 224 && code <= 249)
+            {
+              analyzerAf = 0;
+              analyzerAfLeft = code - 224;
+            }
+            else if(analyzerAfLeft && code >= 1 && code <= 204)
+            {
+              --analyzerAfLeft;
+              analyzerAf = code;
+              analyzerAfSeen = millis();
+            }
+          }
+        if((group[2] & 0xf8) == 0x40)
+        {
+          uint32_t stamp;
+          if(rx.getRdsUTCEpoch(&stamp)) analyzerCtSeen = millis();
+        }
+      }
+    }
     // BLEA occupies bits 7-6. A value of three marks an uncorrectable block A.
     if(rx.getRdsSync() && (group[8] >> 6) != 3)
     {
