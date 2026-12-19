@@ -95,7 +95,8 @@ StreamHeaders::Content StreamHeaders::content(std::string_view url) const {
     if (equal(value, "audio/flac") || equal(value, "audio/x-flac") || equal(value, "application/flac"))
         return Content::Flac;
     if (equal(value, "audio/x-mpegurl") || equal(value, "audio/mpegurl") ||
-        equal(value, "application/x-mpegurl") || equal(value, "application/vnd.apple.mpegurl") ||
+        equal(value, "application/x-mpegurl") || equal(value, "application/mpegurl") ||
+        equal(value, "application/vnd.apple.mpegurl") || equal(value, "audio/vnd.apple.mpegurl") ||
         equal(value, "audio/x-scpls") || equal(value, "application/x-scpls")) return Content::Playlist;
     return Content::Unsupported;
 }

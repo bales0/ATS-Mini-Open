@@ -11,6 +11,8 @@ Tabulka uvádí prostředí PlatformIO. Při prvním přechodu na nové oddíly 
 
 Síťová úloha při aktualizaci rezervuje 12 288 B zásobníku. Společný buffer pro HTTP, dočasná čtení, URL počasí a čtečka D‑RAP používají přibližně 10,8 kB v PSRAM. Rámec těla úlohy v objektu ESP32‑S3 klesl z 3 072 B na 640 B před započtením volaných funkcí. Skutečné minimum při TLS a parsování čeká na měření na přijímači.
 
+Autonomní HF odhad přidává 4 048 B v PSRAM pro poslední sadu až 144 měření. Během stahování přibude druhá sada 4 048 B a přibližně 2,1 KiB pro čtení jednoho záznamu. Limit přenosu je 80 KiB. Parsuje se průběžně přes stávající 512B blok. Zásobník síťové úlohy zůstává stejný. Skutečné minimum interního heapu, rezerva zásobníku, latence a největší souvislý blok s aktivní Wi‑Fi jsou `NOT RUN`.
+
 ## Internetové rádio a stahování tras HF
 
 Pro AAC přibude po dobu dekódování 16 384 B v PSRAM na vstupní rámce a PCM. Další paměť alokuje dekodér Espressif. Jeho skutečný heap, minimum zásobníku a rychlost při 80 MHz jsou `NOT RUN`.

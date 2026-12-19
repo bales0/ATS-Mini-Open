@@ -1,4 +1,7 @@
 #include "DxIonosonde.h"
+#ifdef ARDUINO
+#include "Utils.h"
+#endif
 
 #include <cJSON.h>
 #include <cstdio>
@@ -20,6 +23,11 @@ uint32_t parseTime(const char *s)
   if(sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d", &input.tm_year, &input.tm_mon, &input.tm_mday,
             &input.tm_hour, &input.tm_min, &input.tm_sec) != 6 ||
      input.tm_year < 2000 || input.tm_year > 2100) return 0;
+#ifdef ARDUINO
+  uint32_t epoch;
+  return clockUTCDateTimeToEpoch(input.tm_year, input.tm_mon, input.tm_mday, input.tm_hour,
+                                 input.tm_min, input.tm_sec, &epoch) ? epoch : 0;
+#else
   input.tm_year -= 1900;
   --input.tm_mon;
   auto normalized = input;
@@ -32,6 +40,7 @@ uint32_t parseTime(const char *s)
     normalized.tm_year == input.tm_year && normalized.tm_mon == input.tm_mon &&
     normalized.tm_mday == input.tm_mday && normalized.tm_hour == input.tm_hour &&
     normalized.tm_min == input.tm_min && normalized.tm_sec == input.tm_sec ? uint32_t(epoch) : 0;
+#endif
 }
 
 double number(const cJSON *item, bool allowString = false)
@@ -60,7 +69,7 @@ bool IonosondeReader::readObject()
   const auto muf = number(cJSON_GetObjectItemCaseSensitive(doc.get(), "mufd"));
   if(!code || !*code || strlen(code) >= sizeof(Sounding::code) ||
      !(lat >= -90 && lat <= 90 && lon >= -180 && lon <= 360) ||
-     !utc || utc > now + 300 || (utc < now && now - utc > SoundingAge) ||
+     !utc || utc > now || now - utc > SoundingAge ||
      !(quality >= SoundingQuality && quality <= 100 && quality == int(quality)) ||
      !(fof2 >= 0.5 && fof2 <= 25 && muf > fof2 && muf <= 80)) return true;
   const auto location = Location{int32_t(lround(lat * 1e6)), int32_t(lround(std::remainder(lon, 360) * 1e6))};

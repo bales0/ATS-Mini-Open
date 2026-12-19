@@ -23,6 +23,8 @@
 #include <esp_crt_bundle.h>
 #include <esp_http_client.h>
 #include <esp_heap_caps.h>
+#include <esp_tls.h>
+#include <http_parser.h>
 #include <lwip/dns.h>
 #include <lwip/tcpip.h>
 #include <atomic>
@@ -91,8 +93,6 @@ HfPage hfPage = HfPage::Overview;
 unsigned activityBand = 4;
 unsigned activityMode;
 bool greylineZoom;
-uint32_t lastHfSuccessMs;
-bool gotHfThisBoot;
 uint32_t lastWeatherSuccessMs;
 bool gotWeatherThisBoot;
 constexpr const char *RoutePath = "/dx-routes.hfr";
@@ -109,16 +109,25 @@ constexpr const char *IonosondePath = "/dx-ion.bin";
 std::unique_ptr<IonosondeData, decltype(&heap_caps_free)> ionosphere(nullptr, heap_caps_free);
 std::unique_ptr<IonosondeData, decltype(&heap_caps_free)> ionDownload(nullptr, heap_caps_free);
 bool ionLoaded{}, ionAttempt{}, ionChanged{};
-uint32_t ionNext{}, ionRetry{}, noaaNext{}, noaaRetry{};
+uint32_t ionNext{}, ionRetry{}, ionNewest{}, noaaNext{}, noaaRetry{};
 const char *ionMessage = "Waiting for data";
 unsigned propagationRoute{};
 PropagationEstimate propagation;
 uint32_t propagationMinute = UINT32_MAX;
+uint32_t hfLocationCheck, hfAutoCheck;
+bool hfOnline;
 
 IonosondeData *allocateIonosonde()
 {
   auto *memory = heap_caps_calloc(1, sizeof(IonosondeData), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
   return memory ? new(memory) IonosondeData{} : nullptr;
+}
+
+uint32_t newestSounding(const IonosondeData &data)
+{
+  uint32_t newest = 0;
+  for(unsigned i = 0; i < data.count; ++i) newest = std::max(newest, data.stations[i].utc);
+  return newest;
 }
 
 void loadIonosonde()
@@ -133,11 +142,15 @@ void loadIonosonde()
                     sizeof(IonosondeData);
   const auto expected = ionosphere->checksum;
   ionosphere->checksum = 0;
-  if(!read || ionosphere->version != IonosondeData{}.version || !ionosphere->fetched ||
+  if(!read || ionosphere->version != IonosondeVersion || !ionosphere->fetched ||
      !ionosphere->count || ionosphere->count > SoundingLimit ||
      expected != crc32(0, reinterpret_cast<const uint8_t *>(ionosphere.get()), sizeof(IonosondeData)))
     ionosphere.reset();
-  else ionMessage = "Cached";
+  else
+  {
+    ionNewest = newestSounding(*ionosphere);
+    ionMessage = "Cached";
+  }
 }
 
 bool validRouteUrl(const char *url)
@@ -701,8 +714,132 @@ uint32_t retryDelay(const char *header)
   const auto suffix = strptime(header, "%a, %d %b %Y %H:%M:%S GMT", &utc);
   const auto now = time(nullptr);
   if(!suffix || *suffix) return 0;
-  const auto epoch = timegm(&utc);
+  uint32_t epoch;
+  if(!clockUTCDateTimeToEpoch(utc.tm_year + 1900, utc.tm_mon + 1, utc.tm_mday, utc.tm_hour,
+                              utc.tm_min, utc.tm_sec, &epoch)) return 0;
   return epoch > now ? std::min<time_t>(epoch - now, 86400) * 1000 : 0;
+}
+
+struct ConditionsResponse {
+  void *writer;
+  bool (*write)(void *, const char *, size_t);
+  size_t limit, used{};
+  uint32_t retry{};
+  char field[32]{}, value[64]{};
+  unsigned fieldLen{}, valueLen{};
+  bool readingValue{}, headers{}, complete{}, encoded{};
+
+  void finishHeader()
+  {
+    if(fieldLen >= sizeof(field)) return;
+    field[fieldLen] = 0;
+    if(!strcasecmp(field, "Content-Encoding") &&
+       (valueLen >= sizeof(value) || strcasecmp(value, "identity"))) encoded = true;
+    if(valueLen < sizeof(value) && !strcasecmp(field, "Retry-After")) retry = retryDelay(value);
+  }
+};
+
+bool fetchBounded(const char *host, const char *path, uint32_t started, char (&chunk)[512],
+                  ConditionsResponse &response, uint32_t *retry)
+{
+  char address[16];
+  if(!resolveConditions(host, started, address)) return false;
+  const auto remaining = conditionsRemaining(started);
+  if(!remaining) return false;
+  const uint32_t transferStart = millis();
+  const auto active = [&] { return conditionsRemaining(started) && millis() - transferStart < 4000; };
+  esp_tls_cfg_t config{};
+  config.non_block = true;
+  config.timeout_ms = std::min<uint32_t>(4000, remaining);
+  config.common_name = host;
+  config.crt_bundle_attach = esp_crt_bundle_attach;
+  const std::unique_ptr<esp_tls_t, decltype(&esp_tls_conn_destroy)> tls(esp_tls_init(), esp_tls_conn_destroy);
+  if(!tls) return false;
+  int connected = 0;
+  while(active() && (connected = esp_tls_conn_new_async(address, strlen(address), 443, &config, tls.get())) == 0)
+    vTaskDelay(pdMS_TO_TICKS(20));
+  if(connected != 1 || !active()) return false;
+  const int length = snprintf(chunk, sizeof(chunk),
+    "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: ATS-Mini-Open\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n", path, host);
+  if(length <= 0 || size_t(length) >= sizeof(chunk)) return false;
+  int sent = 0;
+  while(sent < length && active())
+  {
+    const auto count = esp_tls_conn_write(tls.get(), chunk + sent, length - sent);
+    if(count > 0) sent += count;
+    else if(count == ESP_TLS_ERR_SSL_WANT_READ || count == ESP_TLS_ERR_SSL_WANT_WRITE)
+      vTaskDelay(pdMS_TO_TICKS(20));
+    else return false;
+  }
+  if(sent != length) return false;
+  http_parser parser{};
+  http_parser_init(&parser, HTTP_RESPONSE);
+  parser.data = &response;
+  static const http_parser_settings settings = [] {
+    http_parser_settings result{};
+    result.on_header_field = [](http_parser *p, const char *bytes, size_t count) {
+      auto &r = *static_cast<ConditionsResponse *>(p->data);
+      if(r.headers) return 0;
+      if(r.readingValue)
+      {
+        r.finishHeader();
+        r.fieldLen = r.valueLen = 0;
+        r.value[0] = 0;
+        r.readingValue = false;
+      }
+      if(r.fieldLen + count < sizeof(r.field)) memcpy(r.field + r.fieldLen, bytes, count);
+      r.fieldLen += count;
+      return 0;
+    };
+    result.on_header_value = [](http_parser *p, const char *bytes, size_t count) {
+      auto &r = *static_cast<ConditionsResponse *>(p->data);
+      if(r.headers) return 0;
+      r.readingValue = true;
+      if(r.valueLen + count < sizeof(r.value))
+      {
+        memcpy(r.value + r.valueLen, bytes, count);
+        r.value[r.valueLen + count] = 0;
+      }
+      r.valueLen += count;
+      return 0;
+    };
+    result.on_headers_complete = [](http_parser *p) {
+      auto &r = *static_cast<ConditionsResponse *>(p->data);
+      r.finishHeader();
+      r.headers = true;
+      return p->status_code == 200 && !r.encoded &&
+             (p->content_length == UINT64_MAX || p->content_length <= r.limit) ? 0 : -1;
+    };
+    result.on_body = [](http_parser *p, const char *bytes, size_t count) {
+      auto &r = *static_cast<ConditionsResponse *>(p->data);
+      if(cancel || count > r.limit - r.used || !r.write(r.writer, bytes, count)) return -1;
+      r.used += count;
+      return 0;
+    };
+    result.on_message_complete = [](http_parser *p) {
+      static_cast<ConditionsResponse *>(p->data)->complete = true;
+      return 0;
+    };
+    return result;
+  }();
+  size_t headerBudget = 8192;
+  while(active() && !response.complete)
+  {
+    const auto count = esp_tls_conn_read(tls.get(), chunk, sizeof(chunk));
+    if(count == ESP_TLS_ERR_SSL_WANT_READ || count == ESP_TLS_ERR_SSL_WANT_WRITE)
+    {
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    if(count < 0 || (!response.headers && size_t(count) > headerBudget)) break;
+    if(!response.headers) headerBudget -= count;
+    const auto parsed = http_parser_execute(&parser, &settings, chunk, count);
+    if(HTTP_PARSER_ERRNO(&parser) != HPE_OK || parsed != size_t(count)) break;
+    if(!count) break;
+  }
+  if(retry && (parser.status_code == 429 || parser.status_code == 503)) *retry = std::max(*retry, response.retry);
+  return active() && HTTP_PARSER_ERRNO(&parser) == HPE_OK && response.complete && response.used &&
+         parser.status_code == 200;
 }
 
 template<typename Write> bool fetchBody(const char *url, uint32_t started, size_t limit,
@@ -715,21 +852,17 @@ template<typename Write> bool fetchBody(const char *url, uint32_t started, size_
   if(path)
     for(const char *known : {noaa, kc2g})
       if(size_t(path - (url + 8)) == strlen(known) && !strncmp(url + 8, known, strlen(known))) host = known;
-  char address[16];
-  if(host && !resolveConditions(host, started, address)) return false;
-  if(!conditionsRemaining(started)) return false;
-  esp_http_client_config_t config{};
   if(host)
   {
-    config.host = address;
-    config.path = path;
-    config.transport_type = HTTP_TRANSPORT_OVER_SSL;
-    config.port = 443;
-    config.common_name = host;
+    ConditionsResponse response{&write, [](void *context, const char *data, size_t size) {
+      return (*static_cast<Write *>(context))(data, size);
+    }, limit};
+    return fetchBounded(host, path, started, chunk, response, retry);
   }
-  else config.url = url;
+  esp_http_client_config_t config{};
+  config.url = url;
   config.crt_bundle_attach = esp_crt_bundle_attach;
-  config.timeout_ms = std::min(3000u, conditionsRemaining(started));
+  config.timeout_ms = std::min<uint32_t>(3000, conditionsRemaining(started));
   if(!config.timeout_ms) return false;
   config.disable_auto_redirect = true;
   uint32_t retryAfter = 0;
@@ -741,13 +874,12 @@ template<typename Write> bool fetchBody(const char *url, uint32_t started, size_
   };
   const auto client = esp_http_client_init(&config);
   if(!client) return false;
-  if(host) esp_http_client_set_header(client, "Host", host);
   esp_http_client_set_header(client, "Accept-Encoding", "identity");
   size_t used = 0;
   bool complete = false;
   auto setReadTimeout = [&] {
     const auto remaining = conditionsRemaining(started);
-    return remaining && esp_http_client_set_timeout_ms(client, std::min(3000u, remaining)) == ESP_OK;
+    return remaining && esp_http_client_set_timeout_ms(client, std::min<uint32_t>(3000, remaining)) == ESP_OK;
   };
   if(esp_http_client_open(client, 0) == ESP_OK && setReadTimeout())
   {
@@ -1032,6 +1164,9 @@ void openConditions(bool wx)
   if(!wx)
   {
     hfLocation = home();
+    hfLocationCheck = millis();
+    hfAutoCheck = hfLocationCheck - 1000;
+    hfOnline = WiFi.status() == WL_CONNECTED;
     hfPage = HfPage::Overview;
     hfEntryUpdate = true;
     propagationMinute = UINT32_MAX;
@@ -1139,7 +1274,9 @@ static void startConditions(Location permitted = {}, bool automatic = false)
     const auto utc = time(nullptr);
     auto expired = [&](uint32_t fetched) { return !fetched || utc < fetched || utc - fetched >= period; };
     hfNoaaAttempt = requestReady(now, noaaNext) && (!automatic || expired(current[kind].fetched));
-    ionAttempt = requestReady(now, ionNext) && (!automatic || !ionosphere || expired(ionosphere->fetched));
+    const bool oldSoundings = !ionNewest || utc < ionNewest || utc - ionNewest >= SoundingAge;
+    ionAttempt = requestReady(now, ionNext) &&
+      (!automatic || !ionosphere || expired(ionosphere->fetched) || oldSoundings);
     if(!hfNoaaAttempt && !ionAttempt)
     {
       if(!automatic) message = "Wait before retry";
@@ -1194,12 +1331,22 @@ bool conditionsTick(bool visible)
     lastMinute = minute;
     if(visible && !weather)
     {
-      const auto position = home();
-      if(!sameLocation(hfLocation, position))
+      const auto online = WiFi.status() == WL_CONNECTED;
+      if(hfOnline != online)
       {
-        hfLocation = position;
-        propagationMinute = UINT32_MAX;
+        hfOnline = online;
         redraw = true;
+      }
+      if(millis() - hfLocationCheck >= 1000)
+      {
+        hfLocationCheck = millis();
+        const auto position = home();
+        if(!sameLocation(hfLocation, position))
+        {
+          hfLocation = position;
+          propagationMinute = UINT32_MAX;
+          redraw = true;
+        }
       }
       if(hfPage == HfPage::Overview && clockAvailable() && !receiverBusy() &&
          propagationMinute != uint32_t(minute))
@@ -1224,31 +1371,33 @@ bool conditionsTick(bool visible)
       return redraw;
     if(!weather)
     {
-      if((hfEntryUpdate || hfAuto.load()) && requestReady(millis(), nextRequest[1]))
+      const uint32_t now = millis();
+      if((hfEntryUpdate || hfAuto.load()) && now - hfAutoCheck >= 1000 && requestReady(now, nextRequest[1]))
       {
+        hfAutoCheck = now;
         startConditions({}, true);
         return conditionsBusy() || redraw;
       }
       return redraw;
     }
-    const auto permission = weather ? weatherPermission() : WeatherPermission{};
-    if(weather && !sameLocation(permission.location, home())) return redraw;
-    const uint32_t interval = (weather ? permission.minutes : hfAuto.load()) * 60000u;
+    const auto permission = weatherPermission();
+    if(!sameLocation(permission.location, home())) return redraw;
+    const uint32_t interval = permission.minutes * 60000u;
     if(!interval) return redraw;
-    const unsigned kind = !weather;
     const uint32_t now = millis();
-    const auto &cached = current[kind];
+    const auto &cached = current[0];
     const auto age = time(nullptr) - cached.fetched;
-    const bool same = !weather || sameLocation(roundedWeather(permission.location), {cached.latitude, cached.longitude});
-    if((nextRequest[kind] && int32_t(now - nextRequest[kind]) < 0) ||
-       (same && (weather ? gotWeatherThisBoot : gotHfThisBoot) &&
-        now - (weather ? lastWeatherSuccessMs : lastHfSuccessMs) < interval) ||
+    const bool same = sameLocation(roundedWeather(permission.location), {cached.latitude, cached.longitude});
+    if(!requestReady(now, nextRequest[0]) ||
+       (same && gotWeatherThisBoot && now - lastWeatherSuccessMs < interval) ||
        (same && cached.fetched && age >= 0 && age < interval / 1000)) return redraw;
     startConditions(permission.location);
     return true;
   }
   const auto kind = download.kind;
   auto &message = messages[kind];
+  const auto pendingIonAge = ionChanged ? newestSounding(*ionDownload) : 0;
+  if(pendingIonAge < ionNewest) ionChanged = false;
   if(state == 2 && !cancel)
   {
 #ifdef ATS_LOCAL_FM_LAB
@@ -1257,11 +1406,7 @@ bool conditionsTick(bool visible)
 #endif
     if(receiverBusy()) return false;
     if(kind == 1 && hfChanged)
-    {
       mergeHf(download, current[kind]);
-      gotHfThisBoot = true;
-      lastHfSuccessMs = millis();
-    }
     else if(!kind)
     {
       gotWeatherThisBoot = true;
@@ -1296,6 +1441,8 @@ bool conditionsTick(bool visible)
     {
       save(*ionDownload, "/dx-ion.tmp", IonosondePath);
       ionosphere.swap(ionDownload);
+      ionNewest = pendingIonAge;
+      ionLoaded = true;
       propagationMinute = UINT32_MAX;
     }
     if(kind && hfNoaaAttempt && routeSource[0])
@@ -1315,11 +1462,11 @@ bool conditionsTick(bool visible)
   ionDownload.reset();
   if(kind)
   {
-    if(hfNoaaAttempt) noaaNext = millis() + std::max(noaaRetry, hfChanged && !cancel ? 30000u : 300000u);
+    if(hfNoaaAttempt) noaaNext = millis() + std::max<uint32_t>(noaaRetry, hfChanged && !cancel ? 30000 : 300000);
     if(ionAttempt)
     {
       const bool updated = ionChanged && !cancel;
-      ionNext = millis() + std::max(ionRetry, updated ? 900000u : 300000u);
+      ionNext = millis() + std::max<uint32_t>(ionRetry, updated ? 900000 : 300000);
       if(state != 4 && !cancel) ionMessage = updated ? "Current" : ionRetry ? "Rate limited" : "Source unavailable";
     }
     hfEntryUpdate = false;
@@ -1540,7 +1687,7 @@ void drawOverview(const Reading &data)
   {
     const char *reason = !utc ? "UTC unavailable" : !hfLocation.valid() ? "Set QTH" :
       conditionsBusy() && ionAttempt ? "Loading" : !ionosphere && WiFi.status() != WL_CONNECTED ? "No Wi-Fi" :
-      !ionosphere ? ionMessage : now < ionosphere->fetched || now - ionosphere->fetched >= SoundingAge ?
+      !ionosphere ? ionMessage : !ionNewest || now < ionNewest || now - ionNewest >= SoundingAge ?
       "Stale cache" : !valid || !propagation.hops ? "Path unavailable" :
       propagation.covered == 0 ? "No path coverage" : "Partial coverage";
     snprintf(text, sizeof(text), "KC2G: %s", reason);
@@ -1561,10 +1708,13 @@ void drawOverview(const Reading &data)
   if(nvis) snprintf(text, sizeof(text), "NVIS foF2 %.1f MHz / Hold+turn: route", propagation.localFof2);
   else snprintf(text, sizeof(text), "NVIS unavailable / Hold+turn: route");
   label(text, 9, 128, TH.text_muted);
-  char grid[9]{};
-  if(hfLocation.valid()) gridFromLocation(hfLocation, grid);
+  char fetched[15];
+  stamp(fetched, sizeof(fetched), ionosphere ? ionosphere->fetched : 0, "%H:%MZ");
   stamp(date, sizeof(date), now, "%H:%MZ");
-  snprintf(text, sizeof(text), "%s %s / KC2G-GIRO / Estimate", grid, date);
+  if(hfLocation.valid())
+    snprintf(text, sizeof(text), "%.2f %.2f / %s / KC2G fetch %s",
+             hfLocation.latitude / 1e6, hfLocation.longitude / 1e6, date, fetched);
+  else snprintf(text, sizeof(text), "%s / KC2G fetch %s", date, fetched);
   label(text, 9, 138, TH.text_muted);
 }
 
@@ -1818,7 +1968,9 @@ void drawConditions()
   const char *const titles[] = {"HF Overview", "Greyline", "Solar History", "Band Activity", "Space Weather", "Imported P.533"};
   char text[55];
   label(weather ? "Weather" : titles[int(hfPage)], 9, 4, TH.menu_hdr, FONT_SMALL);
-  label(weather ? "Open-Meteo" : hfPage == HfPage::Activity ? "Local reception" : "NOAA SWPC", 210, 8, TH.text_muted);
+  label(weather ? "Open-Meteo" : hfPage == HfPage::Activity ? "Local reception" :
+        hfPage == HfPage::Overview ? "MUF estimate" : hfPage == HfPage::Imported ? "Local HFR" : "NOAA SWPC",
+        210, 8, TH.text_muted);
   spr.drawFastHLine(8, 24, 304, TH.menu_border);
   if(weather)
   {

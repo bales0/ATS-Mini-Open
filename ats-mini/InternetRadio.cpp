@@ -35,6 +35,7 @@ using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
+                   HlsInit, HlsEncrypted, HlsFormat,
                    LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
                    LabTunerError, LabFlashBusy };
 
@@ -279,6 +280,9 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   if(error == EspStream::Error::Certificate) return State::Certificate;
   if(error == EspStream::Error::Tls) return State::Tls;
   if(error == EspStream::Error::Content) return State::Unsupported;
+  if(error == EspStream::Error::HlsInit) return State::HlsInit;
+  if(error == EspStream::Error::HlsEncrypted) return State::HlsEncrypted;
+  if(error == EspStream::Error::HlsFormat) return State::HlsFormat;
   if(error == EspStream::Error::Playlist || error == EspStream::Error::InvalidUrl ||
      error == EspStream::Error::Headers) return State::Format;
   if(error == EspStream::Error::Status)
@@ -962,6 +966,9 @@ const char* description(bool czech)
     case State::Tls: return czech ? "Chyba navazani TLS" : "TLS handshake failed";
     case State::HttpStatus: return czech ? "Chyba odpovedi" : "HTTP response error";
     case State::Unsupported: return czech ? "Format nepodporovan" : "Unsupported stream format";
+    case State::HlsInit: return czech ? "HLS: fMP4 / init segment" : "HLS: unsupported init segment";
+    case State::HlsEncrypted: return czech ? "Sifrovane HLS" : "Encrypted HLS";
+    case State::HlsFormat: return czech ? "Nepodporovana varianta HLS" : "Unsupported HLS variant";
     case State::Format: return czech ? "Neplatny stream / seznam" : "Invalid stream or playlist";
     case State::LabChannel: return czech ? "Neplatny kanal LAB" : "Invalid LAB channel";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";

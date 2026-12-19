@@ -6,6 +6,7 @@ namespace dx {
 constexpr unsigned SoundingLimit = 144;
 constexpr uint32_t SoundingAge = 3600;
 constexpr unsigned SoundingQuality = 70;
+constexpr uint32_t IonosondeVersion = 0x494f4e31;
 
 struct Sounding {
   Location location;
@@ -16,7 +17,7 @@ struct Sounding {
 };
 
 struct IonosondeData {
-  uint32_t version = 0x494f4e31, fetched{}, count{}, checksum{};
+  uint32_t version = IonosondeVersion, fetched{}, count{}, checksum{};
   Sounding stations[SoundingLimit]{};
 };
 

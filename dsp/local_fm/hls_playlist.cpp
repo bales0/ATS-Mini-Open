@@ -51,7 +51,8 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
     if (body.empty() || body.size() > bodyLimit || body.find('\0') != std::string_view::npos) return Result::Invalid;
     bool first = true, segment = false, master = false, variantNext = false;
     std::uint32_t nextBandwidth = 0, bestBandwidth = UINT32_MAX;
-    std::string_view audio;
+    const auto playlist = body;
+    std::string_view nextAudioGroup, audioGroup;
     while (!body.empty()) {
         const auto newline = body.find('\n');
         const auto line = trimLine(body.substr(0, newline));
@@ -65,6 +66,7 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
                 if (nextBandwidth && nextBandwidth < bestBandwidth) {
                     bestBandwidth = nextBandwidth;
                     variant = line;
+                    audioGroup = nextAudioGroup;
                 }
                 variantNext = false;
             } else {
@@ -80,21 +82,21 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
             master = variantNext = true;
             const auto attrs = line.substr(18);
             const auto codecs = attribute(attrs, "CODECS");
+            nextAudioGroup = attribute(attrs, "AUDIO");
             nextBandwidth = 0;
             if ((codecs.empty() || codecs.find("mp4a.40.") != std::string_view::npos) &&
                 !number(attribute(attrs, "BANDWIDTH"), nextBandwidth))
                 nextBandwidth = 0;
-        } else if (starts(line, "#EXT-X-MEDIA:")) {
-            const auto attrs = line.substr(13);
-            if (audio.empty() && attribute(attrs, "TYPE") == "AUDIO") audio = attribute(attrs, "URI");
         } else if (starts(line, "#EXT-X-TARGETDURATION:")) {
             if (!number(line.substr(22), targetSeconds) || !targetSeconds || targetSeconds > 20)
                 return Result::Unsupported;
         } else if (starts(line, "#EXT-X-MEDIA-SEQUENCE:")) {
             if (!number(line.substr(22), sequence)) return Result::Invalid;
         } else if (starts(line, "#EXT-X-KEY:") || starts(line, "#EXT-X-SESSION-KEY:")) {
-            if (attribute(line.substr(line.find(':') + 1), "METHOD") != "NONE") return Result::Unsupported;
-        } else if (starts(line, "#EXT-X-MAP:") || starts(line, "#EXT-X-BYTERANGE:") ||
+            if (attribute(line.substr(line.find(':') + 1), "METHOD") != "NONE") return Result::Encrypted;
+        } else if (starts(line, "#EXT-X-MAP:")) {
+            return Result::InitSegment;
+        } else if (starts(line, "#EXT-X-BYTERANGE:") ||
                    starts(line, "#EXT-X-SKIP:") || line == "#EXT-X-GAP" || line == "#EXT-X-DISCONTINUITY") {
             return Result::Unsupported;
         } else if (line == "#EXT-X-ENDLIST") {
@@ -103,8 +105,30 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
     }
     if (first || segment || variantNext || (master && count)) return Result::Invalid;
     if (master) {
-        if (!audio.empty()) variant = audio;
-        return variant.empty() ? Result::Unsupported : Result::Master;
+        if (variant.empty()) return Result::Unsupported;
+        if (!audioGroup.empty()) {
+            std::string_view audio;
+            unsigned priority = 0;
+            body = playlist;
+            while (!body.empty()) {
+                const auto newline = body.find('\n');
+                const auto line = trimLine(body.substr(0, newline));
+                body = newline == std::string_view::npos ? std::string_view{} : body.substr(newline + 1);
+                if (!starts(line, "#EXT-X-MEDIA:")) continue;
+                const auto attrs = line.substr(13);
+                if (attribute(attrs, "TYPE") != "AUDIO" || attribute(attrs, "GROUP-ID") != audioGroup) continue;
+                const auto uri = attribute(attrs, "URI");
+                const unsigned rank = attribute(attrs, "DEFAULT") == "YES" ? 3 :
+                                      attribute(attrs, "AUTOSELECT") == "YES" ? 2 : 1;
+                // A rendition without a URI is carried inside the selected variant.
+                if (rank > priority) {
+                    audio = uri;
+                    priority = rank;
+                }
+            }
+            if (!audio.empty()) variant = audio;
+        }
+        return Result::Master;
     }
     return count && targetSeconds && count <= UINT32_MAX - sequence ? Result::Media : Result::Invalid;
 }

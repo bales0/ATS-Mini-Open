@@ -23,14 +23,14 @@ HEADERS = \
 	Common.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
 	Utils.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
-	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxEurope.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
+	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxEurope.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxIonosonde.h DxPropagation.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
 	$(wildcard Page*.h)
 
 SRC = \
 	Parser.cpp ParserAdhoc.cpp ParserKenwood.cpp ParserFmDx.cpp \
 	Main.cpp Utils.cpp Rotary.cpp Button.cpp Draw.cpp Menu.cpp Memories.cpp \
 	Station.cpp Battery.cpp Storage.cpp Themes.cpp Remote.cpp RemoteAdhoc.cpp RemoteKenwood.cpp RemoteFmDx.cpp Screenshot.cpp UsbMode.cpp \
-	Network.cpp Web.cpp DxStations.cpp DxConditions.cpp DxHfActivity.cpp DxLog.cpp DxDatabaseUpdate.cpp Patches.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
+	Network.cpp Web.cpp DxStations.cpp DxConditions.cpp DxIonosonde.cpp DxPropagation.cpp DxHfActivity.cpp DxLog.cpp DxDatabaseUpdate.cpp Patches.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
 	BlePeripheral.cpp BleUartPeripheral.cpp \
 	BleCentral.cpp BleHidCentral.cpp \
 	Layout-Default.cpp Layout-SMeter.cpp Digital.cpp DigitalEngine.cpp InternetRadio.cpp LocalFmOutput.cpp

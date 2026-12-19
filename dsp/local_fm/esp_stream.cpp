@@ -145,7 +145,7 @@ EspStream::Error EspStream::open(std::string_view url) {
     if (!validStreamUrl(url)) return Error::InvalidUrl;
     StreamUrl next{};
     std::copy(url.begin(), url.end(), next.begin());
-    for (unsigned hop = 0; hop < 2; ++hop) {
+    for (unsigned hop = 0; hop < 3; ++hop) {
         const auto error = openResource(next, true);
         if (error != Error::None) return error;
         const auto kind = content();
@@ -154,11 +154,11 @@ EspStream::Error EspStream::open(std::string_view url) {
             || kind == Content::Aac || kind == Content::Ogg || kind == Content::Flac
 #endif
         ) return Error::None;
-        if (kind != Content::Playlist || hop) return Error::Content;
+        if (kind != Content::Playlist) return Error::Content;
         const auto playlist = readPlaylist(next);
         if (playlist != Error::None || hls_) return playlist;
     }
-    return Error::Status;
+    return Error::Playlist;
 }
 
 EspStream::Read EspStream::read(std::uint8_t* data, std::size_t capacity, std::size_t& size) {
@@ -246,7 +246,9 @@ EspStream::Error EspStream::loadPlaylist() {
                     return Error::None;
                 }
                 const auto parsed = hls.playlist.parse(content);
-                if (parsed == HlsPlaylist::Result::Unsupported) return Error::Content;
+                if (parsed == HlsPlaylist::Result::InitSegment) return Error::HlsInit;
+                if (parsed == HlsPlaylist::Result::Encrypted) return Error::HlsEncrypted;
+                if (parsed == HlsPlaylist::Result::Unsupported) return Error::HlsFormat;
                 if (parsed == HlsPlaylist::Result::Invalid ||
                     (hls.kind != Content::Unsupported && parsed != HlsPlaylist::Result::Media)) return Error::Playlist;
                 hls.playlistUrl = url_;
@@ -306,7 +308,7 @@ EspStream::Error EspStream::openSegment() {
         !resolveStreamUrl(hls.playlistUrl.data(), hls.playlist.segments[index], url)) return Error::InvalidUrl;
     const auto response = openResource(url, false);
     if (response != Error::None) return response;
-    if (headers_.hasInterval) return Error::Content;
+    if (headers_.hasInterval) return Error::HlsFormat;
     const auto deadline = esp_timer_get_time() + openTimeoutUs;
     auto& prefix = hls.prefix;
     auto readPrefix = [&] { return readExact(prefix.data(), prefix.size(), deadline); };
@@ -315,11 +317,11 @@ EspStream::Error EspStream::openSegment() {
     hls.segmentBytes = prefix.size();
     if (prefix[0] == 'I' && prefix[1] == 'D' && prefix[2] == '3') {
         if ((prefix[3] != 3 && prefix[3] != 4) || (prefix[6] | prefix[7] | prefix[8] | prefix[9]) >= 128)
-            return Error::Content;
+            return Error::HlsFormat;
         std::size_t tag = (std::size_t(prefix[6]) << 21) | (std::size_t(prefix[7]) << 14) |
                           (std::size_t(prefix[8]) << 7) | prefix[9];
         if (prefix[3] == 4 && (prefix[5] & 16)) tag += 10;
-        if (tag > 65536) return Error::Content;
+        if (tag > 65536) return Error::HlsFormat;
         hls.segmentBytes += tag + prefix.size();
         std::uint8_t skip[512];
         while (tag) {
@@ -331,7 +333,7 @@ EspStream::Error EspStream::openSegment() {
     }
     const auto kind = prefix[0] == 0x47 ? Content::Ts :
                       prefix[0] == 0xff && (prefix[1] & 0xf6) == 0xf0 ? Content::Aac : Content::Unsupported;
-    if (kind == Content::Unsupported || (hls.kind != Content::Unsupported && hls.kind != kind)) return Error::Content;
+    if (kind == Content::Unsupported || (hls.kind != Content::Unsupported && hls.kind != kind)) return Error::HlsFormat;
     hls.kind = kind;
     hls.prefixOffset = 0;
     return Error::None;

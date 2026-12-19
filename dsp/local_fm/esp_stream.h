@@ -25,7 +25,8 @@ private:
 // Keep the HTTP handle on the worker. Stop can signal its connected socket.
 class EspStream {
 public:
-    enum class Error { None, InvalidUrl, OutOfMemory, Canceled, Connection, Certificate, Tls, Headers, Status, Content, Playlist };
+    enum class Error { None, InvalidUrl, OutOfMemory, Canceled, Connection, Certificate, Tls, Headers, Status,
+                       Content, Playlist, HlsInit, HlsEncrypted, HlsFormat };
     enum class Read { Data, Waiting, End, Failed, Canceled };
 
     explicit EspStream(EspStreamStop& cancel) : cancel_(cancel) {}

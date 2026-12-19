@@ -7,3 +7,4 @@ Added two ETM+ profiles, scheduled Band Watch with digital receive slots, and re
 Weather shows seven days, humidity, dew point, and local or UTC chart times. HF Conditions shows NOAA absorption and alerts and can read locally imported ITU-R P.533 route predictions.
 HF Conditions can download a prepared route prediction file from a saved HTTPS address.
 Improved the stability of HF Conditions refresh over HTTPS.
+HF Conditions refreshes automatically and estimates current band conditions for nearby and distant paths where recent ionosonde measurements are available.
