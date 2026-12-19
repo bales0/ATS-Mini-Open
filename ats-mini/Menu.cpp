@@ -197,6 +197,7 @@ static const char *menu[] =
 #endif
 #ifdef ATS_LOCAL_FM_LAB
 #define MENU_LOCAL_FM_LAB  26
+#define MENU_LOCAL_FM_DEV  27
 #endif
 
 
@@ -235,6 +236,7 @@ static const char *settings[] =
 #endif
 #ifdef ATS_LOCAL_FM_LAB
   "Local FM LAB",
+  "Local FM dev",
 #endif
   "ETM",
   "Weather",
@@ -1707,6 +1709,7 @@ static void clickSettings(int cmd, bool shortPress)
       internetLabItem = LabTone;
       currentCmd = CMD_LOCAL_FM_LAB;
       break;
+    case MENU_LOCAL_FM_DEV: currentCmd = CMD_LOCAL_FM_DEV; break;
 #endif
     case MENU_STATION_INFO:
       dx::openInfo();
@@ -1757,6 +1760,11 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
         internetLabAttempted = false;
         internetRadioDisarm();
       }
+      break;
+    case CMD_LOCAL_FM_DEV:
+      if(internetRadio::setLocalFmDeviationKhz(wrap_range(
+        (internetRadio::localFmDeviationKhz() - 25) / 10, scrollDirection * (enc % 3), 0, 2) * 10 + 25))
+        prefsRequestSave(SAVE_SETTINGS);
       break;
 #endif
 #ifdef ATS_ADC1_MOD
@@ -1857,6 +1865,7 @@ bool clickHandler(uint16_t cmd, bool shortPress)
       if(internetRadio::busy()) internetRadio::stop();
       else currentCmd = CMD_SETTINGS;
       break;
+    case CMD_LOCAL_FM_DEV: currentCmd = CMD_SETTINGS; break;
 #endif
     case CMD_MEMORY:   clickMemory(memoryIdx, shortPress);break;
     case CMD_BLEMODE:  clickBleMode(bleModeMenuIdx, shortPress);break;
@@ -2116,6 +2125,16 @@ void drawInternetRadioScreen()
     playing ? (czech ? "Klik: stop  Stisk+otoc: hlasitost" : "Click: stop  Hold+turn: volume") :
     (czech ? "Otoc: stanice  Klik: hrat  Podrz: zpet" : "Turn: station  Click: play  Hold: back");
   draw(help, 151, FONT_DEFAULT, TH.text_muted);
+}
+
+static void drawLocalFmDeviation(int x, int y)
+{
+  const bool czech = digitalCzech();
+  drawCommon(czech ? "Zdvih FM" : "FM deviation", x, y);
+  char line[22];
+  snprintf(line, sizeof(line), "+/-%u kHz", internetRadio::localFmDeviationKhz());
+  drawMenuText(line, x + MENU_WIDTH / 2, y + 42, FONT_SMALL);
+  drawMenuText(czech ? "Otoc: zmenit" : "Turn: adjust", x + MENU_WIDTH / 2, y + 78, FONT_DEFAULT);
 }
 
 static void drawLocalFmLab(int x, int y)
@@ -2815,6 +2834,7 @@ void drawSideBar(uint16_t cmd, int x, int y)
 #endif
 #ifdef ATS_LOCAL_FM_LAB
     case CMD_LOCAL_FM_LAB: drawLocalFmLab(x, y); break;
+    case CMD_LOCAL_FM_DEV: drawLocalFmDeviation(x, y); break;
 #endif
     case CMD_MODE:       drawMode(x, y);       break;
     case CMD_STEP:       drawStep(x, y);       break;

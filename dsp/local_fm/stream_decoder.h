@@ -1,8 +1,11 @@
 #pragma once
 
 #include "icy_stream.h"
+#include "aac_stream.h"
+#include "container_stream.h"
 #include "mp3_stream.h"
 #include "pcm_transport.h"
+#include "stream_headers.h"
 
 namespace ats::localfm {
 
@@ -12,7 +15,7 @@ public:
     using Step = Mp3Stream::Step;
 
     StreamDecoder(std::int16_t* ring, std::size_t capacity, std::size_t prefill, PreEmphasis emphasis);
-    void start(std::uint32_t interval);
+    bool start(std::uint32_t interval, StreamHeaders::Content kind = StreamHeaders::Content::Mp3);
     void stop();
     std::size_t push(const std::uint8_t* input, std::size_t bytes);
     bool finish();
@@ -20,6 +23,7 @@ public:
     std::size_t read(std::int16_t* samples, std::size_t frames) { return pcm_.read(samples, frames); }
     const PcmTransport& pcm() const { return pcm_; }
     const Mp3Stream& mp3() const { return mp3_; }
+    unsigned bitrate() const;
     std::string_view title() const { return icy_.title(); }
 
 private:
@@ -30,6 +34,11 @@ private:
     const PreEmphasis emphasis_;
     IcyStream icy_;
     Mp3Stream mp3_;
+#ifdef ATS_INET_AAC
+    AacStream aac_;
+    ContainerStream container_;
+    StreamHeaders::Content kind_ = StreamHeaders::Content::Mp3;
+#endif
     unsigned rate_ = 0, channels_ = 0;
     bool active_ = false, fault_ = false;
 };

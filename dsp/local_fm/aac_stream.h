@@ -1,0 +1,28 @@
+#pragma once
+
+#ifdef ATS_INET_AAC
+#include "mp3_stream.h"
+
+namespace ats::localfm {
+
+class AacStream {
+public:
+    ~AacStream() { stop(); }
+    bool start();
+    void stop();
+    void finish() { eof_ = true; }
+    std::size_t push(const std::uint8_t* input, std::size_t size);
+    Mp3Stream::Step step(Mp3Stream::Sink sink, void* context);
+    unsigned bitrate() const { return bitrate_; }
+
+private:
+    struct Buffers;
+    Buffers* buffers_ = nullptr;
+    void* decoder_ = nullptr;
+    std::size_t begin_ = 0, end_ = 0, pending_ = 0, cursor_ = 0;
+    unsigned rate_ = 0, channels_ = 0, bitrate_ = 0;
+    bool eof_ = false;
+};
+
+} // namespace ats::localfm
+#endif

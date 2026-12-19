@@ -251,7 +251,7 @@ bool FmOutput::supports(std::uint32_t hz)
   return channelCarrier(hz).hz != 0;
 }
 
-bool FmOutput::start(std::uint32_t hz, bool stream)
+bool FmOutput::start(std::uint32_t hz, bool stream, unsigned deviation)
 {
   if(!supports(hz) || !done() || storage_ || !backlightReady()) return false;
   bclkHz_ = 0;
@@ -277,6 +277,7 @@ bool FmOutput::start(std::uint32_t hz, bool stream)
   queue_ = xStreamBufferCreateStatic(queueBytes + 1, sizeof(std::int16_t), storage_, &queueControl_);
   if(!queue_) { release(); return false; }
   frequency_ = hz;
+  deviation_ = deviation;
   stop_ = finished_ = permitted_ = false;
   played_ = 0;
   peakBufferMs_ = 0;
@@ -324,7 +325,7 @@ FmOutput::Result FmOutput::output()
       heap_caps_malloc(wordBlock * sizeof(std::uint32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)), heap_caps_free);
   FmWaveform waveform;
   const auto carrier = channelCarrier(frequency_);
-  if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, 25000, carrier.inverted))
+  if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, deviation_, carrier.inverted))
     return Result::HardwareError;
   while(xStreamBufferBytesAvailable(queue_) < prefillBytes_ && !finished_ && !stop_) vTaskDelay(1);
 #ifdef ATS_LOCAL_FM_DIAG

@@ -2,6 +2,10 @@ Play MP3 internet stations through Local FM in CCIR or OIRT from the main menu. 
 Add, edit and delete named internet stations and select the Local FM band in the web interface.
 Internet radio can resume after a connection loss or a Local FM underrun. It distinguishes certificate, connection and unsupported format errors.
 Internet radio buffers up to four seconds of audio and can refill after a short interruption while the stream stays connected.
+Internet radio supports direct AAC streams in ADTS.
+Internet radio supports direct Ogg Vorbis, Ogg Opus and FLAC streams.
+Internet radio supports unencrypted HLS playlists with AAC in ADTS or MPEG-TS segments.
+Settings offers a choice of Local FM deviation.
 In Local FM lab mode, show when playback starts and when the stream finishes.
 Tune the receiver and see its frequency directly in the Local FM lab menu.
 Open Local FM LAB from its own Settings entry in the standard universal firmware.

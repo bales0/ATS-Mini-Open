@@ -37,7 +37,6 @@ enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Ca
                    NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
                    LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
                    LabTunerError, LabFlashBusy };
-constexpr std::int64_t idleTimeout = 8 * 1000 * 1000;
 
 struct Job {
   explicit Job(PreEmphasis emphasis) : decoder(ring.data(), ring.size(), 2048, emphasis) {}
@@ -75,6 +74,7 @@ std::atomic<std::uint32_t> labFrequency{0};
 std::uint32_t labCcirFrequency = defaultChannel(false);
 std::uint32_t labOirtFrequency = defaultChannel(true);
 bool labUseOirt;
+unsigned deviationKhz = 25;
 struct LabReceiver {
   int band;
   uint8_t mode;
@@ -204,7 +204,7 @@ State outputResult()
 bool openOutput(OutputSession& output)
 {
   if(canceled.requested()) return false;
-  output.opened = fmOutput.start(labFrequency, !labTone);
+  output.opened = fmOutput.start(labFrequency, !labTone, deviationKhz * 1000);
   labStarted = output.opened;
   return output.opened;
 }
@@ -293,14 +293,14 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
     stationName = source.headers().station;
   }
   const auto icyInterval = source.headers().interval;
-  job.decoder.start(icyInterval);
+  if(!job.decoder.start(icyInterval, source.content())) return State::NoMemory;
   state = State::Buffering;
 #ifdef ATS_LOCAL_FM_LAB
   OutputSession output;
   if(labFrequency && !openOutput(output)) return State::LabOutput;
 #endif
   std::size_t offset = 0, size = 0;
-  auto deadline = esp_timer_get_time() + idleTimeout;
+  auto deadline = esp_timer_get_time() + source.idleTimeoutUs();
   unsigned steps = 0;
   while(!canceled.requested())
   {
@@ -327,7 +327,8 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
         // playback so a low-bitrate stream cannot drain the entire PCM queue.
         auto request = job.bytes.size();
 #ifdef ATS_LOCAL_FM_LAB
-        if(output.opened) request = 256;
+        if(output.opened && source.content() != StreamHeaders::Content::Flac &&
+           source.content() != StreamHeaders::Content::Ts) request = 256;
 #endif
         switch(source.read(job.bytes.data(), request, size))
         {
@@ -359,8 +360,8 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
       {
         const auto highWater = static_cast<unsigned>(job.decoder.pcm().stats().highWater);
         if(highWater > peakFrames.load()) peakFrames = highWater;
-        kbps = job.decoder.mp3().bitrate();
-        deadline = esp_timer_get_time() + idleTimeout;
+        kbps = job.decoder.bitrate();
+        deadline = esp_timer_get_time() + source.idleTimeoutUs();
 #ifdef ATS_LOCAL_FM_LAB
         if(output.opened) { if(!feedOutput(output, job.pcm.data(), count)) return outputResult(); }
         else
@@ -699,6 +700,13 @@ bool setLabChannel(std::uint32_t hz, bool oirt)
   return true;
 }
 bool labOirt() { return labUseOirt; }
+unsigned localFmDeviationKhz() { return deviationKhz; }
+bool setLocalFmDeviationKhz(unsigned khz)
+{
+  if(ownsRadio() || busy() || (khz != 25 && khz != 35 && khz != 45)) return false;
+  deviationKhz = khz;
+  return true;
+}
 bool setLabBand(bool oirt)
 {
   if(ownsRadio() || busy()) return false;
@@ -954,7 +962,7 @@ const char* description(bool czech)
     case State::Tls: return czech ? "Chyba navazani TLS" : "TLS handshake failed";
     case State::HttpStatus: return czech ? "Chyba odpovedi" : "HTTP response error";
     case State::Unsupported: return czech ? "Format nepodporovan" : "Unsupported stream format";
-    case State::Format: return czech ? "Neplatny MP3 / seznam" : "Invalid MP3 or playlist";
+    case State::Format: return czech ? "Neplatny stream / seznam" : "Invalid stream or playlist";
     case State::LabChannel: return czech ? "Neplatny kanal LAB" : "Invalid LAB channel";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";
     case State::LabTuneFailed: return czech ? "Ladeni nepotvrzeno" : "Tune not confirmed";

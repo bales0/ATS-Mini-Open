@@ -1221,7 +1221,7 @@ void webInit()
 {{{stations}}}
 <FORM METHOD="POST" ACTION="/internet-radio">
   <LABEL>Name / Název <INPUT NAME="name" MAXLENGTH="64" REQUIRED></LABEL>
-  <LABEL>MP3 stream URL <INPUT NAME="url" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
+  <LABEL>MP3 / AAC / Ogg / FLAC / HLS URL <INPUT NAME="url" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
   <BUTTON NAME="action" VALUE="add">Add station / Přidat stanici</BUTTON>
 </FORM>
 <H2>Playback / Přehrávání</H2>
@@ -1265,7 +1265,7 @@ void webInit()
 <FORM METHOD="POST" ACTION="/internet-radio">
   <INPUT TYPE="hidden" NAME="slot" VALUE="{{slot}}">
   <LABEL>Name / Název <INPUT NAME="name" VALUE="{{name}}" MAXLENGTH="64" REQUIRED></LABEL>
-  <LABEL>MP3 stream URL <INPUT NAME="url" VALUE="{{url}}" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
+  <LABEL>MP3 / AAC / Ogg / FLAC / HLS URL <INPUT NAME="url" VALUE="{{url}}" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
   <BUTTON NAME="action" VALUE="edit">Save / Uložit</BUTTON>
   <BUTTON NAME="action" VALUE="delete" FORMNOVALIDATE>Smazat / Delete</BUTTON>
 </FORM>

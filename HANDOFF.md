@@ -1,6 +1,25 @@
-# Stav projektu k 18. 12. 2026
+# Stav projektu k 19. 12. 2026
 
 Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a63376b`. Dokumentovaný původ firmwaru je upstream v2.50, commit `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54` z 5. 12. 2026. Lokální remote `upstream` odkazuje na `esp32-si4732/ats-mini`. [Upstream vydání v2.50](https://github.com/esp32-si4732/ats-mini/releases/tag/v2.50)
+
+## HLS v internetovém rádiu
+
+- `verified` sestavení a obrazy obou profilů PlatformIO. N8R2 má 3 584 160 B aplikace, 91 964 B statické RAM a rezervu 24,04 %. N16R8 má 3 586 416 B aplikace, 92 376 B statické RAM a rezervu 43,00 %. Ověřena SHA‑256, kontrolní suma obrazu a shoda oddílů. Protokoly a hashe jsou v `build/inet-hls.log`, `build/inet-hls-n8r2-final.log` a `build/inet-hls-images.json`.
+- `implemented-unverified` na zařízení. Internetové rádio přijímá nešifrované HLS s AAC/ADTS nebo AAC v MPEG‑TS. Master playlist vybírá samostatnou zvukovou stopu nebo kompatibilní variantu. Živý playlist se opakovaně načítá podle cílové délky a sekvenčního čísla, zvukové segmenty se čtou po částech. Stávající ověřování HTTPS a PCM výstup Local FM se používají i pro HLS. Velikost playlistu je nejvýše 16 KiB, segmentu 8 MiB. Šifrované playlisty, fMP4, rozsahy bajtů a explicitní nespojitosti jsou `unsupported`. [Obsluha internetového rádia](docs/open/LOCAL_FM.md#internetové-rádio-přes-local-fm)
+- `verified` na PC. Parser načetl dva referenční playlisty z FFmpeg se čtyřmi MPEG‑TS segmenty a pěti ADTS segmenty. Ověřen je výběr varianty, relativní adresy, zachování HTTPS a odmítnutí nepodporovaných nebo neúplných playlistů. CBR/VBR MP3 reprodukce odpovídá referenci, prošel Local FM waveform a čtyři stávající testy parserů. Obnovování živého playlistu, přechody mezi segmenty a špička paměti nebo zásobníku při přehrávání na přijímači jsou `NOT RUN`.
+
+## Ogg a FLAC v internetovém rádiu
+
+- `verified` sestavení a obrazy obou profilů PlatformIO. N8R2 má 3 575 664 B aplikace, 91 964 B statické RAM a rezervu 24,22 %. N16R8 má 3 577 888 B aplikace, 92 360 B statické RAM a rezervu 43,13 %. Ověřena SHA‑256, kontrolní suma obrazu a shoda oddílů. Protokol a hashe jsou v `build/inet-ogg-flac.log` a `build/inet-ogg-flac-images.json`.
+- `implemented-unverified` na zařízení. Internetové rádio přijímá Ogg Vorbis, Ogg Opus a FLAC přes HTTP(S). Vedle MIME podporuje pro obecný typ odpovědi koncovky `.ogg`, `.oga`, `.opus` a `.flac`. Používá parser a dekodéry ze stejné připnuté revize Espressif jako AAC. Přijímá mono/stereo do 48 kHz a PCM 16, 24 nebo 32 bitů. Výstup přechází do dosavadní mono cesty Local FM. [Původ knihovny](third_party/espressif-aac/README.md)
+- `verified` na PC. Výsledky MP3 CBR/VBR jsou bitově shodné s referencí. Prošel Local FM waveform a čtyři stávající testy parserů. FFmpeg přečetl referenční vzorky Vorbis 44,1 kHz, Opus 48 kHz a FLAC 44,1 kHz s dvěma kanály. Živé dekódování Ogg/FLAC, výkon při 80 MHz a špička paměti s Wi‑Fi a Local FM jsou `NOT RUN` na zařízení.
+
+## Volba zdvihu Local FM a AAC
+
+- `verified` sestavení a obrazy obou profilů PlatformIO. N8R2 má 3 369 392 B aplikace, 91 948 B statické RAM a rezervu 28,59 %. N16R8 má 3 371 632 B aplikace, 92 344 B statické RAM a rezervu 46,41 %. Ověřena SHA‑256, kontrolní suma obrazu a shoda oddílů. Protokoly a hashe jsou v `build/inet-aac-local-fm.log`, `build/inet-aac-local-fm-n8r2-final.log` a `build/inet-aac-local-fm-images.json`.
+- `implemented-unverified` na zařízení. **Settings → Local FM dev** ukládá společný zdvih ±25, ±35 nebo ±45 kHz. Výchozí zdvih je ±25 kHz, včetně načtení staršího nastavení. Volba se uplatní při příštím přehrání nebo tónu na CCIR i OIRT.
+- `implemented-unverified` na zařízení. Internetové rádio přijímá AAC-LC, HE-AAC a HE-AACv2 v ADTS přes HTTP(S). Přijímá mono/stereo s dekódovanou vzorkovací frekvencí do 48 kHz a využívá dosavadní cestu ICY, PCM a Local FM. Stav dekodéru se uvolňuje při konci přehrávání nebo novém spuštění dekodéru. HLS, AAC v MP4 a Opus jsou `unsupported`. [Původ a licence knihovny](third_party/espressif-aac/README.md)
+- `verified` na PC. Výsledky MP3 CBR/VBR jsou bitově shodné s uloženou referencí. Prošel Local FM waveform, čtyři stávající testy parserů a kontrola 384 rámců referenčního ADTS souboru AAC-LC. Skutečný živý AAC, zátěž při 80 MHz, výkon PCM, zásobník, spotřeba paměti dekodéru a měření zvuku a spektra pro vyšší zdvih zůstávají `NOT RUN`.
 
 ## Delší bufferování internetového rádia
 

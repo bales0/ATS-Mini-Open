@@ -29,7 +29,7 @@ public:
     enum class Read { Data, Waiting, End, Failed, Canceled };
 
     explicit EspStream(EspStreamStop& cancel) : cancel_(cancel) {}
-    ~EspStream() { close(); }
+    ~EspStream();
     EspStream(const EspStream&) = delete;
     EspStream& operator=(const EspStream&) = delete;
 
@@ -37,15 +37,25 @@ public:
     Read read(std::uint8_t* data, std::size_t capacity, std::size_t& size);
     void close();
     const StreamHeaders& headers() const { return headers_; }
+    StreamHeaders::Content content() const;
+    std::int64_t idleTimeoutUs() const;
     int status() const { return status_; }
     esp_err_t lastError() const { return failure_; }
 
 private:
     static esp_err_t event(esp_http_client_event_t* event);
-    Error connect(bool secure);
+    Error connect(bool secure, bool metadata);
+    Error openResource(StreamUrl next, bool metadata);
+    void closeSocket();
+    Read readHttp(std::uint8_t* data, std::size_t capacity, std::size_t& size);
     Error readPlaylist(StreamUrl& url);
+    Error loadPlaylist();
+    Error openSegment();
+    bool readExact(std::uint8_t* data, std::size_t size, std::int64_t deadline);
 
+    struct HlsSession;
     EspStreamStop& cancel_;
+    HlsSession* hls_ = nullptr;
     esp_http_client_handle_t client_ = nullptr;
     StreamUrl url_{};
     StreamHeaders headers_{};

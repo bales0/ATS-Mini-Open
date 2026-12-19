@@ -13,6 +13,12 @@ Síťová úloha při aktualizaci rezervuje 12 288 B zásobníku. Společný buf
 
 ## Internetové rádio a stahování tras HF
 
+Pro AAC přibude po dobu dekódování 16 384 B v PSRAM na vstupní rámce a PCM. Další paměť alokuje dekodér Espressif. Jeho skutečný heap, minimum zásobníku a rychlost při 80 MHz jsou `NOT RUN`.
+
+Ogg a FLAC používají vstupní blok 16 KiB a výstupní blok od 24 KiB do 128 KiB v PSRAM. Interní alokace parseru a dekodérů se do těchto hodnot nepočítají. Špička při síti a Local FM čeká na zkoušku na zařízení.
+
+HLS používá v PSRAM přibližně 18 KiB pro playlist a odkazy. Síťová úloha čte segmenty po částech. MPEG‑TS využívá stejnou pracovní paměť jako Ogg a FLAC. Běhová špička s parserem MPEG‑TS a TLS se zatím na přijímači neměřila.
+
 | Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
 | --- | ---: | ---: | ---: |
 | `universal-n8r2` | 3 248 704 | 1 469 888 (31,15 %) | 91 932 |

@@ -61,6 +61,7 @@
 #endif
 #ifdef ATS_LOCAL_FM_LAB
 #define CMD_LOCAL_FM_LAB 0x3C00
+#define CMD_LOCAL_FM_DEV 0x4100
 #endif
 #define CMD_ETM          0x3D00
 #define CMD_WEATHER      0x3E00

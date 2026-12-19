@@ -69,11 +69,31 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
     return true;
 }
 
-StreamHeaders::Content StreamHeaders::content() const {
+StreamHeaders::Content StreamHeaders::content(std::string_view url) const {
     const std::string_view value(mime.data());
-    if (value.empty() || equal(value, "audio/mpeg") || equal(value, "audio/mp3") ||
-        equal(value, "audio/x-mpeg") || equal(value, "audio/x-mp3") ||
-        equal(value, "application/octet-stream")) return Content::Mp3;
+    if (equal(value, "text/plain")) {
+        const auto path = url.substr(0, url.find('?'));
+        if (path.size() >= 5 && equal(path.substr(path.size() - 5), ".m3u8")) return Content::Playlist;
+    }
+    if (value.empty() || equal(value, "application/octet-stream") || equal(value, "binary/octet-stream")) {
+        url = url.substr(0, url.find('?'));
+        const auto dot = url.rfind('.');
+        const auto suffix = dot == std::string_view::npos ? std::string_view{} : url.substr(dot);
+        if (equal(suffix, ".ogg") || equal(suffix, ".oga") || equal(suffix, ".opus")) return Content::Ogg;
+        if (equal(suffix, ".flac")) return Content::Flac;
+        if (equal(suffix, ".aac")) return Content::Aac;
+        if (equal(suffix, ".m3u8") || equal(suffix, ".m3u") || equal(suffix, ".pls")) return Content::Playlist;
+        return Content::Mp3;
+    }
+    if (equal(value, "audio/mpeg") || equal(value, "audio/mp3") ||
+        equal(value, "audio/x-mpeg") || equal(value, "audio/x-mp3")) return Content::Mp3;
+    if (equal(value, "audio/aac") || equal(value, "audio/aacp") || equal(value, "audio/x-aac") ||
+        equal(value, "audio/aac-adts") || equal(value, "audio/vnd.dlna.adts")) return Content::Aac;
+    if (equal(value, "audio/ogg") || equal(value, "application/ogg") || equal(value, "audio/x-ogg") ||
+        equal(value, "audio/opus") || equal(value, "audio/vorbis") || equal(value, "audio/x-vorbis+ogg"))
+        return Content::Ogg;
+    if (equal(value, "audio/flac") || equal(value, "audio/x-flac") || equal(value, "application/flac"))
+        return Content::Flac;
     if (equal(value, "audio/x-mpegurl") || equal(value, "audio/mpegurl") ||
         equal(value, "application/x-mpegurl") || equal(value, "application/vnd.apple.mpegurl") ||
         equal(value, "audio/x-scpls") || equal(value, "application/x-scpls")) return Content::Playlist;
@@ -83,15 +103,23 @@ StreamHeaders::Content StreamHeaders::content() const {
 bool resolveStreamUrl(std::string_view origin, std::string_view target, StreamUrl& url) {
     if (!validStreamUrl(origin) || target.empty()) return false;
     StreamUrl resolved{};
-    if (target.front() == '/' && target.substr(0, 2) != "//") {
-        const auto schemeEnd = origin.find("://") + 3;
-        const auto authority = origin.substr(0, origin.find_first_of("/?", schemeEnd));
-        if (authority.size() + target.size() >= resolved.size()) return false;
-        std::copy(authority.begin(), authority.end(), resolved.begin());
-        std::copy(target.begin(), target.end(), resolved.begin() + authority.size());
-    } else {
-        if (!store(resolved, target)) return false;
+    std::string_view base;
+    const auto scheme = origin.find(':');
+    const auto authority = origin.substr(0, origin.find_first_of("/?", scheme + 3));
+    const auto path = origin.substr(0, origin.find('?'));
+    bool slash = false;
+    if (target.substr(0, 2) == "//") base = origin.substr(0, scheme + 1);
+    else if (target.front() == '/') base = authority;
+    else if (target.front() == '?') base = path;
+    else if (target.find(':') >= target.find_first_of("/?")) {
+        base = path == authority ? authority : path.substr(0, path.rfind('/') + 1);
+        slash = path == authority;
     }
+    const auto offset = base.size() + slash;
+    if (offset >= resolved.size() || target.size() >= resolved.size() - offset) return false;
+    std::copy(base.begin(), base.end(), resolved.begin());
+    if (slash) resolved[base.size()] = '/';
+    std::copy(target.begin(), target.end(), resolved.begin() + offset);
     const std::string_view value(resolved.data());
     if (!validStreamUrl(value) || (origin.substr(0, 8) == "https://" && value.substr(0, 8) != "https://")) {
         return false;

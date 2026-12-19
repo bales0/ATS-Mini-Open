@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.16)
 project(ats_local_fm_pcm LANGUAGES CXX)
 
-add_library(ats_local_fm_pcm STATIC icy_stream.cpp mp3_stream.cpp pcm_transport.cpp stream_decoder.cpp stream_headers.cpp)
+add_library(ats_local_fm_pcm STATIC icy_stream.cpp mp3_stream.cpp pcm_transport.cpp stream_decoder.cpp stream_headers.cpp hls_playlist.cpp)
 target_include_directories(ats_local_fm_pcm PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_features(ats_local_fm_pcm PUBLIC cxx_std_17)
 

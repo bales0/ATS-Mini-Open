@@ -45,6 +45,8 @@ std::uint32_t labChannel(bool oirt);
 bool setLabChannel(std::uint32_t hz, bool oirt);
 bool labOirt();
 bool setLabBand(bool oirt);
+unsigned localFmDeviationKhz();
+bool setLocalFmDeviationKhz(unsigned khz);
 // Read on the receiver task, alongside tuning and audio controls.
 LabAudioStatus labAudioStatus();
 struct LabTuning { std::uint32_t requested, confirmed, measuredAt; bool tone; };

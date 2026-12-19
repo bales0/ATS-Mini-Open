@@ -230,6 +230,7 @@ void prefsSave(uint32_t items)
     prefs.putUInt("LocalFmHz", internetRadio::labChannel(false));
     prefs.putUInt("LocalFmOirtHz", internetRadio::labChannel(true));
     prefs.putBool("LocalFmOirt", internetRadio::labOirt());
+    prefs.putUChar("LocalFmDev", internetRadio::localFmDeviationKhz());
 #endif
 
     // Save additional global settings
@@ -332,6 +333,7 @@ bool prefsLoad(uint32_t items)
     const bool validOirt = internetRadio::setLabChannel(prefs.getUInt("LocalFmOirtHz", 0), true);
     if(!validOirt) internetRadio::setLabChannel(defaultChannel(true), true);
     internetRadio::setLabBand(validOirt && prefs.getBool("LocalFmOirt", false));
+    internetRadio::setLocalFmDeviationKhz(prefs.getUChar("LocalFmDev", 25));
 #endif
     currentBrt     = prefs.getUShort("Brightness", currentBrt); // Brightness
     FmAgcIdx       = prefs.getUChar("FmAGC", FmAgcIdx);         // FM AGC/ATTN

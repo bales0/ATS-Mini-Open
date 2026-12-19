@@ -17,7 +17,7 @@ public:
     std::uint64_t bytes, activeUs;
   };
   static bool supports(std::uint32_t hz);
-  bool start(std::uint32_t hz, bool stream);
+  bool start(std::uint32_t hz, bool stream, unsigned deviation);
   std::size_t push(const std::int16_t* samples, std::size_t frames);
   void finish() { finished_ = true; }
   void allowOutput() { permitted_ = true; }
@@ -46,6 +46,7 @@ private:
   std::atomic<std::uint32_t> played_{0};
   std::atomic<unsigned> peakBufferMs_{0};
   std::uint32_t frequency_ = 0;
+  unsigned deviation_ = 25000;
   std::size_t prefillBytes_ = 0;
   std::uint32_t bclkHz_ = 0;
   std::uint64_t activeUs_ = 0;
