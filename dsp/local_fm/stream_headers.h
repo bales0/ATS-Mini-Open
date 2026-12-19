@@ -11,7 +11,7 @@ bool validStreamUrl(std::string_view url);
 
 struct StreamHeaders {
     static constexpr std::size_t maxUrl = 512;
-    enum class Content { Mp3, Aac, Ogg, Flac, Ts, Playlist, Unsupported };
+    enum class Content { Mp3, Aac, Ogg, Flac, FlacFrames, Ts, Playlist, Unsupported };
 
     bool add(std::string_view key, std::string_view value);
     Content content(std::string_view url = {}) const;

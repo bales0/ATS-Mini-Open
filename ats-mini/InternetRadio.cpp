@@ -35,7 +35,7 @@ using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
-                   HlsInit, HlsEncrypted, HlsFormat,
+                   HlsInit, HlsEncrypted, HlsFormat, BadPlaylist, DecodeError,
                    LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
                    LabTunerError, LabFlashBusy };
 
@@ -283,8 +283,8 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   if(error == EspStream::Error::HlsInit) return State::HlsInit;
   if(error == EspStream::Error::HlsEncrypted) return State::HlsEncrypted;
   if(error == EspStream::Error::HlsFormat) return State::HlsFormat;
-  if(error == EspStream::Error::Playlist || error == EspStream::Error::InvalidUrl ||
-     error == EspStream::Error::Headers) return State::Format;
+  if(error == EspStream::Error::Playlist) return State::BadPlaylist;
+  if(error == EspStream::Error::InvalidUrl || error == EspStream::Error::Headers) return State::Format;
   if(error == EspStream::Error::Status)
   {
     responseCode = source.status();
@@ -321,7 +321,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
 #endif
       return delivered.load() ? State::Ended : State::Format;
     }
-    if(step == Step::Invalid) return State::Format;
+    if(step == Step::Invalid) return State::DecodeError;
     if(step == Step::Input)
     {
       if(offset == size)
@@ -332,6 +332,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
         auto request = job.bytes.size();
 #ifdef ATS_LOCAL_FM_LAB
         if(output.opened && source.content() != StreamHeaders::Content::Flac &&
+           source.content() != StreamHeaders::Content::FlacFrames &&
            source.content() != StreamHeaders::Content::Ts) request = 256;
 #endif
         switch(source.read(job.bytes.data(), request, size))
@@ -346,7 +347,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
         }
       }
       const auto accepted = job.decoder.push(job.bytes.data() + offset, size - offset);
-      if(!accepted) return State::Format;
+      if(!accepted) return State::DecodeError;
       offset += accepted;
       if(icyInterval)
       {
@@ -969,7 +970,9 @@ const char* description(bool czech)
     case State::HlsInit: return czech ? "HLS: fMP4 / init segment" : "HLS: unsupported init segment";
     case State::HlsEncrypted: return czech ? "Sifrovane HLS" : "Encrypted HLS";
     case State::HlsFormat: return czech ? "Nepodporovana varianta HLS" : "Unsupported HLS variant";
-    case State::Format: return czech ? "Neplatny stream / seznam" : "Invalid stream or playlist";
+    case State::BadPlaylist: return czech ? "Neplatny playlist" : "Invalid playlist";
+    case State::DecodeError: return czech ? "Chyba dekodovani zvuku" : "Audio decode error";
+    case State::Format: return czech ? "Neplatna data streamu" : "Invalid stream data";
     case State::LabChannel: return czech ? "Neplatny kanal LAB" : "Invalid LAB channel";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";
     case State::LabTuneFailed: return czech ? "Ladeni nepotvrzeno" : "Tune not confirmed";

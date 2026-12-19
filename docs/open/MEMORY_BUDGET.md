@@ -15,6 +15,8 @@ Autonomní HF odhad přidává 4 048 B v PSRAM pro poslední sadu až 144 měře
 
 ## Internetové rádio a stahování tras HF
 
+HLS ve fMP4 používá přibližně 16 KiB navíc v PSRAM pro inicializaci a tabulku vzorků právě čteného fragmentu. Cesta zpracovává zvuk průběžně. Celé segmenty, například FLAC segmenty Groove Salad o velikosti přibližně 0,8 MB, se do paměti nekopírují. Špička interní paměti, PSRAM a zásobníku při přehrávání na přijímači jsou `NOT RUN`.
+
 Pro AAC přibude po dobu dekódování 16 384 B v PSRAM na vstupní rámce a PCM. Další paměť alokuje dekodér Espressif. Jeho skutečný heap, minimum zásobníku a rychlost při 80 MHz jsou `NOT RUN`.
 
 Ogg a FLAC používají vstupní blok 16 KiB a výstupní blok od 24 KiB do 128 KiB v PSRAM. Interní alokace parseru a dekodérů se do těchto hodnot nepočítají. Špička při síti a Local FM čeká na zkoušku na zařízení.

@@ -13,7 +13,8 @@ bool StreamDecoder::start(std::uint32_t interval, Content kind) {
 #ifdef ATS_INET_AAC
     kind_ = kind;
     if (kind == Content::Aac && !aac_.start()) return false;
-    if ((kind == Content::Ogg || kind == Content::Flac || kind == Content::Ts) && !container_.start(kind)) return false;
+    if ((kind == Content::Ogg || kind == Content::Flac || kind == Content::FlacFrames || kind == Content::Ts) &&
+        !container_.start(kind)) return false;
 #else
     if (kind != Content::Mp3) return false;
 #endif

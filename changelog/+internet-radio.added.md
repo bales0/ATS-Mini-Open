@@ -6,6 +6,8 @@ Internet radio supports direct AAC streams in ADTS.
 Internet radio supports direct Ogg Vorbis, Ogg Opus and FLAC streams.
 Internet radio supports unencrypted HLS playlists with AAC in ADTS or MPEG-TS segments.
 Internet radio selects the HLS audio track for the chosen variant and identifies unsupported HLS playlists more clearly.
+Internet radio can play unencrypted audio-only fMP4 HLS with AAC-LC or FLAC, including SomaFM Groove Salad.
+Internet radio keeps FLAC frames intact across network reads and distinguishes playlist errors from audio decoding errors.
 Settings offers a choice of Local FM deviation.
 In Local FM lab mode, show when playback starts and when the stream finishes.
 Tune the receiver and see its frequency directly in the Local FM lab menu.

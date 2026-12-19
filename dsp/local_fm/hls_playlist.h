@@ -10,7 +10,7 @@ struct HlsPlaylist {
     enum class Result { Media, Master, Invalid, Unsupported, InitSegment, Encrypted };
     static constexpr unsigned bodyLimit = 16384;
     std::array<std::string_view, 64> segments{};
-    std::string_view variant;
+    std::string_view variant, init;
     std::uint32_t sequence = 0;
     unsigned count = 0, targetSeconds = 0;
     bool ended = false;

@@ -27,13 +27,14 @@ bool registered(esp_audio_err_t status) {
 
 bool ContainerStream::start(StreamHeaders::Content kind) {
     stop();
+    framedFlac_ = kind == StreamHeaders::Content::FlacFrames;
     static bool flacRegistered = false, oggRegistered = false, tsRegistered = false;
     const bool ogg = kind == StreamHeaders::Content::Ogg;
     const bool ts = kind == StreamHeaders::Content::Ts;
     if (ts) {
         if (!tsRegistered) tsRegistered = registered(esp_aac_dec_register()) && registered(esp_ts_dec_register());
         if (!tsRegistered) return false;
-    } else {
+    } else if (!framedFlac_) {
         if (!flacRegistered) flacRegistered = registered(esp_flac_dec_register());
         if (ogg && !oggRegistered)
             oggRegistered = registered(esp_opus_dec_register()) && registered(esp_vorbis_dec_register()) &&
@@ -51,21 +52,27 @@ bool ContainerStream::start(StreamHeaders::Content kind) {
     capacity_ = initialOutput;
     input_ = static_cast<std::uint8_t*>(heap_caps_malloc(inputCapacity, memoryCaps));
     output_ = static_cast<std::uint8_t*>(heap_caps_malloc(capacity_, memoryCaps));
-    if (input_ && output_ && esp_audio_simple_dec_open(&config, &decoder_) == ESP_AUDIO_ERR_OK && decoder_)
-        return true;
+    if (input_ && output_) {
+        const auto opened = framedFlac_ ? esp_flac_dec_open(nullptr, 0, &decoder_) :
+                                         esp_audio_simple_dec_open(&config, &decoder_);
+        if (opened == ESP_AUDIO_ERR_OK && decoder_) return true;
+    }
     stop();
     return false;
 }
 
 void ContainerStream::stop() {
-    if (decoder_) esp_audio_simple_dec_close(decoder_);
+    if (decoder_) {
+        if (framedFlac_) esp_flac_dec_close(decoder_);
+        else esp_audio_simple_dec_close(decoder_);
+    }
     decoder_ = nullptr;
     heap_caps_free(input_);
     heap_caps_free(output_);
     input_ = output_ = nullptr;
     begin_ = end_ = capacity_ = pending_ = cursor_ = 0;
-    bitrate_ = 0;
-    eof_ = produced_ = false;
+    rate_ = channels_ = bits_ = bitrate_ = 0;
+    eof_ = produced_ = framedFlac_ = false;
 }
 
 std::size_t ContainerStream::push(const std::uint8_t* input, std::size_t size) {
@@ -91,50 +98,86 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
     }
     const auto bytes = end_ - begin_;
     if (!bytes && eof_) return produced_ ? Step::End : Step::Invalid;
-    // Keep an input byte available to signal the end of a chunked HTTP stream.
     if (bytes <= 1 && !eof_) return Step::Input;
-    esp_audio_simple_dec_raw_t raw{};
-    raw.buffer = input_ + begin_;
-    raw.len = bytes - !eof_;
-    raw.eos = eof_;
-    esp_audio_simple_dec_out_t frame{};
-    frame.buffer = output_;
-    frame.len = capacity_;
-    const auto result = esp_audio_simple_dec_process(decoder_, &raw, &frame);
+    auto* input = input_ + begin_;
+    esp_audio_err_t result;
+    std::size_t consumed = 0, needed = 0, decoded = 0;
+    unsigned rate = 0, channels = 0, bits = 0, bitrate = 0;
+    if (framedFlac_) {
+        if (bytes < 2) return Step::Invalid;
+        const unsigned length = unsigned(input[0]) * 256 + input[1];
+        if (length < 6 || length > inputCapacity - 2) return Step::Invalid;
+        if (bytes < length + 2) return eof_ ? Step::Invalid : Step::Input;
+        if (input[2] != 0xff || (input[3] & 0xfe) != 0xf8) return Step::Invalid;
+        esp_audio_dec_in_raw_t raw{};
+        raw.buffer = input + 2;
+        raw.len = length;
+        esp_audio_dec_out_frame_t frame{};
+        frame.buffer = output_;
+        frame.len = capacity_;
+        esp_audio_dec_info_t info{};
+        result = esp_flac_dec_decode(decoder_, &raw, &frame, &info);
+        if (result == ESP_AUDIO_ERR_OK && (raw.consumed > length || !frame.decoded_size)) return Step::Invalid;
+        consumed = length + 2;
+        needed = frame.needed_size;
+        decoded = frame.decoded_size;
+        rate = info.sample_rate ? info.sample_rate : rate_;
+        channels = info.channel ? info.channel : channels_;
+        bits = info.bits_per_sample ? info.bits_per_sample : bits_;
+        bitrate = info.bitrate ? info.bitrate : bitrate_ * 1000;
+    } else {
+        // Keep an input byte available to signal the end of a chunked HTTP stream.
+        esp_audio_simple_dec_raw_t raw{};
+        raw.buffer = input;
+        raw.len = bytes - !eof_;
+        raw.eos = eof_;
+        esp_audio_simple_dec_out_t frame{};
+        frame.buffer = output_;
+        frame.len = capacity_;
+        result = esp_audio_simple_dec_process(decoder_, &raw, &frame);
+        if (raw.consumed > bytes - !eof_) return Step::Invalid;
+        consumed = raw.consumed;
+        needed = frame.needed_size;
+        decoded = frame.decoded_size;
+        if (decoded && result != ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
+            esp_audio_simple_dec_info_t info{};
+            if (esp_audio_simple_dec_get_info(decoder_, &info) != ESP_AUDIO_ERR_OK) return Step::Invalid;
+            rate = info.sample_rate;
+            channels = info.channel;
+            bits = info.bits_per_sample;
+            bitrate = info.bitrate;
+        }
+    }
     if (result == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH) {
-        if (frame.needed_size <= capacity_ || frame.needed_size > maxOutput) return Step::Invalid;
-        auto* bigger = static_cast<std::uint8_t*>(heap_caps_realloc(output_, frame.needed_size, memoryCaps));
+        if (needed <= capacity_ || needed > maxOutput) return Step::Invalid;
+        auto* bigger = static_cast<std::uint8_t*>(heap_caps_realloc(output_, needed, memoryCaps));
         if (!bigger) return Step::Invalid;
         output_ = bigger;
-        capacity_ = frame.needed_size;
+        capacity_ = needed;
         return Step::Progress;
     }
-    if (raw.consumed > bytes - !eof_ || frame.decoded_size > capacity_ ||
-        (result != ESP_AUDIO_ERR_OK && result != ESP_AUDIO_ERR_CONTINUE && result != ESP_AUDIO_ERR_DATA_LACK))
-        return Step::Invalid;
-    begin_ += raw.consumed;
-    if (!frame.decoded_size) {
-        if (raw.consumed) return Step::Progress;
+    if (decoded > capacity_ || (result != ESP_AUDIO_ERR_OK &&
+        (framedFlac_ || (result != ESP_AUDIO_ERR_CONTINUE && result != ESP_AUDIO_ERR_DATA_LACK)))) return Step::Invalid;
+    begin_ += consumed;
+    if (!decoded) {
+        if (consumed) return Step::Progress;
         return eof_ || bytes == inputCapacity ? Step::Invalid : Step::Input;
     }
-
-    esp_audio_simple_dec_info_t info{};
-    if (esp_audio_simple_dec_get_info(decoder_, &info) != ESP_AUDIO_ERR_OK ||
-        (info.channel != 1 && info.channel != 2) || info.sample_rate < 8000 || info.sample_rate > 48000 ||
-        (info.bits_per_sample != 16 && info.bits_per_sample != 24 && info.bits_per_sample != 32))
+    if ((channels != 1 && channels != 2) || rate < 8000 || rate > 48000 || (bits != 16 && bits != 24 && bits != 32))
         return Step::Invalid;
-    const unsigned stride = info.bits_per_sample / 8;
-    if (frame.decoded_size % (stride * info.channel)) return Step::Invalid;
-    const auto count = frame.decoded_size / stride;
+    const unsigned stride = bits / 8;
+    if (decoded % (stride * channels)) return Step::Invalid;
+    const auto count = decoded / stride;
     if (stride > 2) {
         for (std::size_t i = 0; i < count; ++i) {
             const auto* sample = output_ + i * stride;
             samples[i] = std::uint16_t(sample[stride - 2]) | (std::uint16_t(sample[stride - 1]) << 8);
         }
     }
-    rate_ = info.sample_rate;
-    channels_ = info.channel;
-    bitrate_ = info.bitrate / 1000;
+    rate_ = rate;
+    channels_ = channels;
+    bits_ = bits;
+    bitrate_ = bitrate / 1000;
     pending_ = count / channels_;
     cursor_ = 0;
     produced_ = true;

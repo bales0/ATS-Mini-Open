@@ -21,8 +21,8 @@ private:
     std::uint8_t* output_ = nullptr;
     void* decoder_ = nullptr;
     std::size_t begin_ = 0, end_ = 0, capacity_ = 0, pending_ = 0, cursor_ = 0;
-    unsigned rate_ = 0, channels_ = 0, bitrate_ = 0;
-    bool eof_ = false, produced_ = false;
+    unsigned rate_ = 0, channels_ = 0, bits_ = 0, bitrate_ = 0;
+    bool eof_ = false, produced_ = false, framedFlac_ = false;
 };
 
 } // namespace ats::localfm

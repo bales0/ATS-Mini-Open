@@ -1,7 +1,9 @@
 #include "esp_stream.h"
+#include "fmp4_audio.h"
 #include "hls_playlist.h"
 
 #include <algorithm>
+#include <cstring>
 #include <esp_crt_bundle.h>
 #include <esp_heap_caps.h>
 #include <esp_timer.h>
@@ -24,10 +26,15 @@ bool redirect(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
 
+std::uint32_t boxWord(const std::uint8_t* bytes) {
+    return std::uint32_t(bytes[0]) << 24 | std::uint32_t(bytes[1]) << 16 | std::uint32_t(bytes[2]) << 8 | bytes[3];
+}
+
 } // namespace
 
 struct EspStream::HlsSession {
     StreamUrl playlistUrl{};
+    StreamUrl initUrl{};
     HlsPlaylist playlist;
     char body[HlsPlaylist::bodyLimit + 1];
     std::size_t bodySize = 0, prefixOffset = 0, segmentBytes = 0;
@@ -35,6 +42,17 @@ struct EspStream::HlsSession {
     std::uint32_t next = 0;
     std::int64_t refreshAt = 0;
     Content kind = Content::Unsupported;
+    Fmp4Audio* mp4 = nullptr;
+    std::size_t fragmentEnd = 0, sampleLeft = 0, headerOffset = 0, headerSize = 0;
+    unsigned sample = 0;
+    std::array<std::uint8_t, 7> sampleHeader{};
+
+    ~HlsSession() {
+        if (mp4) {
+            mp4->~Fmp4Audio();
+            heap_caps_free(mp4);
+        }
+    }
 };
 
 EspStream::~EspStream() { close(); }
@@ -95,7 +113,8 @@ EspStream::Error EspStream::connect(bool secure, bool metadata) {
     client_ = esp_http_client_init(&config);
     if (!client_) return Error::OutOfMemory;
 
-    if (metadata && esp_http_client_set_header(client_, "Icy-MetaData", "1") != ESP_OK)
+    if (esp_http_client_set_header(client_, "Accept-Encoding", "identity") != ESP_OK ||
+        (metadata && esp_http_client_set_header(client_, "Icy-MetaData", "1") != ESP_OK))
         return Error::OutOfMemory;
     failure_ = esp_http_client_open(client_, 0);
     if (cancel_.requested()) return Error::Canceled;
@@ -183,25 +202,28 @@ EspStream::Read EspStream::read(std::uint8_t* data, std::size_t capacity, std::s
         const auto response = openSegment();
         if (response != Error::None) return response == Error::Canceled ? Read::Canceled : Read::Failed;
     }
-    if (hls.prefixOffset < hls.prefix.size()) {
+    if (!hls.mp4 && hls.prefixOffset < hls.prefix.size()) {
         size = std::min(capacity, hls.prefix.size() - hls.prefixOffset);
         std::copy_n(hls.prefix.data() + hls.prefixOffset, size, data);
         hls.prefixOffset += size;
         return Read::Data;
     }
-    const auto result = readHttp(data, capacity, size);
+    const auto result = hls.mp4 ? readFragment(data, capacity, size) : readHttp(data, capacity, size);
     if (result == Read::End) {
         closeSocket();
         ++hls.next;
         return Read::Waiting;
     }
-    if (size > maxSegmentBytes - hls.segmentBytes) return Read::Failed;
-    hls.segmentBytes += size;
+    if (!hls.mp4) {
+        if (size > maxSegmentBytes - hls.segmentBytes) return Read::Failed;
+        hls.segmentBytes += size;
+    }
     return result;
 }
 
 StreamHeaders::Content EspStream::content() const {
-    return hls_ ? hls_->kind : headers_.content(url_.data());
+    if (!hls_) return headers_.content(url_.data());
+    return hls_->mp4 && hls_->kind == Content::Flac ? Content::FlacFrames : hls_->kind;
 }
 
 std::int64_t EspStream::idleTimeoutUs() const {
@@ -252,6 +274,14 @@ EspStream::Error EspStream::loadPlaylist() {
                 if (parsed == HlsPlaylist::Result::Invalid ||
                     (hls.kind != Content::Unsupported && parsed != HlsPlaylist::Result::Media)) return Error::Playlist;
                 hls.playlistUrl = url_;
+                if (hls.kind != Content::Unsupported) {
+                    if (hls.playlist.init.empty() != (hls.mp4 == nullptr)) return Error::HlsInit;
+                    if (hls.mp4) {
+                        StreamUrl current{};
+                        if (!resolveStreamUrl(url_.data(), hls.playlist.init, current) || current != hls.initUrl)
+                            return Error::HlsInit;
+                    }
+                }
                 hls.refreshAt = esp_timer_get_time() + hls.playlist.targetSeconds * 500000LL;
                 return Error::None;
             }
@@ -281,6 +311,10 @@ EspStream::Error EspStream::readPlaylist(StreamUrl& next) {
             return found ? Error::None : Error::Playlist;
         }
         hls.next = hls.playlist.sequence + (hls.playlist.ended || hls.playlist.count <= 3 ? 0 : hls.playlist.count - 3);
+        if (!hls.playlist.init.empty()) {
+            const auto response = openInitialization();
+            if (response != Error::None) return response;
+        }
         const auto response = openSegment();
         if (response == Error::None) headers_ = {};
         return response;
@@ -300,6 +334,132 @@ bool EspStream::readExact(std::uint8_t* data, std::size_t size, std::int64_t dea
     return size == 0;
 }
 
+bool EspStream::skipBytes(std::size_t size, std::int64_t deadline) {
+    std::uint8_t buffer[512];
+    while (size) {
+        const auto count = std::min(size, sizeof(buffer));
+        if (!readExact(buffer, count, deadline)) return false;
+        size -= count;
+    }
+    return true;
+}
+
+EspStream::Error EspStream::openInitialization() {
+    auto& hls = *hls_;
+    if (!resolveStreamUrl(hls.playlistUrl.data(), hls.playlist.init, hls.initUrl)) return Error::InvalidUrl;
+    auto* memory = heap_caps_malloc(sizeof(Fmp4Audio), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!memory) return Error::OutOfMemory;
+    hls.mp4 = new(memory) Fmp4Audio;
+    const auto response = openResource(hls.initUrl, false);
+    if (response != Error::None) return response;
+    if (headers_.hasInterval) return Error::HlsInit;
+    const auto deadline = esp_timer_get_time() + openTimeoutUs;
+    auto& mp4 = *hls.mp4;
+    std::size_t used = 0;
+    std::uint8_t extra;
+    while (esp_timer_get_time() < deadline) {
+        std::size_t got;
+        const auto result = used < mp4.metadata.size() ?
+            readHttp(mp4.metadata.data() + used, mp4.metadata.size() - used, got) : readHttp(&extra, 1, got);
+        if (result == Read::Canceled) return Error::Canceled;
+        if (result == Read::Failed) return Error::Connection;
+        if (result == Read::End) {
+            if (!mp4.init(mp4.metadata.data(), used)) return Error::HlsInit;
+            hls.kind = mp4.kind;
+            return Error::None;
+        }
+        if (got > mp4.metadata.size() - used) return Error::HlsInit;
+        used += got;
+    }
+    return Error::Connection;
+}
+
+EspStream::Read EspStream::nextFragment() {
+    auto& hls = *hls_;
+    auto& mp4 = *hls.mp4;
+    const auto deadline = esp_timer_get_time() + openTimeoutUs;
+    const auto failed = [&] { return cancel_.requested() ? Read::Canceled : Read::Failed; };
+    if (hls.segmentBytes < hls.fragmentEnd) {
+        if (!skipBytes(hls.fragmentEnd - hls.segmentBytes, deadline)) return failed();
+        hls.segmentBytes = hls.fragmentEnd;
+    }
+    bool haveMoof = false;
+    std::size_t moof = 0;
+    while (esp_timer_get_time() < deadline) {
+        std::uint8_t header[16];
+        std::size_t got;
+        const auto read = readHttp(header, 8, got);
+        if (read == Read::Waiting) continue;
+        if (read == Read::End) return haveMoof ? Read::Failed : Read::End;
+        if (read != Read::Data || !readExact(header + got, 8 - got, deadline)) return failed();
+        std::size_t length = boxWord(header), headerSize = 8;
+        if (length == 1) {
+            if (!readExact(header + 8, 8, deadline) || boxWord(header + 8)) return failed();
+            length = boxWord(header + 12);
+            headerSize = 16;
+        }
+        if (length < headerSize || length > maxSegmentBytes - hls.segmentBytes) return Read::Failed;
+        const auto start = hls.segmentBytes;
+        const auto end = start + length;
+        hls.segmentBytes += headerSize;
+        if (std::memcmp(header + 4, "moof", 4) == 0) {
+            const auto bytes = length - headerSize;
+            if (haveMoof || bytes > mp4.metadata.size() || !readExact(mp4.metadata.data(), bytes, deadline) ||
+                !mp4.fragment(mp4.metadata.data(), bytes)) return failed();
+            haveMoof = true;
+            moof = start;
+        } else if (std::memcmp(header + 4, "mdat", 4) == 0) {
+            if (!haveMoof || mp4.dataOffset > end - moof) return Read::Failed;
+            const auto audioStart = moof + mp4.dataOffset;
+            if (audioStart < hls.segmentBytes || mp4.dataSize > end - audioStart) return Read::Failed;
+            if (!skipBytes(audioStart - hls.segmentBytes, deadline)) return failed();
+            hls.segmentBytes = audioStart;
+            hls.fragmentEnd = end;
+            hls.sample = 0;
+            hls.sampleLeft = 0;
+            return Read::Data;
+        } else if (!skipBytes(length - headerSize, deadline)) return failed();
+        hls.segmentBytes = end;
+    }
+    return failed();
+}
+
+EspStream::Read EspStream::readFragment(std::uint8_t* data, std::size_t capacity, std::size_t& size) {
+    auto& hls = *hls_;
+    auto& mp4 = *hls.mp4;
+    if (!hls.sampleLeft && hls.sample == mp4.sampleCount) {
+        const auto result = nextFragment();
+        if (result != Read::Data) return result;
+    }
+    if (!hls.sampleLeft) {
+        hls.sampleLeft = mp4.sampleSize(hls.sample++);
+        hls.headerOffset = 0;
+        if (mp4.kind == Content::Aac) {
+            hls.sampleHeader = mp4.adts(hls.sampleLeft);
+            hls.headerSize = hls.sampleHeader.size();
+        } else {
+            // Preserve MP4 sample boundaries for the frame-based FLAC decoder.
+            hls.sampleHeader[0] = hls.sampleLeft >> 8;
+            hls.sampleHeader[1] = hls.sampleLeft & 255;
+            hls.headerSize = 2;
+        }
+    }
+    if (hls.headerOffset < hls.headerSize) {
+        size = std::min(capacity, hls.headerSize - hls.headerOffset);
+        std::copy_n(hls.sampleHeader.data() + hls.headerOffset, size, data);
+        hls.headerOffset += size;
+        if (size == capacity) return Read::Data;
+    }
+    std::size_t got;
+    const auto result = readHttp(data + size, std::min(capacity - size, hls.sampleLeft), got);
+    hls.segmentBytes += got;
+    hls.sampleLeft -= got;
+    size += got;
+    if (result == Read::End) return Read::Failed;
+    if (result == Read::Waiting && size) return Read::Data;
+    return result;
+}
+
 EspStream::Error EspStream::openSegment() {
     auto& hls = *hls_;
     StreamUrl url{};
@@ -309,6 +469,13 @@ EspStream::Error EspStream::openSegment() {
     const auto response = openResource(url, false);
     if (response != Error::None) return response;
     if (headers_.hasInterval) return Error::HlsFormat;
+    if (hls.mp4) {
+        hls.segmentBytes = hls.fragmentEnd = 0;
+        const auto result = nextFragment();
+        if (result == Read::Canceled) return Error::Canceled;
+        if (result != Read::Data) return Error::HlsFormat;
+        return Error::None;
+    }
     const auto deadline = esp_timer_get_time() + openTimeoutUs;
     auto& prefix = hls.prefix;
     auto readPrefix = [&] { return readExact(prefix.data(), prefix.size(), deadline); };
@@ -323,12 +490,7 @@ EspStream::Error EspStream::openSegment() {
         if (prefix[3] == 4 && (prefix[5] & 16)) tag += 10;
         if (tag > 65536) return Error::HlsFormat;
         hls.segmentBytes += tag + prefix.size();
-        std::uint8_t skip[512];
-        while (tag) {
-            const auto chunk = std::min(tag, sizeof(skip));
-            if (!readExact(skip, chunk, deadline)) return failed();
-            tag -= chunk;
-        }
+        if (!skipBytes(tag, deadline)) return failed();
         if (!readPrefix()) return failed();
     }
     const auto kind = prefix[0] == 0x47 ? Content::Ts :

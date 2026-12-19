@@ -51,7 +51,11 @@ private:
     Read readHttp(std::uint8_t* data, std::size_t capacity, std::size_t& size);
     Error readPlaylist(StreamUrl& url);
     Error loadPlaylist();
+    Error openInitialization();
     Error openSegment();
+    Read nextFragment();
+    Read readFragment(std::uint8_t* data, std::size_t capacity, std::size_t& size);
+    bool skipBytes(std::size_t size, std::int64_t deadline);
     bool readExact(std::uint8_t* data, std::size_t size, std::int64_t deadline);
 
     struct HlsSession;

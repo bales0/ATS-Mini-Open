@@ -45,7 +45,7 @@ std::string_view attribute(std::string_view attrs, std::string_view name) {
 } // namespace
 
 HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
-    variant = {};
+    variant = init = {};
     sequence = count = targetSeconds = 0;
     ended = false;
     if (body.empty() || body.size() > bodyLimit || body.find('\0') != std::string_view::npos) return Result::Invalid;
@@ -84,7 +84,8 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
             const auto codecs = attribute(attrs, "CODECS");
             nextAudioGroup = attribute(attrs, "AUDIO");
             nextBandwidth = 0;
-            if ((codecs.empty() || codecs.find("mp4a.40.") != std::string_view::npos) &&
+            if ((codecs.empty() || codecs.find("mp4a.40.") != std::string_view::npos ||
+                 codecs.find("fLaC") != std::string_view::npos || codecs.find("flac") != std::string_view::npos) &&
                 !number(attribute(attrs, "BANDWIDTH"), nextBandwidth))
                 nextBandwidth = 0;
         } else if (starts(line, "#EXT-X-TARGETDURATION:")) {
@@ -95,7 +96,11 @@ HlsPlaylist::Result HlsPlaylist::parse(std::string_view body) {
         } else if (starts(line, "#EXT-X-KEY:") || starts(line, "#EXT-X-SESSION-KEY:")) {
             if (attribute(line.substr(line.find(':') + 1), "METHOD") != "NONE") return Result::Encrypted;
         } else if (starts(line, "#EXT-X-MAP:")) {
-            return Result::InitSegment;
+            const auto attrs = line.substr(11);
+            const auto uri = attribute(attrs, "URI");
+            if (uri.empty()) return Result::Invalid;
+            if (!attribute(attrs, "BYTERANGE").empty() || (count && uri != init)) return Result::InitSegment;
+            init = uri;
         } else if (starts(line, "#EXT-X-BYTERANGE:") ||
                    starts(line, "#EXT-X-SKIP:") || line == "#EXT-X-GAP" || line == "#EXT-X-DISCONTINUITY") {
             return Result::Unsupported;
