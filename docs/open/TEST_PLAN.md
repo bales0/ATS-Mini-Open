@@ -57,7 +57,11 @@ V `cw-results.json` je SHA-256 každého společného PCM vstupu, výsledek obou
 
 Pro porovnání **NORMAL / AUTO DEEP** spusťte `tests/host/radio_replay.py --suite cw-deep`. Parametr `--cw-step1` přijímá uložený dekodér z kroku 1. Soubor `cw-deep-results.json` uvádí užitečné, škodlivé a neutrální náhrady, dotčené PCM vzorky, latenci a zkoušky nedostupné historie.
 
-Nezávislou akvizici ověřuje `tests/host/radio_replay.py --decoder <ats-ft8-pcm> --out build/cw-acquire --suite cw-acquire`. Volitelný parametr `--cw-rtty-pcm` přidá skutečný záznam RTTY. Sada pokrývá slabé zprávy bez výstupu NORMAL, frekvenční okraje, ruční rychlost do 60 WPM, krátké texty, šum a nosnou. Výsledky včetně hashů PCM a CER jsou v `cw-acquire-results.json`. Na přijímači navíc ověřte odezvu ovladače, přeladění uprostřed dávky a minimum volné paměti při souběhu s Wi-Fi.
+Nezávislou akvizici ověřuje `tests/host/radio_replay.py --decoder <ats-ft8-pcm> --out build/cw-acquire --suite cw-acquire`. Volitelný parametr `--cw-rtty-pcm` přidá skutečný záznam RTTY. Sada pokrývá slabé zprávy bez výstupu NORMAL, frekvenční okraje, ruční i automatickou rychlost do 60 WPM, krátké texty, drift, šum a nosnou. Výsledky včetně hashů PCM a CER jsou v `cw-acquire-results.json`. Volba `--suite cw --cw-wide` prověří rozšířené pásmo NORMAL.
+
+Na N8R2 a N16R8 ověřte CW v USB nebo LSB. Při souběhu s Wi-Fi si uložte výpis `/digital.json` před zkouškou a po pěti minutách slabého příjmu. Sledujte přírůstky mezer ADC, zahozených bloků a timeoutů. Změňte SSB filtr z 3 kHz na 500 Hz při ručním tónu nad 500 Hz a ověřte, že se po rozšíření filtru obnoví jeho příjem. Přelaďte ovladačem uprostřed dávky a ověřte, že do nové relace nepřibydou znaky z původního naladění.
+
+Vícekanálový replay spustíte přes `tests/host/radio_replay.py --decoder <ats-ft8-pcm> --out build/cw-acquire-x3 --suite cw-acquire-x3`. Parametr `--cw-rtty-pcm` přidá skutečný záznam RTTY. Při zkoušce na rádii začněte na N8R2 s 2 MiB PSRAM. Spusťte Auto x3 DEEP, porovnejte tři barvy s čísly kanálů v `/digital.tsv` a při změně naladění sledujte generace stanic v `/digital.json`. Během slabého příjmu ověřte ovladač a odezvu webu a po deseti minutách znovu odečtěte čítače ADC a timeoutů.
 
 Při zkoušce AUTO DEEP na přijímači sledujte i vytížený průběžný příjem. Po vypršení času na opravu má přijímač zobrazit původní znak a zachovat pořadí následujícího textu. Počet vypršených oprav je v diagnostice dekodéru.
 

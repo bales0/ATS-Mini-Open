@@ -69,6 +69,7 @@ struct Session {
   std::atomic<uint16_t> clockRevision{0};
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> dial{0};
+  std::atomic<uint16_t> cwUpper{2700};
   std::atomic<uint32_t> settleSince{0};
   std::array<int16_t *, StreamBuffers> buffers{};
   std::array<std::atomic<bool>, StreamBuffers> owned{};
@@ -1019,12 +1020,13 @@ void captureTask(void *) {
 void publish(const Window &window, float hz, float dt, float snrDb, float metric, const std::string &text,
              int64_t signalUs = 0, float duplicateHz = 18, bool requireCurrentClock = false,
              float duplicateCenterHz = NAN, float quality = NAN, float driftHz = NAN, bool appendText = false,
-             const ats::StationFields *station = nullptr, uint8_t cwChannel = 0) {
+             const ats::StationFields *station = nullptr, uint8_t cwChannel = 0, uint32_t cwGeneration = 0) {
   if(text.empty()) return;
   size_t pos = 0;
   do {
     Result result{window.utcUs, hz, dt, snrDb, metric, {}, signalUs, quality, driftHz};
     result.cwChannel = cwChannel;
+    result.cwChannelGeneration = cwGeneration;
     size_t written = 0;
     const size_t width = isFt(session.config.mode) ? sizeof(result.text) - 1 : 47;
     while(pos < text.size() && written < width) {
@@ -1067,7 +1069,7 @@ void publish(const Window &window, float hz, float dt, float snrDb, float metric
       if(appendText && output.count) {
         for(unsigned i = 0; i < (cwChannel ? output.count : 1u); ++i) {
           auto &previous = output.history[(historyWrite + HistoryRows - 1 - i) % HistoryRows];
-          if(previous.cwChannel != cwChannel) continue;
+          if(previous.cwChannel != cwChannel || previous.cwChannelGeneration != cwGeneration) continue;
           const auto size = std::strlen(previous.text);
           if(size + written <= width) {
             std::memcpy(previous.text + size, result.text, written + 1);
@@ -1343,23 +1345,66 @@ struct CwFollowUp {
   std::unique_ptr<ats::CwRepairWorkspace, decltype(&std::free)> scratch;
   ats::CwRepair repair;
   std::unique_ptr<ats::CwAcquisition> acquisition;
+  const bool multiple;
+  struct Lane {
+    CwChannelStatus status{};
+    uint64_t published = 0;
+  };
+  std::array<Lane, CwChannels> lanes{};
   bool &newLine;
   Window latest{};
   uint32_t revision = 0;
   uint64_t clockStableFrom = 0;
   uint64_t nextAcquisition = 0, recoveredFrom = 0, recoveredUntil = 0;
+  uint64_t publishedUntil = 0, strongUntil = 0;
   float recoveredTone = 0;
+  float observedTone = 0;
+  unsigned weakMarks = 0;
   int64_t acquisitionDeadline = 0;
   unsigned recoveredCharacters = 0;
 
-  CwFollowUp(ats::CwRepairWorkspace *storage, bool manualTone, bool &line)
-    : scratch(storage, &std::free), repair(*storage, manualTone), newLine(line) {
+  CwFollowUp(ats::CwRepairWorkspace *storage, bool manualTone, bool &line, bool multi)
+    : scratch(storage, &std::free), repair(*storage, manualTone), multiple(multi), newLine(line) {
     portENTER_CRITICAL(&history.lock);
     revision = history.revision;
     portEXIT_CRITICAL(&history.lock);
   }
 
+  void publishLane(const ats::CwEvent &event, bool recovered) {
+    if(event.channel >= lanes.size() || !event.channelGeneration || latest.generation != session.generation) return;
+    auto &lane = lanes[event.channel];
+    if(lane.status.generation && event.channelGeneration < lane.status.generation) return;
+    const bool newIdentity = lane.status.generation != event.channelGeneration;
+    if(newIdentity) lane = {};
+    if(event.end <= lane.published || event.begin + 240 < lane.published || (!lane.published && event.character == ' ')) return;
+    auto window = latest;
+    const auto offset = (int64_t(event.end) - int64_t(window.sampleIndex)) * Microseconds / Rate;
+    if(window.utcUs) window.utcUs = event.end >= clockStableFrom ? window.utcUs + offset : NoUtc;
+    reportSignal(window.generation, Signal::Data, esp_timer_get_time(), 450000);
+    publish(window, event.toneHz, 0, NAN, event.wpm, std::string(1, event.character), window.sampleUs + offset,
+            18, false, NAN, event.quality, NAN, lane.published != 0, nullptr, event.channel + 1, event.channelGeneration);
+    lane.published = event.end;
+    const bool newCharacter = recovered && event.character != ' ';
+    lane.status = {event.toneHz, event.wpm, ats::CwSync::Locked, event.channelGeneration,
+                   std::isfinite(event.quality) ? event.quality : lane.status.quality, recovered,
+                   lane.status.recoveredChars + newCharacter};
+    if(newCharacter) ++recoveredCharacters;
+  }
+
+  std::array<CwChannelStatus, CwChannels> laneStatus() const {
+    std::array<CwChannelStatus, CwChannels> out{};
+    const auto now = latest.sampleIndex + latest.size;
+    for(unsigned i = 0; i < lanes.size(); ++i) {
+      const auto &lane = lanes[i];
+      if(now > lane.published + 6 * Rate) continue;
+      out[i] = lane.status;
+      if(now > lane.published + Rate) out[i].sync = ats::CwSync::Holdover;
+    }
+    return out;
+  }
+
   void publishCharacter(const ats::CwEvent &event, bool recovered) {
+    if(event.end < publishedUntil) return;
     auto window = latest;
     const auto time = window.sampleUs + (int64_t(event.end) - int64_t(window.sampleIndex)) * Microseconds / Rate;
     const auto ready = recovered ? esp_timer_get_time() :
@@ -1369,6 +1414,7 @@ struct CwFollowUp {
     reportSignal(window.generation, Signal::Data, ready, 450000);
     publish(window, event.toneHz, 0, NAN, event.wpm, std::string(1, event.character), time,
             18, false, NAN, event.quality, NAN, !newLine);
+    publishedUntil = std::max(publishedUntil, event.end);
     newLine = false;
   }
 
@@ -1384,12 +1430,26 @@ struct CwFollowUp {
 
   static void accept(void *context, const ats::CwEvent &event) {
     auto &job = *static_cast<CwFollowUp *>(context);
+    if(job.multiple) {
+      auto tagged = event;
+      if(job.acquisition && job.acquisition->assignLive(job.latest.generation, tagged))
+        job.publishLane(tagged, false);
+      return;
+    }
     if(job.acquisition) {
       if(event.end + 240 >= job.recoveredFrom && event.begin < job.recoveredUntil &&
          event.end <= job.recoveredUntil + 240 && fabsf(event.toneHz - job.recoveredTone) < 45) return;
       if(event.character != ' ') {
-        job.acquisition->cancel();
-        job.nextAcquisition = event.ready + ats::CwAcquisition::windowSamples;
+        const bool unstable = job.observedTone > 0 && fabsf(event.toneHz - job.observedTone) >= 28;
+        job.observedTone = event.toneHz;
+        if(event.uncertain || !std::isfinite(event.quality) || event.quality < .58f || unstable)
+          job.weakMarks = std::min(job.weakMarks + 2, 6u);
+        else if(job.weakMarks)
+          --job.weakMarks;
+        else {
+          job.strongUntil = event.ready + 2 * Rate;
+          job.acquisition->cancel();
+        }
       }
     }
     job.repair.submit(event, publishEvent, context);
@@ -1397,8 +1457,12 @@ struct CwFollowUp {
 
   static void publishRecovered(void *context, const ats::CwEvent &event) {
     auto &job = *static_cast<CwFollowUp *>(context);
-    if(!session.requested || job.latest.generation != session.generation || event.end <= job.recoveredUntil) return;
-    if(event.begin + 240 < job.recoveredUntil) return;
+    if(job.multiple) { job.publishLane(event, true); return; }
+    if(!session.requested || job.latest.generation != session.generation || event.end <= job.publishedUntil) return;
+    // History is append-only. An older or partly overlapping result must not
+    // displace even an uncertain character that has already been published.
+    if(event.begin + 240 < job.publishedUntil) return;
+    if(event.character == ' ' && job.newLine) return;
     if(!job.recoveredUntil || event.begin > job.recoveredUntil + Rate || fabsf(event.toneHz - job.recoveredTone) >= 45) {
       job.recoveredFrom = event.begin;
       job.recoveredTone = event.toneHz;
@@ -1421,6 +1485,10 @@ struct CwFollowUp {
     nextAcquisition = sampleIndex + ats::CwAcquisition::windowSamples;
     recoveredFrom = recoveredUntil = 0;
     recoveredTone = 0;
+    publishedUntil = strongUntil = 0;
+    observedTone = 0;
+    weakMarks = 0;
+    lanes = {};
   }
 
   bool pending() const { return repair.pending() || (acquisition && acquisition->pending()); }
@@ -1503,7 +1571,7 @@ struct CwFollowUp {
     else if(acquisition && history.enabled) {
       const auto end = latest.sampleIndex + latest.size;
       if(acquisition->pending() && started >= acquisitionDeadline) acquisition->cancel(true);
-      if(!acquisition->pending() && end >= nextAcquisition) {
+      if(!acquisition->pending() && end >= nextAcquisition && (multiple || end >= strongUntil || weakMarks >= 4)) {
         acquisition->start(latest.generation, end);
         nextAcquisition = end + 2 * Rate;
         acquisitionDeadline = started + 1500000;
@@ -1739,7 +1807,7 @@ void decoderTask(void *) {
                                             KeyboardReception::report, &keyboardReception);
     } else if(cfg.mode == Mode::Cw) {
       static_assert(CwChannels == ats::CwStream::channels);
-      cw = std::make_unique<ats::CwStream>(Rate, cfg.cwTone, cfg.cwWpm, cfg.cwMultiple(), cfg.cwRepair);
+      cw = std::make_unique<ats::CwStream>(Rate, cfg.cwTone, cfg.cwWpm, cfg.cwMultiple(), true, cfg.cwAcquireUpper);
       if(cfg.cwRepair) {
         const std::lock_guard<std::mutex> guard(recordingMutex);
         constexpr auto bytes = sizeof(ats::CwRepairWorkspace);
@@ -1748,11 +1816,13 @@ void decoderTask(void *) {
             heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
           if(scratch) {
             new(scratch) ats::CwRepairWorkspace;
-            cwFollowUp.reset(new(std::nothrow) CwFollowUp(scratch, cfg.cwTone != 0, cwNewLine));
+            cwFollowUp.reset(new(std::nothrow) CwFollowUp(scratch, cfg.cwTone != 0, cwNewLine, cfg.cwDeepMultiple()));
             if(!cwFollowUp) std::free(scratch);
             else {
-              try { cwFollowUp->acquisition = std::make_unique<ats::CwAcquisition>(cfg.cwTone, cfg.cwWpm, cfg.cwAcquireUpper); }
+              try { cwFollowUp->acquisition = std::make_unique<ats::CwAcquisition>(cfg.cwTone, cfg.cwWpm,
+                                                                                 cfg.cwAcquireUpper, cfg.cwDeepMultiple()); }
               catch(const std::bad_alloc &) { /* Keep the existing character repair available. */ }
+              if(cfg.cwDeepMultiple() && !cwFollowUp->acquisition) cwFollowUp.reset();
             }
           }
           if(!cwFollowUp) history.release();
@@ -1912,12 +1982,15 @@ void decoderTask(void *) {
           portEXIT_CRITICAL(&snapshotLock);
         } else if(cw) {
           if(!continuous) {
+            const auto upper = session.cwUpper.load();
+            cw->setUpperTone(upper);
             cw->reset(window.sampleIndex);
             if(cwFollowUp) {
               if(cwFollowUp->latest.generation == window.generation)
                 cwFollowUp->repair.finish(window.sampleIndex, CwFollowUp::publishEvent, cwFollowUp.get());
               cwFollowUp->repair.reset(window.generation, window.sampleIndex);
               cwFollowUp->resetAcquisition(window.sampleIndex);
+              if(cwFollowUp->acquisition) cwFollowUp->acquisition->setUpperTone(upper);
             }
             cwNewLine = true;
             reportSignal(window.generation, Signal::None, 0, 0);
@@ -1978,7 +2051,7 @@ void decoderTask(void *) {
             output.cwWpm = status.wpm;
             output.cwQuality = status.quality;
             output.cwSync = status.sync;
-            output.cwChannels = channels;
+            output.cwChannels = cwFollowUp && cwFollowUp->multiple ? cwFollowUp->laneStatus() : channels;
           }
           portEXIT_CRITICAL(&snapshotLock);
         } else if(rtty) {
@@ -2190,6 +2263,7 @@ bool start(const Config &config) {
   if(session.adcFault || session.capturing || session.decoding || session.requested || config.mode == Mode::Back) return false;
   clearResources();
   session.config = config;
+  session.cwUpper = config.cwAcquireUpper;
   session.settleSince = millis();
   session.rfBusy = false;
   takeOverflow();
@@ -2297,6 +2371,7 @@ void setRfBusy(bool busy) {
 void setDial(uint32_t hz, int sideband) {
   session.dial = (hz << 2) | uint32_t(sideband + 1);
 }
+void setCwUpper(uint16_t hz) { session.cwUpper = hz; }
 
 bool digitalMonitoring() {
   if(!session.requested || session.rfBusy || !session.capturing) return false;

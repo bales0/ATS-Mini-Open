@@ -13,6 +13,7 @@ FM RDS and Internet radio display accented characters in station names and progr
 Internet radio checks channels in the other FM band first when reception is limited to one band. Auto and fixed channel choices are ordered by estimated output strength.
 Opening Internet radio silences the receiver until playback starts or the screen closes.
 FM reception can be limited to CCIR, OIRT or both.
+The tuning scale follows the selected FM range and shows a gap between OIRT and CCIR when both are enabled.
 Settings offers a choice of Local FM deviation.
 In Local FM lab mode, show when playback starts and when the stream finishes.
 Tune the receiver and see its frequency directly in the Local FM lab menu.

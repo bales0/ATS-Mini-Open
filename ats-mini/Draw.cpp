@@ -275,6 +275,52 @@ void drawFrequency(uint32_t freq, int x, int y, int ux, int uy, uint8_t hl)
 //
 // Draw tuner scale
 //
+static void drawFmScale(uint32_t freq)
+{
+  constexpr uint32_t step = 100000;
+  constexpr int tickPixels = 8;
+  constexpr int labelMargin = 32;
+  constexpr uint32_t edgeLabelSpacing = 6 * step;
+  const FmScaleAxis axis{fmReception.load(), 200000};
+  const auto tuned = axis.position(freq);
+  const auto scaleX = [&](uint32_t hz) {
+    return DISPLAY_WIDTH / 2 + int((int64_t(axis.position(hz)) - tuned) * tickPixels / step);
+  };
+  for(bool oirt : {true, false})
+  {
+    if(!axis.includes(oirt)) continue;
+    const auto range = fmRange(oirt);
+    const int left = scaleX(range.low);
+    const int hiddenTicks = left < -labelMargin ? (-labelMargin - left) / tickPixels : 0;
+    uint32_t tick = ((range.low + step - 1) / step + hiddenTicks) * step;
+    for(; tick <= range.high; tick += step)
+    {
+      const int x = scaleX(tick);
+      if(x >= DISPLAY_WIDTH + labelMargin) break;
+      if(tick == range.low || tick == range.high) continue;
+      const bool major = tick % (10 * step) == 0;
+      const bool middle = tick % (5 * step) == 0;
+      const int top = major ? 150 : middle ? 155 : 160;
+      const auto color = x == DISPLAY_WIDTH / 2 ? TH.scale_pointer : TH.scale_line;
+      spr.drawFastVLine(x, top, 170 - top, color);
+      if(middle) spr.drawFastVLine(x + 1, top, 170 - top, color);
+      if(major && tick - range.low >= edgeLabelSpacing && range.high - tick >= edgeLabelSpacing)
+        spr.drawFloat(tick / 1000000.0, 1, x, 140, FONT_SMALL);
+    }
+
+    for(bool high : {false, true})
+    {
+      const auto edge = high ? range.high : range.low;
+      const int x = scaleX(edge);
+      if(x < -labelMargin || x >= DISPLAY_WIDTH + labelMargin) continue;
+      spr.drawFastVLine(x, 150, 20, x == DISPLAY_WIDTH / 2 ? TH.scale_pointer : TH.scale_line);
+      spr.setTextDatum(high ? MR_DATUM : ML_DATUM);
+      spr.drawFloat(edge / 1000000.0, 1, x, 140, FONT_SMALL);
+      spr.setTextDatum(MC_DATUM);
+    }
+  }
+}
+
 void drawScale(uint32_t freq)
 {
   // Scale pointer
@@ -284,12 +330,14 @@ void drawScale(uint32_t freq)
   spr.setTextDatum(MC_DATUM);
   spr.setTextColor(TH.scale_text);
 
+  if(currentMode == FM) return drawFmScale(freq);
+
   // Extra frequencies to draw outside the screen boundaries
   // (ensures frequency numbers don't disappear at the edges)
   int16_t slack = 3;
 
   // Scale offset
-  const uint32_t step = currentMode == FM ? 100000 : 10000;
+  const uint32_t step = 10000;
   int16_t offset = (uint64_t)(freq % step) * 8 / step + slack * 8;
 
   // Start drawing frequencies from the left
@@ -312,9 +360,7 @@ void drawScale(uint32_t freq)
       {
         spr.drawLine(x, 169, x, 150, lineColor);
         spr.drawLine(x + 1, 169, x + 1, 150, lineColor);
-        if(currentMode == FM)
-          spr.drawFloat(tickFreq / 1000000.0, 1, x, 140, FONT_SMALL);
-        else if(tickFreq >= 1000000)
+        if(tickFreq >= 1000000)
           spr.drawFloat(tickFreq / 1000000.0, 3, x, 140, FONT_SMALL);
         else
           spr.drawNumber(tickFreq / 1000, x, 140, FONT_SMALL);

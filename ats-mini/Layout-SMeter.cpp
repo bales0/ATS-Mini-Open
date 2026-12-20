@@ -47,12 +47,36 @@ static int getInterpolatedStrength(int rssi)
 //
 static void drawSmallScale(uint32_t freq, int y)
 {
-  const Band *band = getCurrentBand();
-  uint32_t minFreq = band->minimumFreq;
-  uint32_t maxFreq = band->maximumFreq;
   const uint16_t scaleStart = 51;
   const uint16_t scaleEnd = 269;
 
+  if(currentMode == FM)
+  {
+    const FmScaleAxis axis{fmReception.load(), 1600000};
+    const auto span = axis.position(axis.high());
+    const auto scaleX = [&](uint32_t hz) {
+      return scaleStart + int(uint64_t(scaleEnd - scaleStart) * axis.position(hz) / span);
+    };
+    for(bool oirt : {true, false})
+    {
+      if(!axis.includes(oirt)) continue;
+      const auto range = fmRange(oirt);
+      const int left = scaleX(range.low), right = scaleX(range.high);
+      for(int x = left + 3; x <= right - 3; x += 2) spr.drawPixel(x, y, TH.scale_line);
+      spr.drawCircle(left, y, 3, TH.scale_line);
+      spr.drawCircle(right, y, 3, TH.scale_line);
+    }
+    spr.fillCircle(scaleX(freq), y, 3, TH.scale_pointer);
+    spr.setTextColor(TH.scale_text);
+    spr.setTextDatum(MC_DATUM);
+    spr.drawFloat(axis.low() / 1000000.0, 2, scaleStart - 27, y, FONT_SMALL);
+    spr.drawFloat(axis.high() / 1000000.0, 2, scaleEnd + 27, y, FONT_SMALL);
+    return;
+  }
+
+  const Band *band = getCurrentBand();
+  uint32_t minFreq = band->minimumFreq;
+  uint32_t maxFreq = band->maximumFreq;
   for(int i=scaleStart+3; i<=scaleEnd-3; i+=2) spr.drawPixel(i, y, TH.scale_line);
   spr.drawCircle(scaleStart, y, 3, TH.scale_line);
   spr.drawCircle(scaleEnd, y, 3, TH.scale_line);

@@ -30,3 +30,5 @@ CW v USB a LSB umožňuje doladění po 10 Hz přímo na obrazovce dekodéru. Vo
 Volitelný CW AUTO DEEP znovu prověří nejisté znaky. Když opravu nestihne, zobrazí původní znak v pořadí textu.
 CW AUTO DEEP může obnovit část zprávy ze slabého signálu, i když běžný průchod žádný znak nepřečetl. Na displeji ukazuje počet samostatně obnovených znaků.
 CW AUTO DEEP hledá v širším zvukovém pásmu a může obnovit i krátký izolovaný přenos. Při ruční volbě tónu a vyšší rychlosti se přizpůsobí délce značek.
+CW NORMAL i Auto x3 využívají širší pásmo podle zvoleného SSB filtru. AUTO DEEP zkouší obnovit slabý text i mezi ojedinělými znaky NORMAL a automaticky přizpůsobuje analýzu rychlejším značkám.
+Volba Auto x3 DEEP obnovuje slabý CW text až ze tří stanic a zobrazuje jej v samostatných barevných řádcích.

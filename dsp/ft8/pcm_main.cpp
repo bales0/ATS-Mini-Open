@@ -200,7 +200,7 @@ std::vector<std::int16_t> readAudio(int rate, unsigned seconds) {
     return pcm;
 }
 
-void acquireCw(float tone, float wpm, float upper) {
+void acquireCw(float tone, float wpm, float upper, bool multiple) {
     constexpr unsigned rate = 12000;
     constexpr std::uint64_t begin = 8 * rate - 1200, end = begin + ats::CwAcquisition::windowSamples;
     const auto pcm = readAudio(rate, 4);
@@ -209,7 +209,7 @@ void acquireCw(float tone, float wpm, float upper) {
     std::vector<std::int16_t> storage(8 * rate);
     ats::PcmHistory history(storage.data(), storage.size());
     history.append(begin, 1, pcm.data(), pcm.size());
-    ats::CwAcquisition decoder(tone, wpm, upper);
+    ats::CwAcquisition decoder(tone, wpm, upper, multiple);
     decoder.start(1, end);
     const auto read = [](void* context, std::uint64_t first, std::uint64_t last, std::uint32_t epoch,
                          std::uint64_t offset, std::size_t count, std::int16_t* out) {
@@ -217,12 +217,14 @@ void acquireCw(float tone, float wpm, float upper) {
         const auto status = pcm.status(first, last, epoch);
         return status == ats::PcmRangeStatus::Ready && count ? pcm.copy(offset, count, epoch, out) : status;
     };
-    const auto write = [](void*, const ats::CwEvent& e) {
+    const auto write = [](void* context, const ats::CwEvent& e) {
         std::cout << e.begin - begin << '\t' << e.end - begin << '\t' << e.toneHz << '\t'
-                  << e.wpm << '\t' << int(e.character) << '\n';
+                  << e.wpm << '\t' << int(e.character);
+        if (*static_cast<bool*>(context)) std::cout << '\t' << unsigned(e.channel + 1) << '\t' << e.channelGeneration;
+        std::cout << '\n';
     };
     unsigned slices = 0;
-    while (decoder.pending() && slices++ < 1200) decoder.work(read, &history, write, nullptr);
+    while (decoder.pending() && slices++ < 1200) decoder.work(read, &history, write, &multiple);
     if (decoder.pending()) throw std::runtime_error("CW acquisition did not finish in the replay budget");
     const auto& stats = decoder.stats();
     std::cerr << "cw_acquire slices=" << slices << " workspace_bytes=" << decoder.workspaceBytes()
@@ -400,13 +402,15 @@ void decodeImage(int argc, char** argv) {
 void decodeText(int argc, char** argv, const Replay* replay) {
     std::string_view mode = argv[1];
     const bool cwEvents = mode == "cw-events";
-    const bool cwStream = mode == "cw" || mode == "cw-events";
+    const bool cwMultiple = mode == "cw-wide-x3";
+    const bool cwWide = mode == "cw-wide" || cwMultiple;
+    const bool cwStream = mode == "cw" || cwEvents || cwWide;
     const bool historyTrial = cwEvents && replay && replay->autoDeep && argc == 6;
-    if (mode == "cw-events" || mode == "cw-window") mode = "cw";
+    if (cwEvents || cwWide || mode == "cw-window") mode = "cw";
     const double pskBaud = mode == "psk31" ? 31.25 : mode == "psk63" ? 62.5 :
                            mode == "psk125" ? 125 : mode == "psk250" ? 250 : 0;
     const bool psk = pskBaud != 0;
-    if ((mode == "cw" && argc != 5 && !historyTrial) || (psk && argc != 4) || (mode == "dtmf" && argc != 3) ||
+    if ((mode == "cw" && argc != (cwWide ? 6 : 5) && !historyTrial) || (psk && argc != 4) || (mode == "dtmf" && argc != 3) ||
         (mode == "rtty" && argc != 7) || (mode == "navtex" && argc != 5) ||
         (mode != "cw" && !psk && mode != "rtty" && mode != "navtex" && mode != "dtmf")) {
         throw std::invalid_argument("unknown decoder mode or invalid arguments");
@@ -427,11 +431,11 @@ void decodeText(int argc, char** argv, const Replay* replay) {
     }
     const double tone = std::stod(argv[3]);
     if (cwStream) {
-        const bool events = std::string_view(argv[1]) == "cw-events";
+        const bool events = cwEvents || cwWide;
         const bool deep = replay && replay->autoDeep;
         if (deep && rate != 12000) throw std::invalid_argument("CW AUTO DEEP requires 12 kHz PCM");
-        ats::CwStream decoder(rate, tone, std::stod(argv[4]));
-        struct Format { bool events, deep; } format{events, deep};
+        ats::CwStream decoder(rate, tone, std::stod(argv[4]), cwMultiple, cwWide, cwWide ? std::stof(argv[5]) : 0);
+        struct Format { bool events, deep, wide; } format{events, deep, cwWide};
         const auto output = [](void* context, const ats::CwEvent& event) {
             const auto& format = *static_cast<const Format*>(context);
             if (format.events) {
@@ -439,6 +443,7 @@ void decodeText(int argc, char** argv, const Replay* replay) {
                           << int(event.character) << '\t' << event.toneHz << '\t' << event.wpm
                           << '\t' << event.quality << '\t' << event.uncertain;
                 if (format.deep) std::cout << '\t' << event.repaired;
+                if (format.wide) std::cout << '\t' << unsigned(event.channel);
                 std::cout << '\n';
             } else std::cout << event.character;
         };
@@ -773,10 +778,11 @@ int main(int argc, char** argv) {
             if (replay) replayFt(protocol, rate, *replay);
             else decodeFt(protocol, rate);
         }
-        else if (mode == "cw-acquire") {
+        else if (mode == "cw-acquire" || mode == "cw-acquire-x3") {
             if (replay || (argc != 4 && argc != 5))
                 throw std::invalid_argument("usage: cw-acquire TONE_HZ WPM [UPPER_HZ] (0 = automatic)");
-            acquireCw(std::stof(argv[2]), std::stof(argv[3]), argc == 5 ? std::stof(argv[4]) : ats::CwAcquisition::maxTone);
+            acquireCw(std::stof(argv[2]), std::stof(argv[3]), argc == 5 ? std::stof(argv[4]) : ats::CwAcquisition::maxTone,
+                      mode == "cw-acquire-x3");
         }
         else if (mode == "mt63-1000s" || mode == "mt63-1000l") {
             if (argc != 4) throw std::invalid_argument("usage: mt63-1000s|mt63-1000l RATE CENTER_HZ");

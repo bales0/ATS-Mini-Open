@@ -203,7 +203,8 @@ void fieldValue(int index, char *out, size_t size) {
     case 1: {
       const auto tone = settings.cwRepair && settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
       if(tone) snprintf(out, size, "%u Hz", tone);
-      else snprintf(out, size, "%s", settings.cwRepair ? "Auto 1 (DEEP)" : settings.cwMulti ? "Auto x3" : "Auto x1");
+      else snprintf(out, size, "%s", settings.cwRepair ? (settings.cwDeepMulti ? "Auto x3 DEEP" : "Auto x1 DEEP") :
+                    settings.cwMulti ? "Auto x3" : "Auto x1");
       break;
     }
     case 2: if(settings.cwWpm) snprintf(out, size, "%u WPM", settings.cwWpm); else snprintf(out, size, "Auto"); break;
@@ -262,14 +263,18 @@ void adjust(int amount) {
         const int low = ats::CwAcquisition::minTone;
         const int high = isSSB() ? std::min(int(getCurrentBandwidth()->hz), ats::CwAcquisition::maxTone) :
                                   ats::CwAcquisition::maxTone;
-        const int selection = tone ? (tone - low) / 10 + 1 : 0;
-        const int next = std::clamp(selection + amount, 0, 1 + (high - low) / 10);
-        settings.cwDeepTone = next ? low + 10 * (next - 1) : 0;
+        const int selection = tone ? (tone - low) / 10 + 2 : settings.cwDeepMulti;
+        const int next = std::clamp(selection + amount, 0, 2 + (high - low) / 10);
+        settings.cwDeepTone = next >= 2 ? low + 10 * (next - 2) : 0;
+        if(next < 2) settings.cwDeepMulti = next == 1;
         break;
       }
-      const int selection = settings.cwTone ? (settings.cwTone - ats::CwMinTone) / 10 + 2 : !settings.cwMulti;
-      const int next = std::clamp(selection + amount, 0, 2 + (ats::CwMaxTone - ats::CwMinTone) / 10);
-      settings.cwTone = next >= 2 ? ats::CwMinTone + 10 * (next - 2) : 0;
+      const int low = ats::CwAcquisition::minTone;
+      const int high = isSSB() ? std::min(int(getCurrentBandwidth()->hz), ats::CwAcquisition::maxTone) :
+                                ats::CwAcquisition::maxTone;
+      const int selection = settings.cwTone ? (settings.cwTone - low) / 10 + 2 : !settings.cwMulti;
+      const int next = std::clamp(selection + amount, 0, 2 + (high - low) / 10);
+      settings.cwTone = next >= 2 ? low + 10 * (next - 2) : 0;
       if(next < 2) settings.cwMulti = next == 0;
       break;
     }
@@ -420,17 +425,24 @@ void drawResults(const digital::Snapshot &data) {
       const digital::Result *entry = nullptr;
       for(int j = row; j < data.count && !entry; ++j) {
         const auto &candidate = historyAt(data, j);
-        if(candidate.cwChannel == i + 1) entry = &candidate;
+        if(candidate.cwChannel == i + 1 && (row > 0 || !data.cwAcquireAvailable ||
+                                            candidate.cwChannelGeneration == lane.generation)) entry = &candidate;
       }
       if(lane.toneHz > 0) {
         const int marker = ChartX + lroundf(lane.toneHz * 2 / digital::SpectrumBinHz);
-        spr.drawFastVLine(marker, ChartY, lane.sync == ats::CwSync::Acquiring ? 8 : 20, colors[i]);
+        if(marker >= ChartX && marker < ChartX + ChartWidth)
+          spr.drawFastVLine(marker, ChartY, lane.sync == ats::CwSync::Acquiring ? 8 : 20, colors[i]);
       }
       const bool showingHistory = row > 0;
       const float hz = entry && (showingHistory || !lane.toneHz) ? entry->hz : lane.toneHz;
       const float wpm = entry && (showingHistory || !lane.toneHz) ? entry->metric : lane.wpm;
       char label[22], line[65];
-      if(hz && wpm) snprintf(label, sizeof(label), "%.0fHz %.0f", hz, wpm);
+      if(hz && wpm) {
+        if(settings.cwDeepMultiple() && lane.quality > 0 && !lane.recovered && !showingHistory)
+          snprintf(label, sizeof(label), "%.0fHz %.0f Q%.1f", hz, wpm, lane.quality);
+        else snprintf(label, sizeof(label), "%.0fHz %.0f%s", hz, wpm,
+                      lane.recovered ? " D" : lane.sync == ats::CwSync::Holdover ? " ~" : "");
+      }
       else if(hz) snprintf(label, sizeof(label), "%.0fHz", hz);
       else snprintf(label, sizeof(label), "%s", tr("Search", "Hledani"));
       const bool sameTone = showingHistory || !lane.toneHz || (entry && fabsf(entry->hz - lane.toneHz) < 55);
@@ -649,7 +661,12 @@ void digitalDiscontinuity() { digital::invalidate(); }
 void digitalSetRfBusy(bool busy) {
   if(busy) ++rfDepth;
   else if(rfDepth) --rfDepth;
-  if(!rfDepth) digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
+  if(!rfDepth) {
+    digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
+    const auto upper = isSSB() ? std::min(unsigned(getCurrentBandwidth()->hz), unsigned(ats::CwAcquisition::maxTone)) :
+                                unsigned(ats::CwAcquisition::maxTone);
+    digital::setCwUpper(upper);
+  }
   digital::setRfBusy(rfDepth != 0);
 }
 
@@ -778,9 +795,10 @@ bool digitalClick(bool shortPress) {
     if(digital::hasStationFields(settings.mode)) dxHome = dx::home();
     digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
     auto active = settings;
-    if(active.mode == Mode::Cw && active.cwRepair) {
-      if(active.cwDeepTone != UINT16_MAX) active.cwTone = active.cwDeepTone;
+    if(active.mode == Mode::Cw) {
+      if(active.cwRepair && active.cwDeepTone != UINT16_MAX) active.cwTone = active.cwDeepTone;
       if(isSSB()) active.cwAcquireUpper = std::min(unsigned(getCurrentBandwidth()->hz), unsigned(ats::CwAcquisition::maxTone));
+      if(active.cwTone > active.cwAcquireUpper) active.cwTone = 0;
     }
     if(digital::start(active)) receiverCaptureAudio(true);
   }
@@ -890,7 +908,8 @@ void digitalDraw() {
   char recovered[24] = "";
   if(cwDeep && data.cwAcquireRecovered) snprintf(recovered, sizeof(recovered), "AUTO DEEP +%lu",
                                                (unsigned long)data.cwAcquireRecovered);
-  const char *depthLabel = settings.mode == Mode::Cw && settings.cwMultiple() ? tr("Up to 3 tones", "Az 3 tony") :
+  const char *depthLabel = cwDeep && settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
+                           settings.mode == Mode::Cw && settings.cwMultiple() ? tr("Up to 3 tones", "Az 3 tony") :
                            !autoDeep ? "" : recovered[0] ? recovered : data.deepAvailable ? "AUTO DEEP" :
                            cwDeep ? tr("NORMAL (no DEEP)", "NORMAL (bez DEEP)") : "NORMAL";
   char wsprLabel[24] = "";
@@ -980,15 +999,16 @@ String digitalExport() {
   const auto data = std::unique_ptr<digital::Snapshot>(new(std::nothrow) digital::Snapshot);
   if(!data) return {};
   digital::snapshot(*data);
-  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\tsignal_mono_us\tdecode_quality\tdrift_hz\trf_hz\tsender\tlocator\treport\n";
+  String content = "mode\tutc_epoch_us\taudio_hz\tdt_estimate_s\tsnr_estimate_db_2500hz\tsync_score_or_speed\ttext\tsignal_mono_us\tdecode_quality\tdrift_hz\trf_hz\tsender\tlocator\treport\tcw_channel\tcw_channel_generation\n";
   if(!content.reserve(3600)) return {};
   for(int i = data->count - 1; i >= 0; --i) {
     const auto &item = historyAt(*data, i);
     char line[256];
     const char *mode = modeName(data->mode);
-    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\t%lld\t%.3f\t%.2f\t%lu\t%s\t%s\t%s\n",
+    snprintf(line, sizeof(line), "%s\t%lld\t%.1f\t%+.3f\t%.1f\t%.2f\t%s\t%lld\t%.3f\t%.2f\t%lu\t%s\t%s\t%s\t%u\t%lu\n",
              mode, (long long)item.utcUs, item.hz, item.dt, item.snrDb, item.metric, item.text,
-             (long long)item.signalUs, item.quality, item.driftHz, (unsigned long)item.rfHz, item.sender, item.grid, item.report);
+             (long long)item.signalUs, item.quality, item.driftHz, (unsigned long)item.rfHz, item.sender, item.grid, item.report,
+             item.cwChannel, (unsigned long)item.cwChannelGeneration);
     content += line;
   }
   return content;

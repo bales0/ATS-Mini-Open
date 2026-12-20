@@ -1443,8 +1443,8 @@ void webInit()
     char rate[24] = "null", spread[24] = "null";
     if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
     if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
-    char json[2048];
-    snprintf(json, sizeof(json),
+    char json[2560];
+    int size = snprintf(json, sizeof(json),
              "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
              "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
              "\"capture_deadline_misses\":%lu,\"decode_max_us\":%lu,\"adc_stack_free_bytes\":%lu,"
@@ -1460,7 +1460,7 @@ void webInit()
              "\"cw_acquire_fft\":%lu,\"cw_acquire_fft_reused\":%lu,\"cw_acquire_envelope_reused\":%lu,\"cw_acquire_candidates\":%lu,"
              "\"cw_acquire_tracked\":%lu,"
              "\"wspr_pcm_seconds\":%u,\"wspr_searching\":%s,\"wspr_expired_starts\":%lu,\"wspr_work_max_us\":%lu,"
-             "\"packet_frames\":%lu,\"packet_bad_fcs_candidates\":%lu,\"packet_malformed_candidates\":%lu}\n",
+             "\"packet_frames\":%lu,\"packet_bad_fcs_candidates\":%lu,\"packet_malformed_candidates\":%lu,\"cw_channels\":[",
              (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
              (unsigned long)data->decoderDrops, (unsigned long)data->decoderOverlapLosses,
              (unsigned long)data->decoderQueueHighWater, (unsigned long)data->maxCaptureUs,
@@ -1483,6 +1483,19 @@ void webInit()
              data->wsprSeconds, data->wsprSearching ? "true" : "false",
              (unsigned long)data->wsprExpiredStarts, (unsigned long)data->wsprWorkMaxUs,
              (unsigned long)data->packetFrames, (unsigned long)data->packetBadFcs, (unsigned long)data->packetMalformed);
+    for(unsigned i = 0; i < data->cwChannels.size(); ++i) {
+      if(size < 0 || size >= int(sizeof(json))) return request->send(503);
+      const auto &lane = data->cwChannels[i];
+      const int written = snprintf(json + size, sizeof(json) - size,
+                       "%s{\"id\":%u,\"generation\":%lu,\"audio_hz\":%.1f,\"wpm\":%.1f,\"state\":%u,"
+                       "\"quality\":%.3f,\"deep\":%s,\"recovered\":%lu}",
+                       i ? "," : "", i + 1, (unsigned long)lane.generation, lane.toneHz, lane.wpm, unsigned(lane.sync),
+                       lane.quality, lane.recovered ? "true" : "false", (unsigned long)lane.recoveredChars);
+      if(written < 0 || written >= int(sizeof(json)) - size) return request->send(503);
+      size += written;
+    }
+    if(size < 0 || size + 4 > int(sizeof(json))) return request->send(503);
+    memcpy(json + size, "]}\n", 4);
     auto *response = request->beginResponse(200, "application/json", json);
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");

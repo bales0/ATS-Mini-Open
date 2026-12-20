@@ -63,15 +63,17 @@ struct CwEvent {
     std::uint8_t channel = 0;
     bool first = false;
     std::uint8_t marks = 0;
+    std::uint32_t channelGeneration = 0;
 };
 
 class CwStream {
 public:
     static constexpr unsigned channels = 3;
     using Sink = void (*)(void*, const CwEvent&);
-    CwStream(int rate, float toneHz, float wpm, bool multiple = false, bool extendedManual = false);
+    CwStream(int rate, float toneHz, float wpm, bool multiple = false, bool extendedManual = false, float upperTone = 0);
     ~CwStream();
     void reset(std::uint64_t firstSample = 0);
+    void setUpperTone(float upperTone);
     void push(AudioView audio, Sink sink, void* context);
     void finish(Sink sink, void* context);
     CwStatus status() const;
@@ -146,11 +148,14 @@ public:
         unsigned attempts = 0, rejected = 0, recovered = 0, expired = 0, lost = 0;
         unsigned spectra = 0, reusedSpectra = 0, reusedFrames = 0, candidates = 0, tracked = 0;
     };
-    CwAcquisition(float tone, float wpm, float upperTone = maxTone);
+    CwAcquisition(float tone, float wpm, float upperTone = maxTone, bool multiple = false);
     ~CwAcquisition();
     CwAcquisition(const CwAcquisition&) = delete;
     CwAcquisition& operator=(const CwAcquisition&) = delete;
     void start(std::uint32_t epoch, std::uint64_t end);
+    void resetTracks(std::uint32_t epoch);
+    bool assignLive(std::uint32_t epoch, CwEvent& event);
+    void setUpperTone(float upperTone);
     void cancel(bool expired = false);
     bool pending() const;
     void work(CwRepair::Reader, void* input, CwStream::Sink, void* output);

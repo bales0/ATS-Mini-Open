@@ -15,6 +15,8 @@
 * **FM station name** (RDS PS) or **frequency name** (right below the frequency). A frequency name appears for some popular frequencies like FT8, SSTV, CB channels, or a shortwave [schedule](#schedule). Can also display current **menu option** using a bigger font when the Zoom Menu setting is enabled.
 * **Tuning scale** (bottom of the screen). Can be replaced with additional RDS fields (RT, PTY) when extended RDS is enabled, or RSSI/SNR graphs in Scan mode.
 
+In both layouts, the FM tuning scale follows **FM Range**. **OIRT/CCIR** shows the two ranges with a short gap between them.
+
 ## Alternative UI
 
 ![](_static/screenshot-smeter.png)

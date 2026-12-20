@@ -681,7 +681,7 @@ def cw_edits(expected, actual):
     return row[-1]
 
 
-def run_cw(ffmpeg, reference, radio_pcm, rtty_pcm):
+def run_cw(ffmpeg, reference, radio_pcm, rtty_pcm, wide=False):
     target = "CQ CQ EE 555 SOS 00"
     rows = []
     failures = []
@@ -692,7 +692,8 @@ def run_cw(ffmpeg, reference, radio_pcm, rtty_pcm):
         common = [CW_RATE, tone, speed]
         old_mode = "cw-window" if REPLAY == BASELINE else "cw"
         baseline, old_ms = decode(BASELINE, [*args, old_mode, *common], pcm)
-        live, new_ms = decode(REPLAY, [*args, "cw-events", *common], pcm)
+        live_args = [*args, "cw-wide", *common, 2700] if wide else [*args, "cw-events", *common]
+        live, new_ms = decode(REPLAY, live_args, pcm)
         if baseline.returncode or live.returncode:
             raise RuntimeError(f"{name}: {baseline.stderr!r} {live.stderr!r}")
         events = [line.split("\t") for line in live.stdout.decode().splitlines()]
@@ -786,7 +787,8 @@ def run_cw(ffmpeg, reference, radio_pcm, rtty_pcm):
     block_pcm, edges = synth_cw(target, 20)
     reference_events = trial("blocks", block_pcm, target, edges=edges, required=True)
     for block in (1, 17, 60, 127, 383, 480, 1500, 3840):
-        reply, _ = decode(REPLAY, ["replay", block, "-", "normal", "cw-events", CW_RATE, 0, 0], block_pcm)
+        mode = ["cw-wide", CW_RATE, 0, 0, 2700] if wide else ["cw-events", CW_RATE, 0, 0]
+        reply, _ = decode(REPLAY, ["replay", block, "-", "normal", *mode], block_pcm)
         if reply.returncode or reply.stdout != reference_events:
             failures.append(f"block-{block}")
     incomplete, _ = synth_cw("O", 20)
@@ -998,6 +1000,8 @@ def run_cw_acquire(rtty_pcm):
     for wpm in (40, 50, 60):
         pcm, _ = synth_cw("CQ TEST K1ABC", wpm, 913, seed=932 + wpm, noise_db=3, amplitude=12)
         trial(f"fast-fixed-{wpm}", pcm, "CQ TEST K1ABC", require_empty_normal=True, tone=913, wpm=wpm)
+        pcm, _ = synth_cw("CQ TEST K1ABC", wpm, 913, seed=1432 + wpm, noise_db=3, amplitude=12)
+        trial(f"fast-auto-{wpm}", pcm, "CQ TEST K1ABC", require_empty_normal=True)
     for text, seed in (("CQ", 905), ("73", 907), ("599", 909)):
         pcm, _ = synth_cw(text, 20, 800, seed=seed, noise_db=8, amplitude=12)
         trial(f"short-{text}", pcm, text, require_empty_normal=True)
@@ -1024,6 +1028,81 @@ def run_cw_acquire(rtty_pcm):
         raise SystemExit("CW acquisition acceptance failures: " + ", ".join(failures))
 
 
+def run_cw_acquire_x3(rtty_pcm):
+    rows = []
+    length = 4 * CW_RATE
+
+    def trial(name, pcm, expected, require_empty_normal=False):
+        pcm = pcm[:2 * length].ljust(2 * length, b"\0")
+        live, _ = decode(REPLAY, ["replay", 1200, "-", "normal", "cw-wide-x3", CW_RATE, 0, 0, 2700], pcm)
+        deep, elapsed = decode(REPLAY, ["cw-acquire-x3", 0, 0], pcm)
+        if live.returncode or deep.returncode:
+            raise RuntimeError(f"{name}: {live.stderr!r} {deep.stderr!r}")
+        channels = {}
+        for line in deep.stdout.decode().splitlines():
+            first, last, hz, wpm, character, channel, generation = line.split("\t")
+            lane = channels.setdefault((channel, generation), dict(text="", audio_hz=float(hz), wpm=float(wpm), end=0))
+            if lane["end"] > int(last) or abs(float(hz) - lane["audio_hz"]) > 30:
+                raise AssertionError(f"{name}: inconsistent channel identity")
+            lane["text"] += chr(int(character))
+            lane["end"] = int(last)
+        observed = {}
+        lanes = list(channels.values())
+        for lane in lanes:
+            if not expected:
+                raise AssertionError(f"{name}: false CW output {lane['text']!r}")
+            nearest = min(expected, key=lambda tone: abs(tone - lane["audio_hz"]))
+            if abs(nearest - lane["audio_hz"]) > 20 or nearest in observed:
+                raise AssertionError(f"{name}: wrong tone or duplicate lane {lane}")
+            observed[nearest] = lane["text"]
+        rows.append(dict(name=name, expected=expected, observed=observed, normal_events=len(live.stdout.splitlines()),
+                         cer=sum(cw_edits(msg, observed.get(hz, "")) for hz, msg in expected.items()) /
+                         max(1, sum(map(len, expected.values()))),
+                         ms=elapsed, sha256=hashlib.sha256(pcm).hexdigest(),
+                         diagnostics=deep.stderr.decode().strip()))
+        if expected != observed or (require_empty_normal and live.stdout):
+            raise AssertionError(f"{name}: expected {expected!r}, decoded {observed!r}")
+
+    mixtures = (
+        ("one", ((1640, 20, "RADIO"),), 2500),
+        ("two-low-level", ((440, 20, "CQ TEST"), (735, 20, "HELLO")), 12),
+        ("three-clean", ((430, 20, "RADIO"), (755, 23, "MORSE"), (1840, 35, "CQ TEST")), 2500),
+        ("three-low-level", ((200, 20, "CQ TEST"), (755, 23, "MORSE"), (2700, 20, "RADIO")), 12),
+    )
+    for name, lanes, amplitude in mixtures:
+        mix = array.array("h", [0]) * length
+        for i, (hz, wpm, text) in enumerate(lanes):
+            raw, _ = synth_cw(text, wpm, hz, seed=711 + i, amplitude=amplitude)
+            samples = array.array("h")
+            samples.frombytes(raw)
+            if sys.byteorder != "little":
+                samples.byteswap()
+            offset = 40 * i
+            for j, value in enumerate(samples[:length - offset]):
+                mix[j + offset] += value
+        trial(name, pcm16le(mix), {hz: text for hz, _, text in lanes}, require_empty_normal=amplitude == 12)
+
+    trial("silence", bytes(2 * length), {})
+    crossing = array.array("h", [0]) * length
+    for i, (hz, wpm, text, drift) in enumerate(((750, 20, "CQ TEST", 22), (905, 23, "MORSE", -22))):
+        raw, _ = synth_cw(text, wpm, hz, seed=5211 + i, amplitude=1200, drift=drift, fade=.25)
+        samples = array.array("h")
+        samples.frombytes(raw)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        offset = 40 * i
+        for j, value in enumerate(samples[:length - offset]):
+            crossing[j + offset] += value
+    # Keep the supported text before the crossing and refuse the other candidate.
+    trial("crossing", pcm16le(crossing), {783: "CQ TEST"})
+    if rtty_pcm:
+        data = rtty_pcm.read_bytes()
+        for start in range(0, len(data) - 2 * length + 1, length):
+            trial(f"rtty-{start // 2}", data[start:start + 2 * length], {})
+    (OUT / "cw-acquire-x3-results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    print(f"CW x3 independent acquisition: {len(rows)} cases")
+
+
 def main():
     global BASELINE, REPLAY, OUT, SLOT_SSTV_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1031,13 +1110,14 @@ def main():
     parser.add_argument("--slot-decoder", type=pathlib.Path, help="optional older binary for one-shot reference trials")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory for reports and rasters")
     parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7",
-                                            "cw", "cw-deep", "cw-acquire"),
+                                            "cw", "cw-deep", "cw-acquire", "cw-acquire-x3"),
                         default="all")
     parser.add_argument("--r7-reference", type=pathlib.Path, help="directory with prepared R7 reference WAV files")
     parser.add_argument("--cw-reference", type=pathlib.Path, help="directory with W1AW 12 kHz PCM and transcripts")
     parser.add_argument("--cw-step1", type=pathlib.Path, help="optional frozen step 1 decoder for event comparison")
     parser.add_argument("--cw-radio-pcm", type=pathlib.Path, help="optional first 60 s of last_500khz_cw.wav as mono PCM16 at 12 kHz")
     parser.add_argument("--cw-rtty-pcm", type=pathlib.Path, help="optional first 20 s of rtty_lw_50_85.wav as mono PCM16 at 12 kHz")
+    parser.add_argument("--cw-wide", action="store_true", help="run the CW NORMAL suite with the extended audio passband")
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="FFmpeg path for native-rate audio fixtures")
     args = parser.parse_args()
     BASELINE = (args.slot_decoder or args.decoder).resolve(strict=True)
@@ -1076,11 +1156,13 @@ def main():
     if args.suite in ("all", "r7") and args.r7_reference:
         run_r7(args.r7_reference.resolve(strict=True))
     if args.suite in ("all", "cw"):
-        run_cw(args.ffmpeg, args.cw_reference, args.cw_radio_pcm, args.cw_rtty_pcm)
+        run_cw(args.ffmpeg, args.cw_reference, args.cw_radio_pcm, args.cw_rtty_pcm, args.cw_wide)
     if args.suite in ("all", "cw-deep"):
         run_cw_deep(args.cw_step1, args.cw_radio_pcm)
     if args.suite in ("all", "cw-acquire"):
         run_cw_acquire(args.cw_rtty_pcm)
+    if args.suite in ("all", "cw-acquire-x3"):
+        run_cw_acquire_x3(args.cw_rtty_pcm)
 
 
 if __name__ == "__main__":

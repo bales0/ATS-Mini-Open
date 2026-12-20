@@ -51,7 +51,9 @@ struct Config {
   uint16_t cwDeepTone = UINT16_MAX; // Inherit the normal tone until DEEP gets its own choice.
   uint16_t cwAcquireUpper = 2700;
   bool cwMulti = true;
-  bool cwMultiple() const { return cwMulti && !cwTone && !cwRepair; }
+  bool cwDeepMulti = false;
+  bool cwDeepMultiple() const { return cwRepair && cwDeepMulti && !(cwDeepTone == UINT16_MAX ? cwTone : cwDeepTone); }
+  bool cwMultiple() const { return cwRepair ? cwDeepMultiple() : cwMulti && !cwTone; }
   uint16_t pskTone = 1000;
   uint16_t hellTone = 1000;
   uint16_t framedTone = 1500;
@@ -103,11 +105,16 @@ struct Result {
   char report[8]{};
   Mode mode = Mode::Spectrum;
   uint8_t cwChannel = 0;
+  uint32_t cwChannelGeneration = 0;
 };
 
 struct CwChannelStatus {
   float toneHz = 0, wpm = 0;
   ats::CwSync sync{};
+  uint32_t generation = 0;
+  float quality = 0;
+  bool recovered = false;
+  uint32_t recoveredChars = 0;
 };
 
 struct Snapshot {
@@ -229,6 +236,7 @@ void poll(bool validUtc);
 void invalidate();
 void setRfBusy(bool busy);
 void setDial(uint32_t hz, int sideband);
+void setCwUpper(uint16_t hz);
 bool digitalMonitoring();
 void snapshot(Snapshot &output);
 unsigned stationResultsSince(uint32_t &sequence, Result *results, unsigned capacity);
