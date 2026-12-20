@@ -45,8 +45,11 @@ Při potvrzení startu přejde přijímač podle potřeby z AM, LSB nebo USB do 
 
 1. Připojte přijímač k Wi-Fi. Na počítači nebo telefonu ve stejné síti otevřete hlavní stránku přijímače a v nabídce zvolte **Internet radio / Internetové rádio**.
 2. Přidejte název a adresu HTTP(S) streamu MP3, AAC v ADTS, Ogg Vorbis, Ogg Opus, FLAC nebo rozhlasového HLS playlistu `.m3u8`. Seznam pojme až 16 stanic. U existující stanice lze upravit název a adresu nebo ji smazat. Při změnách na webu nejprve zastavte přehrávání. Dříve uložené odkazy zůstávají dostupné. Pro HTTPS musí mít přijímač nastavený čas.
-3. V poli **Pásmo Local FM** vyberte **CCIR**, **OIRT** nebo **Podle nastavení Local FM**. Použije se dříve uložený kanál zvoleného pásma. Kanály se nastavují v **Local FM LAB**.
-4. Na přijímači otevřete **Menu → Internet radio**. Otočením vyberte stanici a kliknutím ji spusťte. Přijímač potvrdí naladění a ověří volný kanál, pak začne přehrávat. Obrazovka zobrazuje uložený název, název stanice ze streamu, pokud ho server poskytuje a liší se, a dostupný název skladby či pořadu. Ukazuje také pásmo, frekvenci, stav a rychlost streamu.
+3. V **Settings → FM Range** zvolte rozsah běžného příjmu **CCIR**, **OIRT** nebo **OIRT/CCIR**. Výchozí volba zahrnuje oba rozsahy a při ladění přeskočí mezeru mezi nimi.
+4. V **Settings → Local FM** nebo ve webovém nastavení zvolte **Auto** či pevný kanál. Při běžném ladění v CCIR zkouší Auto nejdřív kanály OIRT, při ladění v OIRT nejdřív CCIR. Při volbě obou rozsahů se kanály řadí společně. V každé skupině začne od nejsilnějšího vypočteného kandidáta a obsazený přeskočí. Ruční seznam je také seřazený podle vypočtené síly a obsahuje jen kompatibilní kanály. Při ruční volbě se ověří obsazenost zvoleného kanálu.
+5. Už otevřením **Menu → Internet radio** se běžný příjem ztiší. Otočením vyberte stanici a kliknutím ji spusťte. Zvuk se otevře až po kontrole kanálu a naplnění audio bufferu. Po zastavení zůstane obrazovka ztišená. Původní příjem se obnoví při odchodu z obrazovky. Obrazovka ukazuje hledaný nebo potvrzený kanál, stav, rychlost streamu a dostupné údaje o stanici či pořadu.
+
+Ruční seznam používá kompatibilní obrazy signálu na pinu podsvětlení v rastru 200 kHz. Síla je odhad z modelu 40MHz jednobitového výstupu I²S. Vlastní vazba v přijímači může pořadí při skutečném měření změnit.
 5. Stisk s otočením mění hlasitost. Kliknutí zastaví stream a obnoví původní příjem. Podržením ovladače po zastavení se vrátíte do hlavní nabídky.
 
 Automatický spánek displeje je při přehrávání odložený. Ruční uspání, vypínací časovač nebo opuštění obrazovky přehrávání ukončí. Když se PCM fronta vyprázdní a spojení ještě funguje, rádio pozastaví výstup Local FM a znovu naplní frontu ze stejného spojení. Při výpadku spojení nebo opakovaném vyprázdnění fronty zkusí až třikrát obnovit spojení. Před obnovením výstupu ověří naladění a volný kanál. Po zastavení nebo neúspěšné obnově vrátí původní naladění. Stop přeruší navázané spojení. Dokončení probíhajícího DNS nebo TLS může chvíli trvat. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
@@ -57,7 +60,9 @@ Přijímač přijímá MP3, AAC-LC, HE-AAC a HE-AACv2 v ADTS, Ogg Vorbis, Ogg Op
 
 HLS podporuje nešifrované playlisty AAC v ADTS nebo MPEG‑TS a čistě zvukové fMP4 s AAC‑LC nebo FLAC. Do seznamu stanic lze vložit přímo adresu playlistu Groove Salad FLAC nebo AAC 128k. Přijímač průběžně obnovuje živé playlisty a umí přehrát i konečný playlist. V hlavním playlistu zvolí kompatibilní variantu s nejnižším deklarovaným datovým tokem a použije její výchozí zvukovou stopu, pokud ji playlist uvádí. Limit playlistu je 16 KiB, nejvýše 64 segmentů v jednom seznamu a cílová délka segmentu do 20 s. Šifrované streamy, rozsahy bajtů a explicitní nespojitosti zůstávají mezi nepodporovanými variantami. [Specifikace HLS](https://www.rfc-editor.org/rfc/rfc8216)
 
-V **Settings → Local FM dev** lze pro CCIR i OIRT uložit špičkový frekvenční zdvih ±25, ±35 nebo ±45 kHz. Výchozí hodnota je ±25 kHz. Změna se použije při příštím spuštění Local FM. Vyšší zdvih zvyšuje šířku modulovaného signálu.
+Obrazovka internetového rádia ukazuje místní čas přijímače a datový tok. U HLS, FLAC a Ogg se datový tok podle potřeby dopočítá po první sekundě dekódovaného zvuku. Názvy stanic a skladeb zobrazují diakritiku z UTF‑8 i ze starších metadat Windows‑1252. Pro vybrané znaky, které písmo TFT nemá, použije displej čitelnou náhradu.
+
+V **Settings → Local FM** přepnete pole krátkým podržením a otočením enkodéru. Samotné otočení mění vybranou hodnotu a kliknutí ji uloží. Pro CCIR i OIRT lze nastavit špičkový zdvih ±25, ±35 nebo ±45 kHz. Výchozí hodnota je ±25 kHz. Změna se použije při příštím spuštění Local FM.
 
 Na PC lze přehrát stažené MP3 nebo tělo HTTP odpovědi s ICY metadaty. Výstup je surové mono PCM16 little endian při 48 kHz. Volitelný poslední argument je hodnota hlavičky `icy-metaint`.
 

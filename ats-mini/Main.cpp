@@ -82,6 +82,7 @@ int8_t SsbSoftMuteIdx = 4;              // Default SSB = 4, range = 0 to 32
 uint8_t volume = DEFAULT_VOLUME;        // Volume, range = 0 (muted) - 63
 uint8_t currentSquelch[4] = {0};        // Squelch per mode: lower 7 bits = threshold, high bit selects SNR (1) vs RSSI (0)
 uint8_t FmRegionIdx = 0;                // FM Region
+std::atomic<FmReception> fmReception{FmReception::Both};
 
 uint16_t currentBrt = 130;              // Display brightness, range = 10 to 255 in steps of 5
 uint16_t currentSleep = DEFAULT_SLEEP;  // Display sleep timeout, range = 0 to 255 in steps of 5
@@ -416,13 +417,15 @@ void setDialBFO(uint32_t hz)
 //
 // Switch radio to given band
 //
-bool useBand(Band *band, bool confirmFm)
+bool useBand(Band *band, bool confirmFm, bool localFm)
 {
 #ifdef ATS_ADC1_MOD
   DigitalRfChange audioChange;
 #endif
   // Convert the saved Hz frequency to receiver units and restore SSB fine tuning.
   currentMode = band->bandMode;
+  if(currentMode == FM && !localFm && !fmCanTune(band->currentFreq))
+    band->currentFreq = nearestFmFrequency(band->currentFreq);
   uint16_t receiverFreq = getReceiverFrequency(band->currentFreq);
   currentFrequency = isSSB()? band->currentFreq : freqToHz(receiverFreq, currentMode);
   // AM/FM discard fractions smaller than a receiver unit.
@@ -433,11 +436,17 @@ bool useBand(Band *band, bool confirmFm)
 
   if(band->bandMode==FM)
   {
+    if(!localFm) {
+      minFreq = freqFromHz(fmRange(fmBandEnabled(true)).low, FM);
+      maxFreq = freqFromHz(fmRange(!fmBandEnabled(false)).high, FM);
+    }
     // rx.setMaxDelaySetFrequency(60);
     rx.setFM(minFreq, maxFreq, receiverFreq, freqFromHz(getCurrentStep()->step, currentMode));
     if(confirmFm && !rx.waitFrequencyConfirmed(receiverFreq)) return false;
     // rx.setTuneFrequencyAntennaCapacitor(0);
-    rx.setSeekFmLimits(minFreq, maxFreq);
+    const auto seekRange = fmRange(fmRange(true).contains(currentFrequency));
+    rx.setSeekFmLimits(localFm ? minFreq : freqFromHz(seekRange.low, FM),
+                       localFm ? maxFreq : freqFromHz(seekRange.high, FM));
 
     // More sensitive seek thresholds
     // https://github.com/pu2clr/SI4735/issues/7#issuecomment-810963604
@@ -512,7 +521,16 @@ bool updateFrequency(int64_t newFreq, bool wrap)
 {
   dx::cancelConditions();
   Band *band = getCurrentBand();
-  if(newFreq < band->minimumFreq)
+  if(currentMode == FM && (newFreq < 0 || newFreq > UINT32_MAX || !fmCanTune(newFreq)))
+  {
+    if(!wrap) return false;
+    const auto low = fmRange(fmBandEnabled(true));
+    const auto high = fmRange(!fmBandEnabled(false));
+    if(newFreq < low.low) newFreq = high.high;
+    else if(newFreq > high.high) newFreq = low.low;
+    else newFreq = newFreq > currentFrequency ? high.low : low.high;
+  }
+  else if(newFreq < band->minimumFreq)
   {
     if(!wrap) return false; else newFreq = band->maximumFreq;
   }
@@ -531,6 +549,11 @@ bool updateFrequency(int64_t newFreq, bool wrap)
     if(isSSB()) doAgc(0);
   }
 
+  if(currentMode == FM && fmRange(true).contains(currentFrequency) != fmRange(true).contains(newFreq))
+  {
+    const auto range = fmRange(fmRange(true).contains(newFreq));
+    rx.setSeekFmLimits(freqFromHz(range.low, FM), freqFromHz(range.high, FM));
+  }
   currentFrequency = isSSB()? newFreq : freqToHz(receiverFreq, currentMode);
   if(isSSB()) setDialBFO(currentFrequency);
   band->currentFreq = currentFrequency;
@@ -755,6 +778,7 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
       case CMD_STREAM_DIAG:
 #ifdef ATS_LOCAL_FM_LAB
       case CMD_LOCAL_FM_LAB:
+      case CMD_LOCAL_FM_DEV:
 #endif
         changed = rotateInternetRadioHeld(enc);
         break;
@@ -904,6 +928,7 @@ void loop()
   // Each source executes independently, so simultaneous inputs are not lost.
 #ifdef ATS_LOCAL_FM_LAB
   const bool labWasActive = internetRadio::ownsRadio();
+  internetRadio::setPlaybackScreenVisible(currentCmd == CMD_STREAM_DIAG && !sleepOn());
   internetRadio::tickLab();
   needRedraw |= labWasActive != internetRadio::ownsRadio();
   receiverPowerTick();

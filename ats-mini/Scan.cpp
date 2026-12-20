@@ -8,6 +8,7 @@
 #include "InternetRadio.h"
 #include "Themes.h"
 #include "Storage.h"
+#include "RdsText.h"
 
 #include <ctime>
 #include <algorithm>
@@ -96,9 +97,12 @@ bool scanSweep(uint32_t from, uint32_t to, uint32_t step, ScanSample sample, voi
 
   for(uint32_t freq = from;; freq += step)
   {
-    uint8_t rssi, snr;
-    if(!scanMeasure(freq, rssi, snr)) return(false);
-    if(!sample(freqToHz(freqFromHz(freq, currentMode), currentMode), rssi, snr, context)) return(false);
+    if(currentMode != FM || fmCanTune(freq))
+    {
+      uint8_t rssi, snr;
+      if(!scanMeasure(freq, rssi, snr)) return(false);
+      if(!sample(freqToHz(freqFromHz(freq, currentMode), currentMode), rssi, snr, context)) return(false);
+    }
     // Subtraction avoids overflow and allows an end not aligned to the step.
     if(to - freq < step) return(true);
     delay(1);
@@ -134,12 +138,14 @@ void scanRun(uint32_t centerFreq, uint32_t step)
   scanMaxRSSI = scanMaxSNR = 0;
 
   const Band *band = getCurrentBand();
+  const auto range = currentMode == FM ? fmRange(fmRange(true).contains(centerFreq)) :
+                                       FmReceiveRange{band->minimumFreq, band->maximumFreq};
   int64_t freq = ((int64_t)(centerFreq / step) - SCAN_POINTS / 2) * step;
   const int64_t span = (int64_t)step * (SCAN_POINTS - 1);
-  if(freq + span > band->maximumFreq) freq = band->maximumFreq - span;
-  if(freq < band->minimumFreq) freq = band->minimumFreq;
+  if(freq + span > range.high) freq = range.high - span;
+  if(freq < range.low) freq = range.low;
   scanStartFreq = freq;
-  const uint32_t end = freq + span > band->maximumFreq ? band->maximumFreq : freq + span;
+  const uint32_t end = freq + span > range.high ? range.high : freq + span;
 
   const uint32_t savedFrequency = currentFrequency;
   muteOn(MUTE_TEMP, true);
@@ -270,15 +276,18 @@ bool etmStart(bool watch = false, bool configured = false)
   }
   else if(currentMode != AM && currentMode != FM) { etmStatus = "Select AM or FM"; return false; }
   const auto *band = getCurrentBand();
+  const uint32_t start = configured && profile.firstHz && fmCanTune(profile.firstHz) ? profile.firstHz : currentFrequency;
+  const auto range = currentMode == FM ? fmRange(fmRange(true).contains(start)) :
+                                       FmReceiveRange{band->minimumFreq, band->maximumFreq};
   const uint32_t unit = currentMode == FM ? 10000 : 1000;
   etmStep = configured && profile.stepHz ? profile.stepHz : getCurrentStep()->step;
   if(etmStep < unit) etmStep = unit;
   etmStep = (etmStep + unit - 1) / unit * unit;
-  const uint32_t interval = (band->maximumFreq - band->minimumFreq + 1023) / 1024;
+  const uint32_t interval = (range.high - range.low + 1023) / 1024;
   const uint32_t minimumStep = (interval + unit - 1) / unit * unit;
   if(etmStep < minimumStep) etmStep = minimumStep;
-  etmFrequency = (band->minimumFreq + unit - 1) / unit * unit;
-  etmEnd = band->maximumFreq;
+  etmFrequency = (range.low + unit - 1) / unit * unit;
+  etmEnd = range.high;
   if(configured && profile.lastHz)
   {
     if(profile.firstHz > etmFrequency) etmFrequency = (profile.firstHz + unit - 1) / unit * unit;
@@ -591,12 +600,22 @@ void etmDraw(int x, int y, int width)
   else if(currentMode == FM)
   {
     const auto pi = getStableRdsPiCode();
-    if(pi) snprintf(line, sizeof(line), "PI %04X  PS %.8s", pi, getLiveRdsName());
+    if(pi)
+    {
+      char name[25];
+      rds::toUtf8(getLiveRdsName(), name, sizeof(name), 8);
+      snprintf(line, sizeof(line), "PI %04X  PS %s", pi, name);
+    }
     else strlcpy(line, "PI not stable", sizeof(line));
-    spr.drawString(line, cx, y + 44, FONT_DEFAULT);
+    spr.drawString(line, cx, y + 44, FONT_RADIO_TEXT);
     rdsAnalysis(line, sizeof(line));
     spr.drawString(line, cx, y + 57, FONT_DEFAULT);
-    if(!etmUtc && !etmCount) spr.drawString(String(getRadioText()).substring(0, 29), cx, y + 70, FONT_DEFAULT);
+    if(!etmUtc && !etmCount)
+    {
+      char text[29 * 3 + 1];
+      rds::toUtf8(getRadioText(), text, sizeof(text), 29);
+      spr.drawString(text, cx, y + 70, FONT_RADIO_TEXT);
+    }
   }
   else if(const auto *beacon = expectedBeacon(currentFrequency, measurementTime()))
   {

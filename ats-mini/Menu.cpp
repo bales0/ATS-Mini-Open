@@ -15,6 +15,7 @@
 #include "Memories.h"
 #include "Patches.h"
 #include "Storage.h"
+#include "RdsText.h"
 
 #include <time.h>
 #include <WiFi.h>
@@ -236,14 +237,16 @@ static const char *settings[] =
 #endif
 #ifdef ATS_LOCAL_FM_LAB
   "Local FM LAB",
-  "Local FM dev",
+  "Local FM",
 #endif
+  "FM Range",
   "ETM",
   "Weather",
   "HF conditions",
   "RX DX log",
 };
-static constexpr int MENU_ETM = ITEM_COUNT(settings) - 4;
+static constexpr int MENU_FM_RANGE = ITEM_COUNT(settings) - 5;
+static constexpr int MENU_ETM = MENU_FM_RANGE + 1;
 static constexpr int MENU_WEATHER = MENU_ETM + 1;
 static constexpr int MENU_HF_CONDITIONS = MENU_ETM + 2;
 static constexpr int MENU_RX_LOG = MENU_ETM + 3;
@@ -259,6 +262,36 @@ const FMRegion fmRegions[] = {
 };
 
 int getTotalFMRegions() { return(ITEM_COUNT(fmRegions)); }
+
+static const char *const fmRangeNames[] = {"CCIR", "OIRT", "OIRT/CCIR"};
+
+static void doFmRange(int amount)
+{
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio() || internetRadio::busy()) return;
+#endif
+  const auto saved = fmReception.load();
+  const auto selected = FmReception((int(saved) + amount % 3 + 3) % 3);
+  if(selected == saved) return;
+  fmReception = selected;
+  if(currentMode == FM)
+  {
+    const auto hz = currentFrequency;
+    auto *band = getCurrentBand();
+    dx::cancelConditions();
+    muteOn(MUTE_TEMP, true, true);
+    if(!useBand(band, true))
+    {
+      fmReception = saved;
+      band->currentFreq = hz;
+      useBand(band, true);
+    }
+    clearStationInfo();
+    identifyFrequency(currentFrequency);
+    muteOn(MUTE_TEMP, false, true);
+  }
+  prefsRequestSave(SAVE_SETTINGS);
+}
 
 //
 // Mode Menu
@@ -1456,7 +1489,12 @@ static void clickMenu(int cmd, bool shortPress)
     case MENU_BAND:     currentCmd = CMD_BAND;      break;
     case MENU_SETTINGS: currentCmd = CMD_SETTINGS;  break;
 #ifdef ATS_UNIVERSAL
-    case MENU_INET_RADIO: currentCmd = CMD_STREAM_DIAG; break;
+    case MENU_INET_RADIO:
+      currentCmd = CMD_STREAM_DIAG;
+#ifdef ATS_LOCAL_FM_LAB
+      internetRadio::setPlaybackScreenVisible(true);
+#endif
+      break;
 #endif
 #ifdef ATS_ADC1_MOD
     case MENU_DIGITAL:
@@ -1513,6 +1551,8 @@ static unsigned internetStationRevision = UINT_MAX;
 static char internetPresetName[65];
 static bool internetLabArmed;
 enum LabMenuItem { LabTone, LabStream, LabBand };
+static bool localFmChannelRow, localFmSaveFailed;
+static unsigned localFmChoice;
 static int internetLabItem;
 static bool internetLabAttempted;
 static uint32_t internetLabArmedAt;
@@ -1587,7 +1627,7 @@ bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz)
   const Band saved = band;
   band.bandMode = mode;
   band.currentFreq = hz;
-  const bool configured = loadDSPPatch(getCurrentBandwidth()->idx, false) && useBand(&band, true);
+  const bool configured = loadDSPPatch(getCurrentBandwidth()->idx, false) && useBand(&band, true, true);
   if(configured) setBandwidth();
   band = saved;
   clearStationInfo();
@@ -1598,6 +1638,11 @@ bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz)
 bool rotateInternetRadioHeld(int16_t enc)
 {
 #ifdef ATS_LOCAL_FM_LAB
+  if(currentCmd == CMD_LOCAL_FM_DEV)
+  {
+    if(enc % 2) localFmChannelRow = !localFmChannelRow;
+    return true;
+  }
   if(currentCmd == CMD_STREAM_DIAG)
   {
     doVolume(enc);
@@ -1691,6 +1736,7 @@ static void clickSettings(int cmd, bool shortPress)
       break;
     case MENU_WIFIMODE:   currentCmd = CMD_WIFIMODE;   break;
     case MENU_FM_REGION:  currentCmd = CMD_FM_REGION; break;
+    case MENU_FM_RANGE:   currentCmd = CMD_FM_RANGE; break;
     case MENU_FM_STEREO:  currentCmd = CMD_FM_STEREO; break;
     case MENU_AMP_CLASS:  currentCmd = CMD_AMP_CLASS; break;
     case MENU_ANTCAP:     currentCmd = CMD_ANTCAP;    break;
@@ -1709,7 +1755,14 @@ static void clickSettings(int cmd, bool shortPress)
       internetLabItem = LabTone;
       currentCmd = CMD_LOCAL_FM_LAB;
       break;
-    case MENU_LOCAL_FM_DEV: currentCmd = CMD_LOCAL_FM_DEV; break;
+    case MENU_LOCAL_FM_DEV:
+      localFmChannelRow = localFmSaveFailed = false;
+      localFmChoice = 0;
+      if(const auto fixed = internetRadio::fixedPlaybackChannel())
+        for(unsigned i = 1; i < internetRadio::playbackChoiceCount(); ++i)
+          if(internetRadio::playbackChoice(i) == fixed) { localFmChoice = i; break; }
+      currentCmd = CMD_LOCAL_FM_DEV;
+      break;
 #endif
     case MENU_STATION_INFO:
       dx::openInfo();
@@ -1762,7 +1815,11 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
       }
       break;
     case CMD_LOCAL_FM_DEV:
-      if(internetRadio::setLocalFmDeviationKhz(wrap_range(
+      localFmSaveFailed = false;
+      if(localFmChannelRow) {
+        const int count = internetRadio::playbackChoiceCount();
+        localFmChoice = wrap_range(int(localFmChoice), scrollDirection * (enc % count), 0, count - 1);
+      } else if(internetRadio::setLocalFmDeviationKhz(wrap_range(
         (internetRadio::localFmDeviationKhz() - 25) / 10, scrollDirection * (enc % 3), 0, 2) * 10 + 25))
         prefsRequestSave(SAVE_SETTINGS);
       break;
@@ -1779,6 +1836,7 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_BAND:       doBand(scrollDirection * enc);break;
     case CMD_AVC:        doAvc(enc);break;
     case CMD_FM_REGION:  doFmRegion(scrollDirection * enc);break;
+    case CMD_FM_RANGE:   doFmRange(scrollDirection * enc);break;
     case CMD_FM_STEREO:  doFmStereo(scrollDirection * enc);break;
     case CMD_ANTCAP:     doAntennaCapacitor();break;
     case CMD_AMP_CLASS:  doAmpClass();break;
@@ -1865,7 +1923,15 @@ bool clickHandler(uint16_t cmd, bool shortPress)
       if(internetRadio::busy()) internetRadio::stop();
       else currentCmd = CMD_SETTINGS;
       break;
-    case CMD_LOCAL_FM_DEV: currentCmd = CMD_SETTINGS; break;
+    case CMD_LOCAL_FM_DEV:
+    {
+      const auto hz = internetRadio::playbackChoice(localFmChoice);
+      if(hz != internetRadio::fixedPlaybackChannel() &&
+         internetRadio::setPlaybackChannel(hz) != internetRadio::Save::Ok)
+        localFmSaveFailed = true;
+      else currentCmd = CMD_SETTINGS;
+      break;
+    }
 #endif
     case CMD_MEMORY:   clickMemory(memoryIdx, shortPress);break;
     case CMD_BLEMODE:  clickBleMode(bleModeMenuIdx, shortPress);break;
@@ -2042,14 +2108,16 @@ static void drawStreamDiagnostic(int x, int y)
            seconds < 60 ? "s" : "min");
   drawMenuText(line, center, y + 27, FONT_DEFAULT);
   drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
+  const char *clock = clockGet();
   if(auto rate = internetRadio::bitrate())
-    snprintf(line, sizeof(line), "%lu s / %u kbps", static_cast<unsigned long>(internetRadio::secondsDecoded()), rate);
+    snprintf(line, sizeof(line), "%s / %u kbps", clock ? clock : "--:--", rate);
   else if(auto status = internetRadio::httpStatus(); status > 0) snprintf(line, sizeof(line), "HTTP %d", status);
-  else snprintf(line, sizeof(line), "/internet-radio");
+  else snprintf(line, sizeof(line), "%s", clock ? clock : "--:--");
   drawMenuText(line, center, y + 68, FONT_DEFAULT);
-  if(internetRadio::busy()) internetRadio::copyStationName(line, 19);
+  if(internetRadio::busy()) internetRadio::copyStationName(line, sizeof(line));
   else snprintf(line, sizeof(line), czech ? "Stisk+otoc: delka" : "Hold+turn: duration");
-  if(*line) drawMenuText(line, center, y + 89, FONT_DEFAULT);
+  rds::fitRadioFont(line);
+  if(*line) drawMenuText(line, center, y + 89, FONT_RADIO_TEXT);
 }
 #endif
 
@@ -2070,11 +2138,19 @@ void drawInternetRadioScreen()
     spr.drawString(text, 12, y, font);
   };
   draw(czech ? "Internetove radio" : "Internet radio", 6, FONT_SMALL, TH.menu_hdr);
+  const char *clock = clockGet();
+  spr.setTextDatum(TR_DATUM);
+  spr.drawString(clock ? clock : "--:--", 276, 6, FONT_SMALL);
   drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
   spr.drawFastHLine(8, 29, 304, TH.menu_border);
   spr.setClipRect(12, 35, 296, 32);
-  draw(internetStationMask ? internetPresetName : czech ? "Zadne stanice" : "No stations",
-       37, FONT_LARGE, TH.text);
+  char stationName[sizeof(internetPresetName)];
+  strlcpy(stationName, internetStationMask ? internetPresetName : czech ? "Žádné stanice" : "No stations",
+          sizeof(stationName));
+  rds::fitRadioFont(stationName);
+  spr.setTextSize(2);
+  draw(stationName, 37, FONT_RADIO_TEXT, TH.text);
+  spr.setTextSize(1);
   spr.clearClipRect();
 
   if(playing)
@@ -2083,10 +2159,11 @@ void drawInternetRadioScreen()
     internetRadio::copyStationName(source, sizeof(source));
     if(*source && strcmp(source, internetPresetName))
     {
+      rds::fitRadioFont(source);
       char station[112];
       snprintf(station, sizeof(station), "%s: %s", czech ? "Zdroj" : "Stream", source);
-      spr.setClipRect(12, 65, 296, 10);
-      draw(station, 65, FONT_DEFAULT, TH.text_muted);
+      spr.setClipRect(12, 65, 296, 13);
+      draw(station, 65, FONT_RADIO_TEXT, TH.text_muted);
       spr.clearClipRect();
     }
   }
@@ -2097,24 +2174,28 @@ void drawInternetRadioScreen()
   draw(line, 79, FONT_SMALL, TH.text);
   if(internetRadio::labRestoreFailed())
     draw(czech ? "Chyba obnovy tuneru" : "Tuner restore failed", 100, FONT_DEFAULT, TH.text_warn);
+  else if(internetRadio::searchingPlaybackChannel())
+    draw(czech ? "Hledam volny kanal" : "Finding a free channel", 100, FONT_DEFAULT, TH.text);
   else
     draw(internetRadio::description(czech), 100, FONT_DEFAULT, TH.text);
   if(playing)
   {
     const auto audio = internetRadio::labAudioStatus();
+    const auto bitrate = internetRadio::bitrate();
+    char rate[18] = "-- kbps";
+    if(bitrate) snprintf(rate, sizeof(rate), "%u kbps", bitrate);
     if(audio.measured && confirmed)
-      snprintf(line, sizeof(line), "%lus  %u kbps  R%u S%u%s", static_cast<unsigned long>(internetRadio::secondsDecoded()),
-               internetRadio::bitrate(), audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
+      snprintf(line, sizeof(line), "%s  R%u S%u%s", rate, audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
     else
-      snprintf(line, sizeof(line), "%lus  %u kbps", static_cast<unsigned long>(internetRadio::secondsDecoded()),
-               internetRadio::bitrate());
+      snprintf(line, sizeof(line), "%s", rate);
     draw(line, 111, FONT_DEFAULT, TH.text_muted);
     char title[129];
     internetRadio::copyStreamTitle(title, sizeof(title));
     if(*title)
     {
+      rds::fitRadioFont(title);
       spr.setClipRect(12, 126, 296, 16);
-      draw(title, 126, FONT_SMALL, TH.text);
+      draw(title, 126, FONT_RADIO_TEXT, TH.text);
       spr.clearClipRect();
     }
   }
@@ -2130,11 +2211,22 @@ void drawInternetRadioScreen()
 static void drawLocalFmDeviation(int x, int y)
 {
   const bool czech = digitalCzech();
-  drawCommon(czech ? "Zdvih FM" : "FM deviation", x, y);
-  char line[22];
-  snprintf(line, sizeof(line), "+/-%u kHz", internetRadio::localFmDeviationKhz());
-  drawMenuText(line, x + MENU_WIDTH / 2, y + 42, FONT_SMALL);
-  drawMenuText(czech ? "Otoc: zmenit" : "Turn: adjust", x + MENU_WIDTH / 2, y + 78, FONT_DEFAULT);
+  drawCommon("Local FM", x, y);
+  char line[34];
+  const int center = x + MENU_WIDTH / 2;
+  snprintf(line, sizeof(line), "%c %s +/-%u kHz", !localFmChannelRow ? '>' : ' ',
+           czech ? "Zdvih" : "Deviation", internetRadio::localFmDeviationKhz());
+  drawMenuText(line, center, y + 31, FONT_DEFAULT);
+  const auto hz = internetRadio::playbackChoice(localFmChoice);
+  if(hz) snprintf(line, sizeof(line), "%c %s %lu.%02lu MHz", localFmChannelRow ? '>' : ' ',
+                  hz < 75000000 ? "OIRT" : "CCIR",
+                  static_cast<unsigned long>(hz / 1000000), static_cast<unsigned long>((hz / 10000) % 100));
+  else snprintf(line, sizeof(line), "%c %s", localFmChannelRow ? '>' : ' ',
+                czech ? "Kanal: Auto" : "Channel: Auto");
+  drawMenuText(line, center, y + 48, FONT_DEFAULT);
+  drawMenuText(czech ? "Stisk+otoc: pole" : "Hold+turn: field", center, y + 70, FONT_DEFAULT);
+  drawMenuText(localFmSaveFailed ? (czech ? "Ulozeni selhalo" : "Save failed") :
+               (czech ? "Klik: ulozit" : "Click: save"), center, y + 86, FONT_DEFAULT);
 }
 
 static void drawLocalFmLab(int x, int y)
@@ -2164,11 +2256,17 @@ static void drawLocalFmLab(int x, int y)
     drawMenuText(czech ? "Stisk+otoc: kanal" : "Hold+turn: channel", center, y + 49, FONT_DEFAULT);
 
   const auto audio = internetRadio::labAudioStatus();
+  char timeLabel[16];
+  if(internetLabItem == LabStream)
+  {
+    const char *clock = clockGet();
+    snprintf(timeLabel, sizeof(timeLabel), "%s", clock ? clock : "--:--");
+  }
+  else snprintf(timeLabel, sizeof(timeLabel), "%lu s", static_cast<unsigned long>(internetRadio::secondsDecoded()));
   if(audio.measured && ((busy && confirmed) || (!owns && internetLabAttempted && !labArmed())))
-    snprintf(line, sizeof(line), "%lu s R%u S%u%s", static_cast<unsigned long>(internetRadio::secondsDecoded()),
-             audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
+    snprintf(line, sizeof(line), "%s R%u S%u%s", timeLabel, audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
   else if(busy)
-    snprintf(line, sizeof(line), "%lu s", static_cast<unsigned long>(internetRadio::secondsDecoded()));
+    snprintf(line, sizeof(line), "%s", timeLabel);
   else if(internetLabItem == LabBand) snprintf(line, sizeof(line), czech ? "Volba pasma" : "Select band");
   else if(internetLabItem == LabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
   else snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
@@ -2614,6 +2712,14 @@ static void drawFmRegion(int x, int y)
   }
 }
 
+static void drawFmRange(int x, int y)
+{
+  drawCommon(settings[MENU_FM_RANGE], x, y, true);
+  const int selected = int(fmReception.load());
+  for(int i = 0; i < ITEM_COUNT(fmRangeNames); ++i)
+    if(abs(i - selected) <= 2) drawOptionRow(fmRangeNames[i], x, y, i - selected);
+}
+
 static void drawFmStereo(int x, int y)
 {
   drawCommon(settings[MENU_FM_STEREO], x, y, true);
@@ -2850,6 +2956,7 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_CAL:        drawCal(x, y);        break;
     case CMD_AVC:        drawAvc(x, y);        break;
     case CMD_FM_REGION:  drawFmRegion(x, y);   break;
+    case CMD_FM_RANGE:   drawFmRange(x, y);    break;
     case CMD_FM_STEREO:  drawFmStereo(x, y);   break;
     case CMD_ANTCAP:     drawToggle(settings[MENU_ANTCAP], autoAntennaCapacitor, x, y);break;
     case CMD_AMP_CLASS:  drawAmpClass(x, y);   break;

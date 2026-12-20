@@ -30,10 +30,12 @@ int httpStatus();
 void copyStationName(char* name, unsigned size);
 void copyStreamTitle(char* title, unsigned size);
 #ifdef ATS_LOCAL_FM_LAB
-enum class PlaybackBand : std::uint8_t { LocalFm, Ccir, Oirt };
-PlaybackBand playbackBand();
-Save setPlaybackBand(PlaybackBand band);
+std::uint32_t fixedPlaybackChannel();
+Save setPlaybackChannel(std::uint32_t hz);
+unsigned playbackChoiceCount();
+std::uint32_t playbackChoice(unsigned index);
 std::uint32_t playbackChannel();
+void setPlaybackScreenVisible(bool visible);
 void startPlayback(unsigned slot);
 struct LabAudioStatus {
   bool measured, muted;
@@ -51,6 +53,7 @@ bool setLocalFmDeviationKhz(unsigned khz);
 LabAudioStatus labAudioStatus();
 struct LabTuning { std::uint32_t requested, confirmed, measuredAt; bool tone; };
 LabTuning labTuning();
+bool searchingPlaybackChannel();
 bool labRestoreFailed();
 void retryLabRestore();
 bool takeLabFlash(bool receiver);

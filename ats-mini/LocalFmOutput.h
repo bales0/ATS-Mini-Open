@@ -20,7 +20,7 @@ public:
   bool start(std::uint32_t hz, bool stream, unsigned deviation);
   std::size_t push(const std::int16_t* samples, std::size_t frames);
   void finish() { finished_ = true; }
-  void allowOutput() { permitted_ = true; }
+  void allowOutput(std::uint32_t hz) { frequency_ = hz; permitted_ = true; }
   bool awaitingPermission() const { return result() == Result::Ready && !permitted_.load(); }
   void requestStop() { stop_ = true; }
   void release();
@@ -45,7 +45,7 @@ private:
   std::atomic<bool> done_{true}, stop_{false}, finished_{false}, permitted_{false}, backlightReady_{true};
   std::atomic<std::uint32_t> played_{0};
   std::atomic<unsigned> peakBufferMs_{0};
-  std::uint32_t frequency_ = 0;
+  std::atomic<std::uint32_t> frequency_{0};
   unsigned deviation_ = 25000;
   std::size_t prefillBytes_ = 0;
   std::uint32_t bclkHz_ = 0;

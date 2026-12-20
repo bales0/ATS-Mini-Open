@@ -1,4 +1,5 @@
 #include "icy_stream.h"
+#include "radio_text.h"
 
 #include <algorithm>
 #include <cstring>
@@ -49,12 +50,7 @@ void IcyStream::updateTitle() {
     start += field.size();
     const auto end = metadata.find("';", start);
     if (end == std::string_view::npos) return;
-    const auto size = std::min(title_.size() - 1, end - start);
-    for (std::size_t i = 0; i < size; ++i) {
-        const auto c = static_cast<unsigned char>(metadata[start + i]);
-        title_[i] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
-    }
-    title_[size] = '\0';
+    copyRadioText(title_.data(), title_.size(), metadata.substr(start, end - start));
 }
 
 } // namespace ats::localfm

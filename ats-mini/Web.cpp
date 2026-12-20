@@ -1277,22 +1277,29 @@ void webInit()
         }},
         {"fm_output", [](String &out) {
 #ifdef ATS_LOCAL_FM_LAB
-          const auto band = internetRadio::playbackBand();
+          const auto fixed = internetRadio::fixedPlaybackChannel();
           pageAppend(out, R"HTML(
 <FORM METHOD="POST" ACTION="/internet-radio">
-  <LABEL>Local FM band / Pásmo Local FM
-    <SELECT NAME="band">
-      <OPTION VALUE="lab" {{lab}}>Follow Local FM setting / Podle nastavení Local FM</OPTION>
-      <OPTION VALUE="ccir" {{ccir}}>CCIR</OPTION>
-      <OPTION VALUE="oirt" {{oirt}}>OIRT</OPTION>
+  <LABEL>Local FM channel / Kanál Local FM
+    <SELECT NAME="channel">
+      <OPTION VALUE="0" {{auto}}>Auto (other band first / nejdřív druhé pásmo)</OPTION>
+      {{{channels}}}
     </SELECT>
   </LABEL>
-  <BUTTON NAME="action" VALUE="band">Save band / Uložit pásmo</BUTTON>
+  <BUTTON NAME="action" VALUE="channel">Save channel / Uložit kanál</BUTTON>
 </FORM>
 )HTML", {
-            {"lab", band == internetRadio::PlaybackBand::LocalFm ? "selected" : ""},
-            {"ccir", band == internetRadio::PlaybackBand::Ccir ? "selected" : ""},
-            {"oirt", band == internetRadio::PlaybackBand::Oirt ? "selected" : ""}
+            {"auto", fixed ? "" : "selected"}
+          }, {
+            {"channels", [fixed](String &choices) {
+              const auto count = internetRadio::playbackChoiceCount();
+              for(unsigned i = 1; i < count; ++i) {
+                const auto hz = internetRadio::playbackChoice(i);
+                if(hz) pageAppend(choices, R"HTML(<OPTION VALUE="{{hz}}" {{selected}}>{{label}} MHz</OPTION>)HTML",
+                                  {{"hz", String(hz)}, {"selected", hz == fixed ? "selected" : ""},
+                                   {"label", String(hz < 75000000 ? "OIRT " : "CCIR ") + String(hz / 1e6, 2)}});
+              }
+            }}
           });
 #else
           (void)out;
@@ -1310,14 +1317,12 @@ void webInit()
     const auto& action = actionParam->value();
     auto result = internetRadio::Save::Invalid;
 #ifdef ATS_LOCAL_FM_LAB
-    if(action == "band")
+    if(action == "channel")
     {
-      const auto* bandParam = request->getParam("band", true);
-      if(!bandParam) return request->send(400);
-      const auto& band = bandParam->value();
-      if(band == "lab") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::LocalFm);
-      else if(band == "ccir") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::Ccir);
-      else if(band == "oirt") result = internetRadio::setPlaybackBand(internetRadio::PlaybackBand::Oirt);
+      const auto* param = request->getParam("channel", true);
+      if(!param) return request->send(400);
+      const auto hz = param->value().toInt();
+      if(hz >= 0 && String(hz) == param->value()) result = internetRadio::setPlaybackChannel(hz);
     }
     else
 #endif

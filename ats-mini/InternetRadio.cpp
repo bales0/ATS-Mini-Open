@@ -13,6 +13,7 @@
 #include "Storage.h"
 #include "Utils.h"
 #include <esp_stream.h>
+#include <radio_text.h>
 #include <stream_decoder.h>
 
 #include <WiFi.h>
@@ -36,7 +37,7 @@ using namespace ats::localfm;
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
                    HlsInit, HlsEncrypted, HlsFormat, BadPlaylist, DecodeError,
-                   LabChannel, LabOccupied, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
+                   LabChannel, LabOccupied, LabNoFreeChannel, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
                    LabTunerError, LabFlashBusy };
 
 struct Job {
@@ -97,6 +98,19 @@ std::uint32_t labTunedAt = 0, labLastQualityAt = 0;
 LabAudioStatus labAudio{};
 bool transitionMute = false, labTone = false;
 bool recoverPlayback = false;
+bool autoChannel, playbackScreenVisible;
+FmChannelOrder searchOrder;
+unsigned searchIndex;
+
+FmChannelOrder playbackOrder()
+{
+  switch(fmReception.load())
+  {
+    case FmReception::Ccir: return FmChannelOrder::OirtFirst;
+    case FmReception::Oirt: return FmChannelOrder::CcirFirst;
+    default: return FmChannelOrder::Spectrum;
+  }
+}
 
 #ifdef ATS_LOCAL_FM_DIAG
 struct ReceiverTrace {
@@ -368,7 +382,10 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
         kbps = job.decoder.bitrate();
         deadline = esp_timer_get_time() + source.idleTimeoutUs();
 #ifdef ATS_LOCAL_FM_LAB
-        if(output.opened) { if(!feedOutput(output, job.pcm.data(), count)) return outputResult(); }
+        if(output.opened) {
+          if(!feedOutput(output, job.pcm.data(), count)) return outputResult();
+          deadline = esp_timer_get_time() + source.idleTimeoutUs();
+        }
         else
 #endif
         {
@@ -527,7 +544,8 @@ Save deleteStation(unsigned slot)
   return slot < stationCount ? writePreset(slot, {}) : Save::Invalid;
 }
 
-static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, bool tone, bool recover = false)
+static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, bool tone,
+                         bool recover = false, bool automatic = false)
 {
   std::lock_guard<std::mutex> lock(stationMutex);
   if(running.load()) return;
@@ -575,6 +593,9 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
       return;
     }
     labFrequency = playbackHz;
+    autoChannel = automatic;
+    searchOrder = playbackOrder();
+    searchIndex = 0;
     tuning = {playbackHz, 0, 0, tone};
     lastRsq = {};
     const auto coarse = labReadFrequency(currentMode);
@@ -595,11 +616,13 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
     labRestoreNeeded = restoreFailed = modeChanged = false;
     radioOwned = true;
     transitionMute = true;
+    holdReceiverPlaybackAudio(true);
     muteOn(MUTE_TEMP, true, true);
   }
 #else
   (void)playbackHz;
   (void)recover;
+  (void)automatic;
 #endif
   activeEmphasis = fmRegions[FmRegionIdx].value == 2 ? PreEmphasis::Us75 : PreEmphasis::Us50;
   activeTargetSamples = seconds * PcmTransport::outputRate;
@@ -665,37 +688,59 @@ void startLab(unsigned slot, bool tone)
   startSession(slot, 0, labChannel(), tone);
 }
 
-PlaybackBand playbackBand()
+uint32_t fixedPlaybackChannel()
 {
   Preferences settings;
-  if(settings.begin("internetRadio", true, STORAGE_PARTITION) && settings.isKey("FmOutputBand"))
-  {
-    const auto value = settings.getUChar("FmOutputBand");
-    if(value <= unsigned(PlaybackBand::Oirt)) return PlaybackBand(value);
-  }
-  return PlaybackBand::LocalFm;
+  if(!settings.begin("internetRadio", true, STORAGE_PARTITION)) return 0;
+  const auto hz = settings.getUInt("FixedFmHz", 0);
+  return canModulateChannel(hz, 45000) ? hz : 0;
 }
 
-Save setPlaybackBand(PlaybackBand band)
+Save setPlaybackChannel(uint32_t hz)
 {
-  if(unsigned(band) > unsigned(PlaybackBand::Oirt)) return Save::Invalid;
+  if(hz && !canModulateChannel(hz, 45000)) return Save::Invalid;
   std::lock_guard<std::mutex> lock(stationMutex);
   FlashWriteGuard flash;
   if(!flash || busy() || digitalRunning()) return Save::Busy;
   Preferences settings;
   if(!settings.begin("internetRadio", false, STORAGE_PARTITION) ||
-     settings.putUChar("FmOutputBand", unsigned(band)) != 1) return Save::StorageError;
+     settings.putUInt("FixedFmHz", hz) != sizeof(hz)) return Save::StorageError;
   ++revision;
   return Save::Ok;
 }
 
 uint32_t playbackChannel()
 {
-  const auto band = playbackBand();
-  return labChannel(band == PlaybackBand::LocalFm ? labOirt() : band == PlaybackBand::Oirt);
+  if(const auto hz = fixedPlaybackChannel()) return hz;
+  return rankedChannel(0, playbackOrder());
 }
 
-void startPlayback(unsigned slot) { startSession(slot, 0, playbackChannel(), false, true); }
+unsigned playbackChoiceCount()
+{
+  return 1 + rankedChannelCount; // Auto
+}
+
+uint32_t playbackChoice(unsigned index)
+{
+  return index ? rankedChannel(index - 1) : 0;
+}
+
+void setPlaybackScreenVisible(bool visible)
+{
+  if(playbackScreenVisible == visible) return;
+  playbackScreenVisible = visible;
+  if(ownsRadio()) return;
+  holdReceiverPlaybackAudio(visible);
+  if(sleepOn()) return;
+  if(!visible && muteRequested(MUTE_FORCE)) muteOn(MUTE_FORCE, true, true);
+  else muteOn(MUTE_TEMP, muteRequested(MUTE_TEMP), true);
+}
+
+void startPlayback(unsigned slot)
+{
+  const auto fixed = fixedPlaybackChannel();
+  startSession(slot, 0, fixed ? fixed : rankedChannel(0, playbackOrder()), false, true, !fixed);
+}
 std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
 std::uint32_t labChannel() { return labChannel(labUseOirt); }
 bool setLabChannel(std::uint32_t hz, bool oirt)
@@ -721,6 +766,11 @@ bool setLabBand(bool oirt)
 LabAudioStatus labAudioStatus() { return labAudio; }
 bool ownsRadio() { return radioOwned.load(); }
 LabTuning labTuning() { return tuning; }
+bool searchingPlaybackChannel()
+{
+  return ownsRadio() && busy() && autoChannel && !canceled.requested() &&
+         (labCheck == LabCheck::Tune || labCheck == LabCheck::Settle);
+}
 bool labRestoreFailed() { return restoreFailed; }
 void retryLabRestore() { restoreFailed = false; }
 
@@ -744,18 +794,37 @@ void noteLabPreferenceWrite()
 }
 #endif
 
+static bool searchNextChannel()
+{
+  if(!autoChannel) return false;
+  const auto next = rankedChannel(++searchIndex, searchOrder);
+  if(!next) return false;
+  labFrequency = next;
+  tuning.requested = next;
+  tuning.confirmed = 0;
+  labAudio = {};
+  labCheck = LabCheck::Tune;
+  return true;
+}
+
 static void checkLabChannel()
 {
   const auto reject = [](State reason) {
     if(labFailure == State::Idle) labFailure = reason;
     stop();
   };
+  const auto checkQuiet = [&] {
+    if(labChannelQuiet()) return true;
+    if(!lastRsq.valid()) reject(State::LabTunerError);
+    else if(!searchNextChannel()) reject(autoChannel ? State::LabNoFreeChannel : State::LabOccupied);
+    return false;
+  };
   switch(labCheck)
   {
     case LabCheck::Tune: {
       const auto hz = labFrequency.load();
       const uint16_t frequency = hz / 10000;
-      if(previous.mode != FM) {
+      if(currentMode != FM) {
         int vhf = 0;
         while(vhf < getTotalBands() && bands[vhf].bandType != FM_BAND_TYPE) ++vhf;
         if(vhf == getTotalBands()) { reject(State::LabChannel); return; }
@@ -763,7 +832,7 @@ static void checkLabChannel()
         if(!configureLocalFmBand(vhf, FM, hz)) { reject(State::LabTuneFailed); return; }
         if(!usesAdc1Audio()) rx.setVolume(volume);
         muteOn(MUTE_TEMP, true, true);
-      } else if(previous.coarse != frequency) {
+      } else if(labReadFrequency(FM) != frequency) {
         labRestoreNeeded = true;
         if(!rx.setFrequencyConfirmed(frequency)) { reject(State::LabTuneFailed); return; }
       }
@@ -781,8 +850,7 @@ static void checkLabChannel()
     }
     case LabCheck::Settle:
       if(millis() - labTunedAt < 100) return;
-      if(labChannelQuiet()) labCheck = LabCheck::WaitOutput;
-      else reject(State::LabOccupied);
+      if(checkQuiet()) labCheck = LabCheck::WaitOutput;
 #ifdef ATS_LOCAL_FM_DIAG
       sampleReceiver("settled");
 #endif
@@ -791,10 +859,10 @@ static void checkLabChannel()
       if(fmOutput.result() != FmOutput::Result::Ready || millis() - labTunedAt < 175) return;
       if(currentMode != FM || labReadFrequency(FM) != labFrequency.load() / 10000) {
         reject(lastTune.valid() ? State::LabTuneFailed : State::LabTunerError);
-      } else if(labChannelQuiet()) {
+      } else if(checkQuiet()) {
         labCheck = LabCheck::Allowed;
-        fmOutput.allowOutput();
-      } else reject(State::LabOccupied);
+        fmOutput.allowOutput(labFrequency);
+      }
 #ifdef ATS_LOCAL_FM_DIAG
       sampleReceiver("before_allow");
 #endif
@@ -804,8 +872,7 @@ static void checkLabChannel()
       {
         if(currentMode != FM || labReadFrequency(FM) != labFrequency.load() / 10000)
           reject(lastTune.valid() ? State::LabTuneFailed : State::LabTunerError);
-        else if(!labChannelQuiet()) reject(State::LabOccupied);
-        else fmOutput.allowOutput();
+        else if(checkQuiet()) fmOutput.allowOutput(labFrequency);
       }
       return;
   }
@@ -815,6 +882,7 @@ void tickLab()
 {
   if(ownsRadio() && !busy() && !restoreFailed)
   {
+    holdReceiverPlaybackAudio(true);
     if(labReportFrequency) labReportReadback = tuning.confirmed;
     muteOn(MUTE_TEMP, true, true);
     bool restored = fmOutput.backlightReady();
@@ -843,8 +911,10 @@ void tickLab()
     clearStationInfo();
     identifyFrequency(currentFrequency);
     muteOn(MUTE_SQUELCH, previous.squelch);
-    muteOn(MUTE_TEMP, previous.temporary, true);
+    if(previous.forced) muteOn(MUTE_TEMP, previous.temporary, true);
+    holdReceiverPlaybackAudio(playbackScreenVisible);
     if(previous.forced) muteOn(MUTE_FORCE, true, true);
+    else muteOn(MUTE_TEMP, previous.temporary, true);
     transitionMute = false;
     radioOwned = false;
     releaseLabFlash(true);
@@ -891,10 +961,10 @@ void tickLab()
   }
 #endif
   if(!ownsRadio() || !busy()) return;
-  if(!canceled.requested()) checkLabChannel();
   const bool mute = canceled.requested() || fmOutput.result() != FmOutput::Result::Playing;
   if(mute != transitionMute)
   {
+    holdReceiverPlaybackAudio(mute || previous.forced);
     if(!mute && !previous.forced && !previous.temporary) muteOn(MUTE_SQUELCH, false);
     muteOn(MUTE_TEMP, mute || previous.temporary, true);
     if(previous.forced) muteOn(MUTE_FORCE, true, true);
@@ -903,6 +973,7 @@ void tickLab()
     if(!mute) sampleReceiver("playing");
 #endif
   }
+  if(!canceled.requested()) checkLabChannel();
   if(!mute && (!labAudio.measured || millis() - labLastQualityAt >= 300))
   {
     if(millis() - tuning.measuredAt >= 750 && labReadFrequency(FM) != labFrequency.load() / 10000) {
@@ -936,9 +1007,7 @@ static void copyMetadata(char* output, unsigned size, const char* value)
 {
   if(!size) return;
   std::lock_guard<std::mutex> lock(stationMutex);
-  const auto count = std::min<std::size_t>(size - 1, std::strlen(value));
-  std::memcpy(output, value, count);
-  output[count] = '\0';
+  copyRadioText(output, size, value);
 }
 
 void copyStationName(char* name, unsigned size) { copyMetadata(name, size, stationName.data()); }
@@ -975,6 +1044,7 @@ const char* description(bool czech)
     case State::Format: return czech ? "Neplatna data streamu" : "Invalid stream data";
     case State::LabChannel: return czech ? "Neplatny kanal LAB" : "Invalid LAB channel";
     case State::LabOccupied: return czech ? "Kanal obsazen" : "Channel occupied";
+    case State::LabNoFreeChannel: return czech ? "Zadny volny kanal" : "No free channel";
     case State::LabTuneFailed: return czech ? "Ladeni nepotvrzeno" : "Tune not confirmed";
     case State::LabOutput: return czech ? "Chyba Local FM" : "Local FM error";
     case State::LabDrop: return czech ? "Vypadek Local FM" : "Local FM underrun";

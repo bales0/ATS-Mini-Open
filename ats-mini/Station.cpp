@@ -5,6 +5,7 @@
 #include "Memories.h"
 #include "EIBI.h"
 #include "Remote.h"
+#include "RdsText.h"
 
 // CB frequency range in Hz
 #define MIN_CB_FREQUENCY 26060000
@@ -111,7 +112,12 @@ const char *getStationName()
 
   const char *station = currentMode!=FM || (getRDSMode() & RDS_PS)? bufStationName : "";
   // Live FM identification takes precedence over a saved name.
-  if(currentMode==FM && station[strspn(station, " ")]) return(station);
+  if(currentMode==FM && station[strspn(station, " ")])
+  {
+    static char displayName[25];
+    rds::toUtf8(station, displayName, sizeof(displayName), 8);
+    return(displayName);
+  }
 
   static char memoryName[10];
   if(findMemoryName(currentFrequency, currentMode, bandIdx, memoryIdx, memoryName))
@@ -178,7 +184,7 @@ static bool showRadioText(const char *radioText, uint8_t width = 32)
   if(!radioText) return(false);
 
   // Skip leading whitespace
-  for(i=0 ; (i<64) && radioText[i] && (radioText[i]<=' ') ; i++);
+  for(i=0 ; (i<64) && (radioText[i]==' ' || radioText[i]=='\n') ; i++);
 
   // Terminate at 0x0D, split into lines by 0x0A
   for(j=0 ; (i<64) && radioText[i] && (radioText[i]!=0x0D) ; i++)
@@ -199,7 +205,7 @@ static bool showRadioText(const char *radioText, uint8_t width = 32)
   }
 
   // Skip trailing whitespace
-  while((out>0) && (bufRadioText[out-1]<=' ')) out--;
+  while((out>0) && (bufRadioText[out-1]==' ' || !bufRadioText[out-1])) out--;
 
   // Check the end of the buffer for changes
   changed |= bufRadioText[out] || bufRadioText[out+1];

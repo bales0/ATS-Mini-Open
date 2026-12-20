@@ -259,6 +259,7 @@ void prefsSave(uint32_t items)
                                   ((uint32_t)currentSquelch[USB] << 16) |
                                   ((uint32_t)currentSquelch[AM] << 24)); // Squelch
     prefs.putUChar("FmRegion",    FmRegionIdx);    // FM region
+    prefs.putUChar("FmRange", static_cast<uint8_t>(fmReception.load()));
     prefs.putUChar("FmStereo",    fmStereoIdx);    // FM stereo mode
     if(!ampClassFixedD) prefs.putBool("AmpClassD", ampClassD);
     prefs.putBool("AudioClamp",   audioClamp);     // Hardware audio clamp present
@@ -365,6 +366,8 @@ bool prefsLoad(uint32_t items)
     currentSquelch[USB] = (squelch >> 16) & 0xff;
     currentSquelch[AM]  = (squelch >> 24) & 0xff;
     FmRegionIdx    = prefs.getUChar("FmRegion", FmRegionIdx);   // FM region
+    const auto fmRange = prefs.getUChar("FmRange", unsigned(FmReception::Both));
+    fmReception = fmRange < unsigned(FmReception::Both) ? FmReception(fmRange) : FmReception::Both;
     fmStereoIdx    = prefs.getUChar("FmStereo", fmStereoIdx);   // FM stereo mode
     if(!ampClassFixedD) ampClassD = prefs.getBool("AmpClassD", false);
     audioClamp     = prefs.getBool("AudioClamp", AUDIO_MUTE >= 0);        // Hardware audio clamp present

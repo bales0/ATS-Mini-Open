@@ -193,8 +193,21 @@ const char *getMACAddress()
 std::atomic<bool> ampClassD{ampClassFixedD};
 
 // Startup and hardware mute both hold the amp off for more than 100 us.
+#ifdef ATS_LOCAL_FM_LAB
+static std::atomic<bool> playbackAudioHeld{false};
+
+void holdReceiverPlaybackAudio(bool hold)
+{
+  playbackAudioHeld = hold;
+  if(hold) digitalWrite(PIN_AMP_EN, !AMP_ENABLE_LEVEL);
+}
+#endif
+
 void enableAmp()
 {
+#ifdef ATS_LOCAL_FM_LAB
+  if(playbackAudioHeld) return;
+#endif
   if(digitalRead(PIN_AMP_EN) == AMP_ENABLE_LEVEL) return;
   if(!ampClassFixedD && ampClassD)
   {
@@ -247,7 +260,11 @@ void receiverAudioRefresh(bool reconfigured) {
   if(!usesAdc1Audio()) return;
   auto &audio = audioPolicy;
   const bool listenMute = audio.manual || audio.squelch || volume == 0;
-  const bool rfMute = audio.forced || audio.reconfiguring;
+  const bool rfMute = audio.forced || audio.reconfiguring
+#ifdef ATS_LOCAL_FM_LAB
+                      || playbackAudioHeld
+#endif
+    ;
   const bool hard = rfMute || (!audio.capture && (audio.manual || audio.squelch));
   const bool ampOff = rfMute || listenMute;
   if(ampOff || audio.hard != hard || reconfigured) digitalWrite(PIN_AMP_EN, !AMP_ENABLE_LEVEL);
@@ -308,6 +325,9 @@ static bool muteStock(uint8_t mode, int x, bool muteAmp)
     bool next = manual || squelch;
     if(mode == MUTE_FORCE) next = x;
     if(mode == MUTE_TEMP && x) next = true;
+#ifdef ATS_LOCAL_FM_LAB
+    next |= playbackAudioHeld;
+#endif
 
     // Reconfiguration can reset chip mute. Always reapply it for temporary and forced mutes.
     if(next != muted || mode == MUTE_TEMP || mode == MUTE_FORCE)
@@ -560,7 +580,8 @@ bool clockSetEpoch(uint32_t epoch)
 //
 bool isFreqInBand(const Band *band, uint32_t freqHz)
 {
-  return((freqHz>=band->minimumFreq) && (freqHz<=band->maximumFreq));
+  return freqHz >= band->minimumFreq && freqHz <= band->maximumFreq &&
+         (band->bandType != FM_BAND_TYPE || fmCanTune(freqHz));
 }
 
 //

@@ -1,4 +1,5 @@
 #include "stream_headers.h"
+#include "radio_text.h"
 
 #include <algorithm>
 #include <charconv>
@@ -53,12 +54,7 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
     if (equal(key, "Content-Type")) return store(mime, trim(value.substr(0, value.find(';'))));
     if (equal(key, "Content-Encoding")) return equal(value, "identity");
     if (equal(key, "icy-name")) {
-        const auto count = std::min(station.size() - 1, value.size());
-        for (std::size_t i = 0; i < count; ++i) {
-            const auto c = static_cast<unsigned char>(value[i]);
-            station[i] = c >= 32 && c < 127 ? static_cast<char>(c) : '?';
-        }
-        station[count] = '\0';
+        copyRadioText(station.data(), station.size(), value);
     } else if (equal(key, "icy-metaint")) {
         if (hasInterval || value.empty()) return false;
         const auto end = value.data() + value.size();

@@ -72,6 +72,7 @@ void ContainerStream::stop() {
     input_ = output_ = nullptr;
     begin_ = end_ = capacity_ = pending_ = cursor_ = 0;
     rate_ = channels_ = bits_ = bitrate_ = 0;
+    rateBytes_ = rateFrames_ = 0;
     eof_ = produced_ = framedFlac_ = false;
 }
 
@@ -124,7 +125,7 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
         rate = info.sample_rate ? info.sample_rate : rate_;
         channels = info.channel ? info.channel : channels_;
         bits = info.bits_per_sample ? info.bits_per_sample : bits_;
-        bitrate = info.bitrate ? info.bitrate : bitrate_ * 1000;
+        bitrate = info.bitrate;
     } else {
         // Keep an input byte available to signal the end of a chunked HTTP stream.
         esp_audio_simple_dec_raw_t raw{};
@@ -159,6 +160,7 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
     if (decoded > capacity_ || (result != ESP_AUDIO_ERR_OK &&
         (framedFlac_ || (result != ESP_AUDIO_ERR_CONTINUE && result != ESP_AUDIO_ERR_DATA_LACK)))) return Step::Invalid;
     begin_ += consumed;
+    rateBytes_ += consumed - (framedFlac_ ? 2 : 0);
     if (!decoded) {
         if (consumed) return Step::Progress;
         return eof_ || bytes == inputCapacity ? Step::Invalid : Step::Input;
@@ -174,11 +176,20 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
             samples[i] = std::uint16_t(sample[stride - 2]) | (std::uint16_t(sample[stride - 1]) << 8);
         }
     }
+    if (rate_ && rate_ != rate) {
+        rateBytes_ = consumed - (framedFlac_ ? 2 : 0);
+        rateFrames_ = 0;
+    }
     rate_ = rate;
     channels_ = channels;
     bits_ = bits;
-    bitrate_ = bitrate / 1000;
     pending_ = count / channels_;
+    rateFrames_ += pending_;
+    if (bitrate) bitrate_ = (bitrate + 500) / 1000;
+    if (rateFrames_ >= rate_) {
+        if (!bitrate) bitrate_ = (std::uint64_t(rateBytes_) * 8 * rate_ / rateFrames_ + 500) / 1000;
+        rateBytes_ = rateFrames_ = 0;
+    }
     cursor_ = 0;
     produced_ = true;
     return Step::Progress;

@@ -33,6 +33,7 @@ bool sleepOn(int x = 2);
 bool muteOn(uint8_t mode, int x = 2, bool muteAmp = false);
 #ifdef ATS_LOCAL_FM_LAB
 bool muteRequested(uint8_t mode);
+void holdReceiverPlaybackAudio(bool hold);
 void receiverPowerTick();
 #endif
 void receiverShutdown();

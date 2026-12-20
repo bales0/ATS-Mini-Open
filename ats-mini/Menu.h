@@ -67,6 +67,7 @@
 #define CMD_WEATHER      0x3E00
 #define CMD_HF_CONDITIONS 0x3F00
 #define CMD_RX_LOG       0x4000
+#define CMD_FM_RANGE     0x4200
 
 // UI Layouts
 #define UI_DEFAULT  0

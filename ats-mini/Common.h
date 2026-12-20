@@ -5,6 +5,7 @@
 #include <atomic>
 #include "Display.h"
 #include "HardwareProfile.h"
+#include "FmReception.h"
 #include <SI4735-fixed.h>
 
 static constexpr uint16_t DISPLAY_WIDTH  = 320;
@@ -14,6 +15,7 @@ static constexpr uint32_t BMP_FILE_SIZE = 66 + (uint32_t)DISPLAY_WIDTH * DISPLAY
 
 // Shorthands for the LovyanGFX fonts used by the UI
 static constexpr const lgfx::IFont* FONT_DEFAULT = &lgfx::fonts::Font0;  // 6x8 system font
+static constexpr const lgfx::IFont* FONT_RADIO_TEXT = &lgfx::fonts::efontJA_12;
 static constexpr const lgfx::IFont* FONT_SMALL   = &lgfx::fonts::Font2;  // 16px general UI text
 static constexpr const lgfx::IFont* FONT_LARGE   = &lgfx::fonts::Font4;  // 26px values and titles
 static constexpr const lgfx::IFont* FONT_DIGITS  = &lgfx::fonts::Font7;  // 48px 7-segment digits
@@ -240,7 +242,7 @@ extern const int CALMax;
 
 static inline bool isSSB() { return(currentMode>FM && currentMode<AM); }
 
-bool useBand(Band *band, bool confirmFm = false);
+bool useBand(Band *band, bool confirmFm = false, bool localFm = false);
 void setEncoderHalfStep(bool enabled);
 uint16_t getReceiverFrequency(uint32_t freq);
 int getCurrentBFO();

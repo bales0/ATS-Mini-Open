@@ -248,7 +248,7 @@ FmOutput::Summary FmOutput::summary() const
 
 bool FmOutput::supports(std::uint32_t hz)
 {
-  return channelCarrier(hz).hz != 0;
+  return canModulateChannel(hz, 45000);
 }
 
 bool FmOutput::start(std::uint32_t hz, bool stream, unsigned deviation)
@@ -324,9 +324,7 @@ FmOutput::Result FmOutput::output()
   std::unique_ptr<std::uint32_t, decltype(&heap_caps_free)> words(static_cast<std::uint32_t*>(
       heap_caps_malloc(wordBlock * sizeof(std::uint32_t), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)), heap_caps_free);
   FmWaveform waveform;
-  const auto carrier = channelCarrier(frequency_);
-  if(!words || !waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, deviation_, carrier.inverted))
-    return Result::HardwareError;
+  if(!words || !table) return Result::HardwareError;
   while(xStreamBufferBytesAvailable(queue_) < prefillBytes_ && !finished_ && !stop_) vTaskDelay(1);
 #ifdef ATS_LOCAL_FM_DIAG
   trace.prefill = xStreamBufferBytesAvailable(queue_);
@@ -336,6 +334,9 @@ FmOutput::Result FmOutput::output()
   result_ = Result::Ready;
   while(!permitted_ && !stop_) vTaskDelay(1);
   if(stop_) return Result::Stopped;
+  const auto carrier = channelCarrier(frequency_);
+  if(!waveform.configure(table.get(), FmWaveform::tableWords, carrier.hz, deviation_, carrier.inverted))
+    return Result::HardwareError;
 
   Channel channel;
   PinLease lease;
