@@ -10,6 +10,7 @@
 #include "wspr_decoder.h"
 
 #include <algorithm>
+#include <bitset>
 #include <array>
 #include <charconv>
 #include <cmath>
@@ -243,6 +244,7 @@ struct ReplayImage {
     ats::Raster raster;
     unsigned vis = 0, limit = 0, missing = 0, repaired = 0;
     bool partial = false, ended = false, cropped = false, aptStop = false;
+    std::bitset<616> uncertainRows;
 
     void row(unsigned y, const std::uint8_t* pixels, bool close = true) {
         if (ended || y != raster.height || y >= limit) return;
@@ -299,35 +301,52 @@ void replayImage(int argc, char** argv, const Replay& replay) {
         const int vis = selection == "off" ? ats::SstvNoMidFrame :
                         selection == "auto" ? ats::SstvAutoMidFrame : std::stoi(argv[3]);
         if (vis >= 0 && !ats::sstvHeight(vis)) throw std::invalid_argument("unsupported SSTV replay VIS");
-        ats::SstvStream stream(rate, [](void* context, ats::SstvEvent event, unsigned mode, unsigned row, const std::uint8_t* pixels) {
+        ats::SstvStream stream(rate, [](void* context, ats::SstvEvent event, unsigned mode, unsigned row,
+                                       const std::uint8_t* pixels, const ats::SstvBlockMask* blocks, const ats::SstvRowUpdate* next) {
             auto& out = *static_cast<ReplayImage*>(context);
             if (out.ended) return;
-            switch (event) {
-                case ats::SstvEvent::Started:
-                case ats::SstvEvent::StartedPartial:
-                    out.vis = mode;
-                    out.limit = ats::sstvHeight(mode);
-                    out.raster.width = ats::sstvWidth(mode);
-                    out.partial = event == ats::SstvEvent::StartedPartial;
-                    return;
-                case ats::SstvEvent::Interrupted:
-                    out.partial = out.ended = out.raster.height != 0;
-                    return;
-                case ats::SstvEvent::Finished:
-                    out.ended = true;
-                    return;
-                case ats::SstvEvent::RepairedRow: {
-                    const auto stride = out.raster.width * out.raster.channels;
-                    std::copy_n(pixels, stride, out.raster.pixels.data() + row * stride);
-                    --out.missing;
-                    ++out.repaired;
-                    return;
+            const auto update = [&](ats::SstvEvent event, unsigned row, const std::uint8_t* pixels,
+                                    const ats::SstvBlockMask* blocks) {
+                switch (event) {
+                    case ats::SstvEvent::Started:
+                    case ats::SstvEvent::StartedPartial:
+                        out.vis = mode;
+                        out.limit = ats::sstvHeight(mode);
+                        out.raster.width = ats::sstvWidth(mode);
+                        out.partial = event == ats::SstvEvent::StartedPartial;
+                        return;
+                    case ats::SstvEvent::Interrupted:
+                        out.partial = out.ended = out.raster.height != 0;
+                        return;
+                    case ats::SstvEvent::Finished:
+                        out.ended = true;
+                        return;
+                    case ats::SstvEvent::RepairedRow:
+                    case ats::SstvEvent::RefinedRow: {
+                        const auto stride = out.raster.width * out.raster.channels;
+                        auto* destination = out.raster.pixels.data() + row * stride;
+                        if (blocks) {
+                            for (unsigned x = 0; x < out.raster.width; x += ats::SstvQualityBlock)
+                                if (blocks->test(x / ats::SstvQualityBlock))
+                                    std::copy_n(pixels + x * 3, 3 * std::min(ats::SstvQualityBlock, out.raster.width - x),
+                                                destination + x * 3);
+                        } else std::copy_n(pixels, stride, destination);
+                        if (event == ats::SstvEvent::RefinedRow) return;
+                        if (out.uncertainRows.test(row)) out.uncertainRows.reset(row);
+                        else --out.missing;
+                        ++out.repaired;
+                        return;
+                    }
+                    case ats::SstvEvent::Row:
+                    case ats::SstvEvent::UncertainRow:
+                    case ats::SstvEvent::MissingRow:
+                        out.row(row, pixels, false);
+                        if (event == ats::SstvEvent::UncertainRow) out.uncertainRows.set(row);
+                        return;
                 }
-                case ats::SstvEvent::Row:
-                case ats::SstvEvent::MissingRow:
-                    out.row(row, pixels, false);
-                    return;
-            }
+            };
+            update(event, row, pixels, blocks);
+            if (next) update(next->event, row + 1, next->rgb, next->blocks);
         }, &image, vis, true, repair);
         replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
             if (gap) {
@@ -337,7 +356,7 @@ void replayImage(int argc, char** argv, const Replay& replay) {
             }
             input.push(stream, pcm, size, rate / 8, image);
         });
-        for (unsigned i = 0; repair && !image.ended && i < 4; ++i)
+        for (unsigned i = 0; repair && !image.ended && i < 54; ++i)
             stream.runRepair(input.scratch.data(), input.scratch.size(), ImageReplayPcm::read, nullptr, &input);
     } else {
         if (std::stoul(argv[4]) != ats::WefaxWidth) throw std::invalid_argument("live WEFAX requires width 576");
@@ -380,7 +399,8 @@ void replayImage(int argc, char** argv, const Replay& replay) {
     }
     if (!image.raster.height) throw std::runtime_error("live replay produced no image rows");
     std::cerr << "vis=" << image.vis << " rows=" << image.raster.height << " missing=" << image.missing
-              << " partial=" << (image.partial || !image.ended || image.cropped || image.missing != 0);
+              << " partial=" << (image.partial || !image.ended || image.cropped || image.missing != 0 || image.uncertainRows.any());
+    if (sstv && image.uncertainRows.any()) std::cerr << " uncertain=" << image.uncertainRows.count();
     if (replay.autoDeep) std::cerr << " repaired=" << image.repaired;
     if (!sstv) std::cerr << " cropped=" << image.cropped << " apt_stop=" << image.aptStop;
     std::cerr << '\n';

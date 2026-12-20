@@ -96,6 +96,10 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 * **Wi-Fi** - Wi-Fi mode: Off (default), Access Point, Access Point + Connect, Connect, Sync Only. More details on that below.
 * **About** - Informational screens (Help, Authors, System).
 
+## SSTV reception
+
+Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
+
 ## Wi-Fi
 
 There are a couple of modes (2.4GHz only):

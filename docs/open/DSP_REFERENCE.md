@@ -39,7 +39,14 @@ py -3 dsp/ft8/decode_wav.py sstv-12k.wav --mode sstv --replay-block 1500 --depth
 
 Přehrávač končí posledním vzorkem souboru. Volba `--replay-eof` pro FT8, FT4 a FT2 prohledá ještě kompletní rámce ve zbývající části okna. Kratší WAV tak lze zpracovat přímo, bez přidávání ticha. Výsledek na PC měří DSP. Provozní fronty, skutečné ADC mezery a dobu zpracování ESP32 ověřte na přijímači.
 
-Opravy SSTV při průběžném přehrání používají mono PCM16 o 12 kHz. Výstup uvádí vedle VIS a rozměrů počet chybějících řádků a v AUTO DEEP také počet oprav.
+SSTV AUTO DEEP používá stávající osmivteřinovou kruhovou historii mono PCM16 o 12 kHz (192 000 B) a pracovní úsek do 12 000 vzorků (24 000 B). Pokud rychlá cesta nezachytí VIS, vyhodnotí historii podle energie tónů hlavičky a parity. Oprava kopíruje jen potřebný úsek se sousedními vzorky pro fázový odhad. U publikovaného nejistého řádku nahrazuje jen bloky po osmi pixelech, které měly neplatnou složku a prošly opakovaným měřením. Průběžný výstup uvádí vedle VIS a rozměrů počty chybějících, nejistých a opravených řádků.
+
+Lokální reprodukce výpadku dvanácti synchronizačních impulsů na kartě Robot 72:
+
+```powershell
+py -3 dsp/ft8/generate_sstv_wav.py robot72.wav --rows 30 --sync-loss-rows 12 --snr 25
+py -3 dsp/ft8/decode_wav.py robot72.wav --mode sstv --replay-block 383 --depth auto-deep --output robot72.ppm
+```
 
 ### Reprodukce baseline R0
 

@@ -157,7 +157,9 @@ void publishHell(void *context, const ats::HellColumn &pixels, bool active) {
   }
   if(active) reportSignal(generation, Signal::HellTiming, esp_timer_get_time(), 450000);
 }
-std::bitset<616> sstvMissingRows;
+std::bitset<616> sstvMissingRows, sstvUncertainRows;
+std::atomic<int> sstvAfcHz{0};
+std::atomic<bool> sstvDeepActive{false};
 std::bitset<ats::WefaxMaxRows> faxMissingRows;
 std::mutex recordingMutex;
 std::shared_ptr<Recording> activeRecording;
@@ -352,7 +354,10 @@ bool beginImage(Mode mode, uint32_t generation, unsigned vis, unsigned width, un
   reception.image = std::move(next);
   reception.startedPartial = partial;
   reception.info = {reception.info.serial + 1, vis, 0, limit, false, false, partial, 0, 0, false};
-  if(mode == Mode::Sstv) sstvMissingRows.reset();
+  if(mode == Mode::Sstv) {
+    sstvMissingRows.reset();
+    sstvUncertainRows.reset();
+  }
   else faxMissingRows.reset();
   return true;
 }
@@ -387,7 +392,8 @@ struct ImageReceptionContext {
   }
 };
 
-void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row, const uint8_t *rgb) {
+void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row, const uint8_t *rgb,
+                 const ats::SstvBlockMask *blocks, const ats::SstvRowUpdate *next) {
   auto &state = *static_cast<ImageReceptionContext *>(context);
   const uint32_t generation = state.generation;
   if(event == ats::SstvEvent::Started || event == ats::SstvEvent::StartedPartial) {
@@ -410,29 +416,47 @@ void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row
     completeImage(sstv);
     return;
   }
-  const bool correction = event == ats::SstvEvent::RepairedRow;
-  if(row >= info.limit || (correction ? row >= info.rows || !sstvMissingRows.test(row) : row != info.rows)) return;
-  const unsigned width = sstv.image->width;
-  auto *pixels = sstv.image->color.get() + row * width;
-  if(event == ats::SstvEvent::MissingRow) {
-    std::fill_n(pixels, width, uint16_t(0));
-    ++info.missing;
-    info.partial = true;
-    sstvMissingRows.set(row);
-  } else {
-    reportSignal(generation, Signal::Video, esp_timer_get_time(), 1200000);
-    const unsigned sourceWidth = ats::sstvWidth(vis);
-    for(unsigned x = 0; x < width; ++x) {
-      const auto *color = rgb + 3 * (x * sourceWidth / width);
-      pixels[x] = uint16_t((color[0] & 0xf8) << 8 | (color[1] & 0xfc) << 3 | color[2] >> 3);
+  const auto publishRow = [&](unsigned row, ats::SstvEvent event, const uint8_t *rgb,
+                              const ats::SstvBlockMask *blocks) {
+    const bool correction = event == ats::SstvEvent::RepairedRow || event == ats::SstvEvent::RefinedRow;
+    if(row >= info.limit || (correction ? row >= info.rows : row != info.rows)) return;
+    if(correction && !sstvMissingRows.test(row) && !sstvUncertainRows.test(row)) return;
+    const unsigned width = sstv.image->width;
+    auto *pixels = sstv.image->color.get() + row * width;
+    if(event == ats::SstvEvent::MissingRow) {
+      std::fill_n(pixels, width, uint16_t(0));
+      ++info.missing;
+      info.partial = true;
+      sstvMissingRows.set(row);
+    } else {
+      reportSignal(generation, Signal::Video, esp_timer_get_time(), 1200000);
+      const unsigned sourceWidth = ats::sstvWidth(vis);
+      for(unsigned x = 0; x < width; ++x) {
+        const auto source = x * sourceWidth / width;
+        if(blocks && !blocks->test(source / ats::SstvQualityBlock)) continue;
+        const auto *color = rgb + 3 * source;
+        pixels[x] = uint16_t((color[0] & 0xf8) << 8 | (color[1] & 0xfc) << 3 | color[2] >> 3);
+      }
     }
-  }
-  if(correction) {
-    sstvMissingRows.reset(row);
-    --info.missing;
-    ++info.repaired;
-    info.partial = sstv.startedPartial || info.missing != 0;
-  } else ++info.rows;
+    if(correction) {
+      if(event == ats::SstvEvent::RefinedRow) return;
+      if(sstvMissingRows.test(row)) --info.missing;
+      if(sstvUncertainRows.test(row)) --info.uncertain;
+      sstvMissingRows.reset(row);
+      sstvUncertainRows.reset(row);
+      ++info.repaired;
+      info.partial = sstv.startedPartial || info.missing || info.uncertain;
+    } else {
+      if(event == ats::SstvEvent::UncertainRow) {
+        sstvUncertainRows.set(row);
+        ++info.uncertain;
+        info.partial = true;
+      }
+      ++info.rows;
+    }
+  };
+  publishRow(row, event, rgb, blocks);
+  if(next) publishRow(row + 1, next->event, next->rgb, next->blocks);
 }
 
 void publishWefax(void *context, ats::WefaxEvent event, unsigned row, const uint8_t *gray) {
@@ -1851,10 +1875,17 @@ void decoderTask(void *) {
           if(!imageScratch) history.release();
         }
       }
-      if(sstvMode)
+      if(sstvMode) {
         sstvDecoder = std::make_unique<ats::SstvStream>(Rate, publishSstv, &imageContext,
                                                        cfg.sstvMidFrameVis, cfg.sstvAfc, bool(imageScratch));
-      else
+        sstvAfcHz = 0;
+        sstvDeepActive = sstvDecoder->repairActive();
+        if(imageScratch && !sstvDeepActive) {
+          const std::lock_guard<std::mutex> guard(recordingMutex);
+          imageScratch.reset();
+          history.release();
+        }
+      } else
         faxDecoder = std::make_unique<ats::WefaxStream>(Rate, cfg.faxLpm, cfg.faxSlant * 0.1, cfg.faxReverse,
                                                        cfg.faxAutoPhase, publishWefax, &imageContext, bool(imageScratch));
     }
@@ -1885,7 +1916,10 @@ void decoderTask(void *) {
           decoder->runRepair(imageScratch.get(), imageScratchSamples, ImageReceptionContext::read,
                              ImageReceptionContext::cancelled, &imageContext);
         };
-        if(sstvDecoder) repair(sstvDecoder);
+        if(sstvDecoder) {
+          repair(sstvDecoder);
+          sstvAfcHz = sstvDecoder->afcHz();
+        }
         else repair(faxDecoder);
       }
       continue;
@@ -2063,7 +2097,10 @@ void decoderTask(void *) {
           auto digits = dtmf->push(audio);
           publishText(window, {std::move(digits), NAN, NAN, dtmf->quality()});
         } else if(isImage(cfg.mode)) {
-          if(sstvDecoder) sstvDecoder->push(session.buffers[window.index], window.size);
+          if(sstvDecoder) {
+            sstvDecoder->push(session.buffers[window.index], window.size);
+            sstvAfcHz = sstvDecoder->afcHz();
+          }
           else faxDecoder->push(session.buffers[window.index], window.size);
         } else {
           if(!continuous) navtex = {};
@@ -2119,7 +2156,12 @@ void clearResources() {
 
 ImageInfo imageInfo(Mode mode) {
   const std::lock_guard<std::mutex> guard(imageMutex);
-  return imageReception(mode).info;
+  auto info = imageReception(mode).info;
+  if(mode == Mode::Sstv) {
+    info.afcHz = sstvAfcHz;
+    info.deepActive = sstvDeepActive;
+  }
+  return info;
 }
 
 bool imagePreviewRow(Mode mode, uint32_t serial, unsigned row, uint16_t *pixels) {

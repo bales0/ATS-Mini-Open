@@ -3,6 +3,7 @@
 #include "text_decoder.h"
 
 #include <array>
+#include <bitset>
 #include <memory>
 #include <vector>
 
@@ -46,12 +47,21 @@ const char* sstvName(unsigned vis);
 unsigned sstvWidth(unsigned vis);
 unsigned sstvHeight(unsigned vis);
 
-enum class SstvEvent { Started, StartedPartial, Row, MissingRow, RepairedRow, Finished, Interrupted };
+constexpr unsigned SstvMaxWidth = 800;
+constexpr unsigned SstvQualityBlock = 8;
+using SstvBlockMask = std::bitset<SstvMaxWidth / SstvQualityBlock>;
+enum class SstvEvent { Started, StartedPartial, Row, UncertainRow, MissingRow, RepairedRow, RefinedRow, Finished, Interrupted };
 constexpr int SstvNoMidFrame = -1;
 constexpr int SstvAutoMidFrame = -2;
 constexpr std::size_t SstvRepairSamples = 12000; // One line or paired rows at 12 kHz.
-// Row events borrow one interleaved RGB row for the duration of the callback.
-using SstvSink = void (*)(void* context, SstvEvent event, unsigned vis, unsigned row, const std::uint8_t* rgb);
+// A correction with a mask replaces only the marked RGB blocks. Callback data is borrowed.
+struct SstvRowUpdate {
+    SstvEvent event;
+    const std::uint8_t* rgb;
+    const SstvBlockMask* blocks = nullptr;
+};
+using SstvSink = void (*)(void* context, SstvEvent event, unsigned vis, unsigned row,
+                          const std::uint8_t* rgb, const SstvBlockMask* blocks, const SstvRowUpdate* next);
 using ImageReadPcm = bool (*)(void* context, std::uint64_t start, std::size_t count, std::int16_t* pcm);
 
 class SstvStream {
@@ -64,6 +74,8 @@ public:
     void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
                    bool (*cancel)(void*), void* context);
     void reset();
+    bool repairActive() const;
+    int afcHz() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

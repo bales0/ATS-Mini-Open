@@ -2,6 +2,16 @@
 
 Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a63376b`. Dokumentovaný původ firmwaru je upstream v2.50, commit `8c33ad47d71a1fa05ae7cdacd26bd2438440aa54` z 5. 12. 2026. Lokální remote `upstream` odkazuje na `esp32-si4732/ats-mini`. [Upstream vydání v2.50](https://github.com/esp32-si4732/ats-mini/releases/tag/v2.50)
 
+## SSTV AUTO DEEP
+
+- Referenční **main** byl čistý na `fa14280537d78b83032dcf30648c1a9dbc99b5b4`. SHA-256 zmrazeného hostitelského dekodéru `build/sstv-auto-deep/baseline/ats-ft8-pcm.exe` je `84eaa4d9e9c6e8992b3841a169b037e307a7a68fc347a971d300d56090a3f2d8`.
+- `verified` hostitelsky. NORMAL před a po změně dává totožný rastr u všech 21 dekódovaných SSTV WAV a shodný výsledek „bez obrazu“ u posledního WAV. Sada obsahuje všech devět podporovaných formátů. Nový AUTO DEEP u `SSTV/sstv_sample.wav` určil Martin M1 a zpracoval 256 pozic, z nichž 2 zůstaly chybějící a 11 nejistých. U záznamu ISS Astros and Kids obnovil 14 řádků místo 2. U reálných snímků chybí přesná obrazová předloha pro PSNR.
+- `verified` hostitelsky. Syntetický Robot 72, posuny −180/−100/−50/0/+50/+100/+180 Hz a dva seedy na podmínku. Nový AUTO DEEP rozpoznal VIS ve 14/14 pokusech při +20, +10, +5 i 0 dB. Reference zachytila 4/14 při +20 dB a 0/14 při nižším SNR. Při −5 a −10 dB nerozpoznal VIS ani jeden dekodér. SNR je vztažený k RMS aktivního tónu a bílému šumu v pásmu PCM. Výpadky 1/2/4/8/12 synchronizačních impulsů daly 1/2/4/8/12 obnov, reference poslední dva výpadky neobnovila. Chybná parita a bílý šum ve 25 případech od každého typu nevytvořily snímek.
+- `verified` při výpadku 12 sync impulsů se PSNR celé výstupní plochy proti čtyřem známým šedým pruhům zlepšilo ze 7,99 na 21,54 dB. Výpadek při +500 ppm byl bez chybějících řádků a s 11 opravami. Regrese `radio_replay.py --suite all` i samostatný test `local-fm-waveform` prošly. Použily se rozbalené FT8 WAV. Záznamy jsou v `build/sstv-auto-deep/`.
+- `verified` standardní `pio run -e universal-n8r2 -e universal-n16r8`. Velikosti `firmware.bin` jsou 4 061 616 B a 4 063 856 B, statická RAM 93 748 B a 94 144 B. Stávající historie zabírá 192 000 B a PCM scratch 24 000 B v PSRAM. Podle ladicích symbolů ESP32-S3 je záznam `FmTrace::Tone` 16 B, SSTV kruh tedy 106 496 B a pracovní prostor oprav 8 640 B. Maximum využití paměti, čas dávek, ADC dropy a překreslení je nutné měřit na přijímači.
+- `implemented-unverified` na zařízení. Příjem obnovuje celé chybějící řádky nebo doložené bloky nejistých řádků a předává dvojice Robot 36 a PD atomicky. Stávající testy neměří všechny kombinace slantu, QSB, clippingu, falešných startů na hodinu ani skutečný souběh s Wi-Fi. `planned` širší ablace adaptivních filtrů, synchronizace bez VIS, přírůstkové překreslování a interní PCM generátor. Hostitelská testovací karta se generuje příkazem v `docs/open/DSP_REFERENCE.md`. Local FM loopback a fyzické ověření nespouštěny.
+- `blocked` kontrola `prek` kvůli chybějícím balíčkům v offline cache. `git diff --check` prošel.
+
 ## Grafická stupnice FM
 
 - `implemented-unverified` na přijímači. Výchozí rozložení i S-meter přebírají rozsah z nastavení normy FM. V kombinovaném režimu mají obě pásma vlastní část stupnice s krátkou mezerou mezi nimi.

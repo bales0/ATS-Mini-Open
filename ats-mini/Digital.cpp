@@ -562,6 +562,11 @@ void drawImage(const digital::Snapshot &data) {
     drawText(line, InfoX, ImageY + 22);
     if(image.cropped) {
       drawText(tr("Row limit reached", "Dosazen limit radku"), InfoX, ImageY + 33, FONT_DEFAULT);
+    } else if(!fax && (image.missing || image.uncertain || image.repaired)) {
+      snprintf(line, sizeof(line), "%s %u  %s %u  %s %u",
+               tr("Miss", "Chybi"), image.missing, tr("Weak", "Nejist"), image.uncertain,
+               tr("Fixed", "Opr"), image.repaired);
+      drawText(line, InfoX, ImageY + 33, FONT_DEFAULT);
     } else if(image.partial) {
       if(image.missing)
         snprintf(line, sizeof(line), "%s %u", tr("Missing rows:", "Chybi radku:"), image.missing);
@@ -586,6 +591,12 @@ void drawImage(const digital::Snapshot &data) {
     else drawText(status, ChartX, ImageY + 11);
   }
   if(active) {
+    if(!fax) {
+      const char *depth = image.deepActive ? "AUTO DEEP" : settings.sstvRepair ? "NORMAL (PSRAM)" : "NORMAL";
+      if(settings.sstvAfc) snprintf(line, sizeof(line), "%s  %+d Hz", depth, image.afcHz);
+      else snprintf(line, sizeof(line), "%s", depth);
+      drawText(line, InfoX, ImageY + 55, FONT_DEFAULT);
+    }
     snprintf(line, sizeof(line), "%.0f dBFS  ADC %lu  DSP %lu", data.rmsDbfs,
              (unsigned long)data.adcDiscontinuities, (unsigned long)data.decoderDrops);
     drawText(line, InfoX, ImageY + 65, FONT_DEFAULT);

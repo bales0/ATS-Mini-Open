@@ -188,6 +188,9 @@ struct ImageInfo {
   unsigned missing;
   unsigned repaired;
   bool cropped;
+  unsigned uncertain = 0;
+  int afcHz = 0;
+  bool deepActive = false;
 };
 
 struct ReceivedImage {
