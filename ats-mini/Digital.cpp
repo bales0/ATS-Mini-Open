@@ -13,6 +13,7 @@
 #include "DxLog.h"
 #include "DigitalEngine.h"
 #include "Menu.h"
+#include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
 
@@ -36,6 +37,7 @@ bool czech = false;
 bool setupMenu = false;
 bool editing = false;
 bool monochrome = false;
+bool cwBrowse = false;
 int option = 0;
 int row = 0;
 unsigned rfDepth = 0;
@@ -44,6 +46,7 @@ uint32_t watchDial;
 dx::Location dxHome;
 enum class StationView { Waterfall, List, Radar, World };
 StationView stationView = StationView::Waterfall;
+int visibleHistoryCount;
 dx::MapView stationMap;
 
 constexpr int TimeSyncField = 20;
@@ -197,7 +200,10 @@ void fieldValue(int index, char *out, size_t size) {
   constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP", "AUTO DEEP"};
   switch(index) {
     case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
-    case 1: if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone); else snprintf(out, size, "Auto"); break;
+    case 1:
+      if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone);
+      else snprintf(out, size, "%s", settings.cwRepair ? "Auto 1 (DEEP)" : settings.cwMulti ? "Auto x3" : "Auto x1");
+      break;
     case 2: if(settings.cwWpm) snprintf(out, size, "%u WPM", settings.cwWpm); else snprintf(out, size, "Auto"); break;
     case 3: snprintf(out, size, "%u Hz", settings.pskTone); break;
     case 4: snprintf(out, size, "%u Hz", settings.mark); break;
@@ -249,9 +255,10 @@ void adjust(int amount) {
   switch(option) {
     case 0: czech = !czech; break;
     case 1: {
-      const int selection = settings.cwTone ? (settings.cwTone - 300) / 10 + 1 : 0;
-      const int next = std::clamp(selection + amount, 0, 91);
-      settings.cwTone = next ? 300 + 10 * (next - 1) : 0;
+      const int selection = settings.cwTone ? (settings.cwTone - ats::CwMinTone) / 10 + 2 : !settings.cwMulti;
+      const int next = std::clamp(selection + amount, 0, 2 + (ats::CwMaxTone - ats::CwMinTone) / 10);
+      settings.cwTone = next >= 2 ? ats::CwMinTone + 10 * (next - 2) : 0;
+      if(next < 2) settings.cwMulti = next == 0;
       break;
     }
     case 2: {
@@ -393,6 +400,37 @@ void locationLabel(char *text, size_t size, const ResultLocation &position)
 void drawResults(const digital::Snapshot &data) {
   if(settings.mode != data.mode) return;
   const bool cw = data.mode == Mode::Cw;
+  if(cw && settings.cwMultiple()) {
+    constexpr uint16_t colors[] = {TFT_YELLOW, TFT_CYAN, TFT_PINK};
+    spr.setTextDatum(TL_DATUM);
+    for(unsigned i = 0; i < data.cwChannels.size(); ++i) {
+      const auto &lane = data.cwChannels[i];
+      const digital::Result *entry = nullptr;
+      for(int j = row; j < data.count && !entry; ++j) {
+        const auto &candidate = historyAt(data, j);
+        if(candidate.cwChannel == i + 1) entry = &candidate;
+      }
+      if(lane.toneHz > 0) {
+        const int marker = ChartX + lroundf(lane.toneHz * 2 / digital::SpectrumBinHz);
+        spr.drawFastVLine(marker, ChartY, lane.sync == ats::CwSync::Acquiring ? 8 : 20, colors[i]);
+      }
+      const bool showingHistory = row > 0;
+      const float hz = entry && (showingHistory || !lane.toneHz) ? entry->hz : lane.toneHz;
+      const float wpm = entry && (showingHistory || !lane.toneHz) ? entry->metric : lane.wpm;
+      char label[22], line[65];
+      if(hz && wpm) snprintf(label, sizeof(label), "%.0fHz %.0f", hz, wpm);
+      else if(hz) snprintf(label, sizeof(label), "%.0fHz", hz);
+      else snprintf(label, sizeof(label), "%s", tr("Search", "Hledani"));
+      const bool sameTone = showingHistory || !lane.toneHz || (entry && fabsf(entry->hz - lane.toneHz) < 55);
+      const char *text = entry && sameTone ? entry->text : "";
+      const size_t length = strlen(text);
+      if(length > 34) text += length - 34;
+      snprintf(line, sizeof(line), "%u  %-12s  %s", i + 1, label, text);
+      spr.setTextColor(colors[i]);
+      spr.drawString(line, ChartX, 109 + 13 * i, FONT_DEFAULT);
+    }
+    return;
+  }
   if(cw) {
     const char *state = data.cwSync == ats::CwSync::Acquiring ? tr("Tone", "Ton") :
                         data.cwSync == ats::CwSync::Locked ? tr("CW lock", "CW zamek") :
@@ -665,15 +703,26 @@ bool digitalTick() {
     }
   }
   static uint32_t lastDraw;
-  if(currentCmd != CMD_DIGITAL || millis() - lastDraw < (stationView == StationView::World ? 1000 : 180))
-    return false;
-  lastDraw = millis();
+  static uint32_t lastMapSequence;
+  if(currentCmd != CMD_DIGITAL) return false;
+  const bool world = stationView == StationView::World;
+  const bool ftMap = world && digital::isFt(settings.mode) && digitalRunning();
+  const uint32_t now = millis();
+  if(now - lastDraw < (world && !ftMap ? 1000 : 180)) return false;
+  if(ftMap && lastMapSequence == logSequence && now - lastDraw < 10000) return false;
+  lastMapSequence = logSequence;
+  lastDraw = now;
   return true;
 }
 
 void digitalRotate(int16_t amount) {
   if(digitalRunning()) {
-    if(!digital::isImage(settings.mode)) row = std::clamp(row + amount, 0, digital::HistoryRows - 1);
+    if(settings.mode == Mode::Cw && !cwBrowse && isSSB()) {
+      if(updateFrequency(currentFrequency + int64_t(amount) * 10, false)) {
+        clearStationInfo();
+        prefsRequestSave(SAVE_CUR_BAND);
+      }
+    } else if(!digital::isImage(settings.mode)) row = std::clamp(row + amount, 0, std::max(0, visibleHistoryCount - 1));
   } else if(setupMenu && editing) adjust(amount);
   else if(setupMenu) option = std::clamp(option + amount, 0, LastField);
   else {
@@ -706,6 +755,8 @@ bool digitalClick(bool shortPress) {
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
   else if(!rfDepth && !dx::conditionsBusy() && !etmActive()) {
     row = 0;
+    cwBrowse = false;
+    visibleHistoryCount = 0;
     stationView = StationView::Waterfall;
     stationMap = {};
     if(digital::hasStationFields(settings.mode)) dxHome = dx::home();
@@ -725,21 +776,41 @@ bool digitalPhysicalShortPress() {
 bool digitalLongPress() {
   if(currentCmd != CMD_DIGITAL || !usesAdc1Audio()) return false;
   if(!digitalRunning()) openSetup();
-  else if(digital::hasStationFields(settings.mode)) stationView = StationView((int(stationView) + 1) % 4);
+  else if(settings.mode == Mode::Cw && isSSB()) {
+    cwBrowse = !cwBrowse;
+    row = 0;
+  }
+  else if(digital::hasStationFields(settings.mode)) {
+    stationView = StationView((int(stationView) + 1) % 4);
+    if(stationView == StationView::Radar && digital::isFt(settings.mode)) stationView = StationView::World;
+  }
   return true;
 }
 
 void digitalDraw() {
   static digital::Snapshot data;
   digital::snapshot(data);
+  visibleHistoryCount = data.count;
   char line[65];
   if(digitalRunning() && digital::hasStationFields(settings.mode) && stationView == StationView::World) {
     const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
-    ResultLocation position{};
+    static ResultLocation locations[digital::HistoryRows];
+    static unsigned mapCount, mapHead;
+    static uint32_t mapRefresh, mapSequence;
+    const uint32_t now = millis();
+    const uint32_t sequence = data.count ? historyAt(data, 0).sequence : 0;
+    if(!digital::isFt(data.mode) || mapCount != data.count || mapHead != data.head ||
+       mapSequence != sequence || now - mapRefresh >= 10000) {
+      mapCount = data.count;
+      mapHead = data.head;
+      mapSequence = sequence;
+      mapRefresh = now;
+      for(int i = 0; i < data.count; ++i) locations[i] = resultLocation(data, historyAt(data, i), false);
+    }
+    ResultLocation position = selected >= 0 ? locations[selected] : ResultLocation{};
+    if(selected >= 0 && !position.point.valid()) position = resultLocation(data, historyAt(data, selected), true);
     dx::Location points[digital::HistoryRows];
-    for(int i = 0; i < data.count; ++i)
-      if(i == selected) { position = resultLocation(data, historyAt(data, i), true); points[i] = position.point; }
-      else points[i] = resultLocation(data, historyAt(data, i), false).point;
+    for(int i = 0; i < data.count; ++i) points[i] = i == selected ? position.point : locations[i].point;
     snprintf(line, sizeof(line), "%s / %s", modeName(settings.mode), tr("World map", "Mapa sveta"));
     dx::drawDxMap(line, dxHome, points, data.count, position.point, stationMap, !position.entity);
     char details[64] = "";
@@ -795,7 +866,11 @@ void digitalDraw() {
                            settings.timeSync == digital::TimeSync::Utc ? "" : "SIGNAL";
   const bool cwDeep = settings.mode == Mode::Cw && settings.cwRepair;
   const bool autoDeep = cwDeep || (ft && settings.depth == digital::Depth::AutoDeep);
-  const char *depthLabel = !autoDeep ? "" : data.deepAvailable ? "AUTO DEEP" :
+  char recovered[24] = "";
+  if(cwDeep && data.cwAcquireRecovered) snprintf(recovered, sizeof(recovered), "AUTO DEEP +%lu",
+                                               (unsigned long)data.cwAcquireRecovered);
+  const char *depthLabel = settings.mode == Mode::Cw && settings.cwMultiple() ? tr("Up to 3 tones", "Az 3 tony") :
+                           !autoDeep ? "" : recovered[0] ? recovered : data.deepAvailable ? "AUTO DEEP" :
                            cwDeep ? tr("NORMAL (no DEEP)", "NORMAL (bez DEEP)") : "NORMAL";
   char wsprLabel[24] = "";
   if(wspr) {
@@ -818,7 +893,8 @@ void digitalDraw() {
       drawText(line, ChartX, 39 + 11 * (i - first), FONT_DEFAULT);
     }
     drawResults(data);
-    drawText(tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
+    drawText(digital::isFt(settings.mode) ? tr("Hold 2s: world map", "Drzet 2s: mapa sveta") :
+                                           tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
     return;
   }
   if(digital::hasStationFields(settings.mode) && stationView == StationView::Radar) {
@@ -870,7 +946,11 @@ void digitalDraw() {
     drawText(line, 270, 79, FONT_DEFAULT);
   }
   drawResults(data);
-  drawText(digital::hasStationFields(settings.mode) ? tr("Click: stop   Short: mute   Hold 2s: list", "Klik: stop   Kratky: ztlumit   Drzet 2s: seznam") :
+  if(settings.mode == Mode::Cw && isSSB()) {
+    drawText(cwBrowse ? tr("Turn: history   Hold 2s: tune", "Otocit: historie   Drzet 2s: ladit") :
+                        tr("Turn: tune 10 Hz   Hold 2s: history", "Otocit: ladit 10 Hz   Drzet 2s: historie"),
+             ChartX, 155, FONT_DEFAULT);
+  } else drawText(digital::hasStationFields(settings.mode) ? tr("Click: stop   Short: mute   Hold 2s: list", "Klik: stop   Kratky: ztlumit   Drzet 2s: seznam") :
            tr("Click: stop   Short: mute   Hold+turn: volume", "Klik: stop   Kratky: ztlumit   Drzet+otocit: hlasitost"),
            ChartX, 155, FONT_DEFAULT);
 }

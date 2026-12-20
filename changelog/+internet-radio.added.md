@@ -8,7 +8,7 @@ Internet radio supports unencrypted HLS playlists with AAC in ADTS or MPEG-TS se
 Internet radio selects the HLS audio track for the chosen variant and identifies unsupported HLS playlists more clearly.
 Internet radio can play unencrypted audio-only fMP4 HLS with AAC-LC or FLAC, including SomaFM Groove Salad.
 Internet radio keeps FLAC frames intact across network reads and distinguishes playlist errors from audio decoding errors.
-Internet radio displays the local clock and estimates bitrate when the stream decoder does not report it.
+Internet radio displays the local clock alongside separate Wi-Fi and battery indicators and estimates bitrate when the stream decoder does not report it.
 FM RDS and Internet radio display accented characters in station names and programme text.
 Internet radio checks channels in the other FM band first when reception is limited to one band. Auto and fixed channel choices are ordered by estimated output strength.
 Opening Internet radio silences the receiver until playback starts or the screen closes.

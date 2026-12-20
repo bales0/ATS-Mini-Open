@@ -16,7 +16,11 @@ Panel uchovává 20 posledních řádků. `/digital.tsv` exportuje historii, mon
 
 CW zobrazuje stav akvizice, audio tón, odhad rychlosti a kvalitu Q od 0 do 1. Rychlost nastavte na **Auto** nebo ručně od **5 do 60 WPM**. Ruční tón zůstává pevný. CW doplňuje znaky po potvrzené mezeře a uchovává rozpracovaný znak přes hranice bloků. Čas CW v exportu odpovídá odhadnutému konci značky.
 
-V nastavení **CW hloubka analyzy** lze místo výchozího **NORMAL** zvolit **AUTO DEEP**. Před zveřejněním nejistého znaku může dekodér krátce znovu přečíst jeho audio a porovnat více odhadů. Při nedostupné historii panel ukáže **NORMAL (bez DEEP)** a dekódování pokračuje. `/digital.json` uvádí počet dokončených, přijatých, zamítnutých a zrušených pokusů a počet znovu přečtených vzorků.
+V režimu CW v USB nebo LSB otáčením enkodéru doladíte přijímač po 10 Hz přímo během dekódování. Podržením na 2 sekundy přepnete mezi laděním a historií. Stisk s otočením dál mění hlasitost.
+
+Volba tónu **Auto x3** zobrazuje až tři současné CW signály v audio rozsahu 300–1200 Hz. Každý má samostatnou barvu ve spektru a u textu s audio frekvencí a odhadem WPM. Dostupné tóny závisí na šířce pásma přijímače a na odstupu signálů. **Auto x1**, ruční tón a **AUTO DEEP** sledují jeden tón.
+
+V nastavení **CW hloubka analyzy** lze místo výchozího **NORMAL** zvolit **AUTO DEEP**. Vedle opravy nejistých znaků zkouší AUTO DEEP po nejméně čtyřech sekundách bez dekódovaného znaku obnovit text z PCM historie. Ke zveřejnění potřebuje shodu dvou obálek v časování i přečtených znacích. Údaj **AUTO DEEP +n** počítá samostatně obnovené znaky. Při nedostupné historii panel ukáže **NORMAL (bez DEEP)** a dekódování pokračuje. `/digital.json` uvádí u samostatné obnovy dostupnost, pokusy, odmítnutí, zveřejněné znaky, časové limity, ztracené úseky a velikost pracovní paměti.
 
 Čítače **ADC**, **RF** a **DSP** ukazují mezery na vstupu, změny příjmu a bloky zahozené při vytížení dekodéru. `/digital.json` přidává ztráty překryvu textových oken, pozorované maximum obsazení fronty, časy úloh a rezervu zásobníků. Odhad frekvence ADC vychází z nejméně desetisekundových souvislých úseků. Sledujte počet měření a jejich rozpětí. Před prvním měřením je odhad `null`, po jediném měření je rozpětí `null`. WAV a dekodéry používají nominálních 12 kHz. Exporty používají stejné přihlášení jako nastavení rádia.
 

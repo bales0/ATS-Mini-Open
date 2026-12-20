@@ -37,7 +37,7 @@ enum class MapPreset { World, Fit, Detail, Europe, Azimuthal };
 struct MapView {
   MapPreset preset = MapPreset::World;
   int control = 0, zoom = 0, east = 0, north = 0;
-  bool borders = false, longPath = false;
+  bool borders = true, longPath = false;
   void nextControl();
   void adjust(int amount);
   const char *label(bool czech = false) const;

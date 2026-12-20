@@ -46,6 +46,7 @@ constexpr TextWindowPlan textWindowPlan(std::size_t rate, bool psk) {
 
 TextDecode decodeCw(AudioView audio, double toneHz, double wpm, TextRange range = {});
 enum class CwSync : std::uint8_t { Searching, Acquiring, Locked, Holdover };
+inline constexpr int CwMinTone = 300, CwMaxTone = 1200;
 
 struct CwStatus {
     float toneHz = 0, wpm = 0, quality = 0;
@@ -59,17 +60,21 @@ struct CwEvent {
     char character;
     bool uncertain;
     bool repaired = false;
+    std::uint8_t channel = 0;
+    bool first = false;
 };
 
 class CwStream {
 public:
+    static constexpr unsigned channels = 3;
     using Sink = void (*)(void*, const CwEvent&);
-    CwStream(int rate, float toneHz, float wpm);
+    CwStream(int rate, float toneHz, float wpm, bool multiple = false);
     ~CwStream();
     void reset(std::uint64_t firstSample = 0);
     void push(AudioView audio, Sink sink, void* context);
     void finish(Sink sink, void* context);
     CwStatus status() const;
+    CwStatus channelStatus(unsigned channel) const;
     std::size_t workspaceBytes() const;
 
 private:
@@ -126,6 +131,27 @@ private:
     unsigned count_ = 0, frames_ = 0, variant_ = 0, filterFrames_ = 0;
     float analysedTone_ = 0;
     bool active_ = false, reusable_ = false;
+};
+
+// Independent, bounded acquisition from the same 12 kHz PCM history.
+class CwAcquisition {
+public:
+    static constexpr unsigned windowSamples = 48000;
+    struct Stats { unsigned attempts = 0, rejected = 0, recovered = 0, expired = 0, lost = 0; };
+    CwAcquisition(float tone, float wpm);
+    ~CwAcquisition();
+    CwAcquisition(const CwAcquisition&) = delete;
+    CwAcquisition& operator=(const CwAcquisition&) = delete;
+    void start(std::uint32_t epoch, std::uint64_t end);
+    void cancel(bool expired = false);
+    bool pending() const;
+    void work(CwRepair::Reader, void* input, CwStream::Sink, void* output);
+    const Stats& stats() const;
+    std::size_t workspaceBytes() const;
+
+private:
+    struct Impl;
+    Impl* impl_;
 };
 
 TextDecode decodeRtty(AudioView audio, double markHz, double spaceHz, double baud, double afcHz,

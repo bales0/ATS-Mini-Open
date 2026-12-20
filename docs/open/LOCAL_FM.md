@@ -49,8 +49,11 @@ Při potvrzení startu přejde přijímač podle potřeby z AM, LSB nebo USB do 
 4. V **Settings → Local FM** nebo ve webovém nastavení zvolte **Auto** či pevný kanál. Při běžném ladění v CCIR zkouší Auto nejdřív kanály OIRT, při ladění v OIRT nejdřív CCIR. Při volbě obou rozsahů se kanály řadí společně. V každé skupině začne od nejsilnějšího vypočteného kandidáta a obsazený přeskočí. Ruční seznam je také seřazený podle vypočtené síly a obsahuje jen kompatibilní kanály. Při ruční volbě se ověří obsazenost zvoleného kanálu.
 5. Už otevřením **Menu → Internet radio** se běžný příjem ztiší. Otočením vyberte stanici a kliknutím ji spusťte. Zvuk se otevře až po kontrole kanálu a naplnění audio bufferu. Po zastavení zůstane obrazovka ztišená. Původní příjem se obnoví při odchodu z obrazovky. Obrazovka ukazuje hledaný nebo potvrzený kanál, stav, rychlost streamu a dostupné údaje o stanici či pořadu.
 
+6. Stisk s otočením mění hlasitost. Kliknutí zastaví stream. Podržením ovladače po zastavení se vrátíte do hlavní nabídky.
+
+V záhlaví obrazovky jsou místní čas, stav Wi-Fi a baterie.
+
 Ruční seznam používá kompatibilní obrazy signálu na pinu podsvětlení v rastru 200 kHz. Síla je odhad z modelu 40MHz jednobitového výstupu I²S. Vlastní vazba v přijímači může pořadí při skutečném měření změnit.
-5. Stisk s otočením mění hlasitost. Kliknutí zastaví stream a obnoví původní příjem. Podržením ovladače po zastavení se vrátíte do hlavní nabídky.
 
 Automatický spánek displeje je při přehrávání odložený. Ruční uspání, vypínací časovač nebo opuštění obrazovky přehrávání ukončí. Když se PCM fronta vyprázdní a spojení ještě funguje, rádio pozastaví výstup Local FM a znovu naplní frontu ze stejného spojení. Při výpadku spojení nebo opakovaném vyprázdnění fronty zkusí až třikrát obnovit spojení. Před obnovením výstupu ověří naladění a volný kanál. Po zastavení nebo neúspěšné obnově vrátí původní naladění. Stop přeruší navázané spojení. Dokončení probíhajícího DNS nebo TLS může chvíli trvat. [ESP HTTP Client](https://docs.espressif.com/projects/esp-idf/en/v5.5/esp32s3/api-reference/protocols/esp_http_client.html)
 

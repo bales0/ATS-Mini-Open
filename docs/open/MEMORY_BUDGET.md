@@ -85,6 +85,10 @@ HTTPS úloha žádá 8 192 B zásobníku. V něm je mimo jiné 1 537 B pro manif
 
 Mapa zabírá 18 032 B ve flash včetně 4 032 B podkladu a 14 000 B kvantizovaných obrysů. Žurnál aktivity se alokuje v PSRAM až při sběru FT8. Má rozpočet přibližně 30 KiB. Síťová obsluha používá dočasný buffer 8 193 B v PSRAM. Čísla statické RAM nezahrnují zásobníky, interní heap TLS ani pracovní alokace. Tyto hodnoty čekají na ověření na přijímači.
 
+## Podrobná mapa světa
+
+Mapa používá půlstupňový podklad ve flash o velikosti 32 400 B a samostatná data pobřeží a pozemních hranic. Sdílený podklad vykreslené mapy používá 64 512 B v PSRAM. Pokud se nevejde, mapa se kreslí přímo.
+
 ## Historická kompilace před USB migrací
 
 | Cíl | App `.bin` [B] | Rezerva v jednom OTA slotu [B] | Statická RAM dle Arduino CLI [B] |

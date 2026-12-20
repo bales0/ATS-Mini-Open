@@ -1,6 +1,7 @@
 #pragma once
 
 #include <stdint.h>
+#include <array>
 #include <cstdlib>
 #include <memory>
 
@@ -47,6 +48,8 @@ struct Config {
   uint16_t cwTone = 0;
   uint8_t cwWpm = 0;
   bool cwRepair = false;
+  bool cwMulti = true;
+  bool cwMultiple() const { return cwMulti && !cwTone && !cwRepair; }
   uint16_t pskTone = 1000;
   uint16_t hellTone = 1000;
   uint16_t framedTone = 1500;
@@ -78,6 +81,7 @@ struct Config {
 constexpr int SpectrumBins = 128;
 constexpr int SpectrumRows = 22;
 constexpr int HistoryRows = 20;
+constexpr unsigned CwChannels = 3;
 constexpr float SpectrumBinHz = 12000.0f / 512;
 
 struct Result {
@@ -96,6 +100,12 @@ struct Result {
   char grid[9]{};
   char report[8]{};
   Mode mode = Mode::Spectrum;
+  uint8_t cwChannel = 0;
+};
+
+struct CwChannelStatus {
+  float toneHz = 0, wpm = 0;
+  ats::CwSync sync{};
 };
 
 struct Snapshot {
@@ -123,6 +133,8 @@ struct Snapshot {
   uint32_t pcmInconclusive;
   uint32_t pcmMaxUs;
   uint32_t cwDeepCompleted, cwDeepExpired, cwDeepOverloaded, cwDeepSamples, cwDeepMerged;
+  uint32_t cwAcquireAttempts, cwAcquireRejected, cwAcquireRecovered, cwAcquireExpired, cwAcquireLost, cwAcquireBytes;
+  bool cwAcquireAvailable;
   uint32_t wsprExpiredStarts;
   uint32_t wsprWorkMaxUs;
   uint32_t packetFrames, packetBadFcs, packetMalformed;
@@ -138,6 +150,7 @@ struct Snapshot {
   uint32_t spectrumGeneration;
   float rmsDbfs;
   float cwToneHz, cwWpm, cwQuality;
+  std::array<CwChannelStatus, CwChannels> cwChannels;
   uint16_t rail;
   uint8_t head;
   uint8_t count;

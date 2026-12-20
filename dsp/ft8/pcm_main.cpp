@@ -200,6 +200,35 @@ std::vector<std::int16_t> readAudio(int rate, unsigned seconds) {
     return pcm;
 }
 
+void acquireCw(float tone, float wpm) {
+    constexpr unsigned rate = 12000;
+    constexpr std::uint64_t begin = 8 * rate - 1200, end = begin + ats::CwAcquisition::windowSamples;
+    const auto pcm = readAudio(rate, 4);
+    if (pcm.size() != ats::CwAcquisition::windowSamples)
+        throw std::invalid_argument("cw-acquire needs four seconds of mono PCM16 at 12 kHz");
+    std::vector<std::int16_t> storage(8 * rate);
+    ats::PcmHistory history(storage.data(), storage.size());
+    history.append(begin, 1, pcm.data(), pcm.size());
+    ats::CwAcquisition decoder(tone, wpm);
+    decoder.start(1, end);
+    const auto read = [](void* context, std::uint64_t first, std::uint64_t last, std::uint32_t epoch,
+                         std::uint64_t offset, std::size_t count, std::int16_t* out) {
+        const auto& pcm = *static_cast<const ats::PcmHistory*>(context);
+        const auto status = pcm.status(first, last, epoch);
+        return status == ats::PcmRangeStatus::Ready && count ? pcm.copy(offset, count, epoch, out) : status;
+    };
+    const auto write = [](void*, const ats::CwEvent& e) {
+        std::cout << e.begin - begin << '\t' << e.end - begin << '\t' << e.toneHz << '\t'
+                  << e.wpm << '\t' << int(e.character) << '\n';
+    };
+    unsigned slices = 0;
+    while (decoder.pending() && slices++ < 512) decoder.work(read, &history, write, nullptr);
+    if (decoder.pending()) throw std::runtime_error("CW acquisition did not finish in the replay budget");
+    const auto& stats = decoder.stats();
+    std::cerr << "cw_acquire slices=" << slices << " workspace_bytes=" << decoder.workspaceBytes()
+              << " recovered=" << stats.recovered << " rejected=" << stats.rejected << " lost=" << stats.lost << '\n';
+}
+
 void writeRaster(const ats::Raster& raster) {
     std::cout << (raster.channels == 3 ? "P6\n" : "P5\n") << raster.width << ' ' << raster.height << "\n255\n";
     std::cout.write(reinterpret_cast<const char*>(raster.pixels.data()), raster.pixels.size());
@@ -740,6 +769,10 @@ int main(int argc, char** argv) {
             const int rate = argc >= 3 ? std::stoi(argv[2]) : ats::Ft8Decoder::sampleRate;
             if (replay) replayFt(protocol, rate, *replay);
             else decodeFt(protocol, rate);
+        }
+        else if (mode == "cw-acquire") {
+            if (replay || argc != 4) throw std::invalid_argument("usage: cw-acquire TONE_HZ WPM (0 = automatic)");
+            acquireCw(std::stof(argv[2]), std::stof(argv[3]));
         }
         else if (mode == "mt63-1000s" || mode == "mt63-1000l") {
             if (argc != 4) throw std::invalid_argument("usage: mt63-1000s|mt63-1000l RATE CENTER_HZ");

@@ -2140,8 +2140,9 @@ void drawInternetRadioScreen()
   draw(czech ? "Internetove radio" : "Internet radio", 6, FONT_SMALL, TH.menu_hdr);
   const char *clock = clockGet();
   spr.setTextDatum(TR_DATUM);
-  spr.drawString(clock ? clock : "--:--", 276, 6, FONT_SMALL);
-  drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+  spr.drawString(clock ? clock : "--:--", WIFI_OFFSET_X - 18, 6, FONT_SMALL);
+  const bool hasVoltage = drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+  drawWiFiIndicator(hasVoltage ? WIFI_OFFSET_X : BATT_OFFSET_X - 13, WIFI_OFFSET_Y);
   spr.drawFastHLine(8, 29, 304, TH.menu_border);
   spr.setClipRect(12, 35, 296, 32);
   char stationName[sizeof(internetPresetName)];

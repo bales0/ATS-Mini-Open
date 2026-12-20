@@ -1443,7 +1443,7 @@ void webInit()
     char rate[24] = "null", spread[24] = "null";
     if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
     if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
-    char json[1500];
+    char json[1800];
     snprintf(json, sizeof(json),
              "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
              "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
@@ -1455,6 +1455,8 @@ void webInit()
              "\"pcm_history_available\":%s,\"pcm_refined\":%lu,\"pcm_unavailable\":%lu,\"pcm_gap\":%lu,"
              "\"pcm_overwritten\":%lu,\"pcm_cancelled\":%lu,\"pcm_inconclusive\":%lu,\"pcm_max_us\":%lu,"
              "\"cw_deep_completed\":%lu,\"cw_deep_expired\":%lu,\"cw_deep_overloaded\":%lu,\"cw_deep_samples\":%lu,\"cw_deep_merged\":%lu,"
+             "\"cw_acquire_available\":%s,\"cw_acquire_attempts\":%lu,\"cw_acquire_rejected\":%lu,"
+             "\"cw_acquire_recovered\":%lu,\"cw_acquire_expired\":%lu,\"cw_acquire_lost\":%lu,\"cw_acquire_workspace_bytes\":%lu,"
              "\"wspr_pcm_seconds\":%u,\"wspr_searching\":%s,\"wspr_expired_starts\":%lu,\"wspr_work_max_us\":%lu,"
              "\"packet_frames\":%lu,\"packet_bad_fcs_candidates\":%lu,\"packet_malformed_candidates\":%lu}\n",
              (unsigned long)data->adcDiscontinuities, (unsigned long)data->rfDiscontinuities,
@@ -1470,6 +1472,9 @@ void webInit()
              (unsigned long)data->pcmCancelled, (unsigned long)data->pcmInconclusive, (unsigned long)data->pcmMaxUs,
              (unsigned long)data->cwDeepCompleted, (unsigned long)data->cwDeepExpired,
              (unsigned long)data->cwDeepOverloaded, (unsigned long)data->cwDeepSamples, (unsigned long)data->cwDeepMerged,
+             data->cwAcquireAvailable ? "true" : "false", (unsigned long)data->cwAcquireAttempts,
+             (unsigned long)data->cwAcquireRejected, (unsigned long)data->cwAcquireRecovered,
+             (unsigned long)data->cwAcquireExpired, (unsigned long)data->cwAcquireLost, (unsigned long)data->cwAcquireBytes,
              data->wsprSeconds, data->wsprSearching ? "true" : "false",
              (unsigned long)data->wsprExpiredStarts, (unsigned long)data->wsprWorkMaxUs,
              (unsigned long)data->packetFrames, (unsigned long)data->packetBadFcs, (unsigned long)data->packetMalformed);

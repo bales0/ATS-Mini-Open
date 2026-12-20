@@ -962,13 +962,59 @@ def run_cw_deep(step1, radio_pcm):
         raise SystemExit("CW AUTO DEEP acceptance failures: " + ", ".join(failures))
 
 
+def run_cw_acquire(rtty_pcm):
+    rows, failures = [], []
+    length = 4 * CW_RATE * 2
+
+    def trial(name, pcm, expected, require_empty_normal=False):
+        pcm = pcm[:length].ljust(length, b"\0")
+        live, _ = decode(REPLAY, ["replay", 1200, "-", "normal", "cw", CW_RATE, 0, 0], pcm)
+        result, elapsed = decode(REPLAY, ["cw-acquire", 0, 0], pcm)
+        if live.returncode or result.returncode:
+            raise RuntimeError(f"{name}: {live.stderr!r} {result.stderr!r}")
+        events = [line.split("\t") for line in result.stdout.decode().splitlines()]
+        actual = "".join(chr(int(event[4])) for event in events)
+        normal = live.stdout.decode()
+        if actual != expected or (require_empty_normal and normal):
+            failures.append(name)
+        rows.append(dict(name=name, expected=expected, normal=normal, acquired=actual, ms=elapsed,
+                         samples=length // 2, sha256=hashlib.sha256(pcm).hexdigest(),
+                         diagnostics=result.stderr.decode().strip()))
+
+    for seed in range(50, 65):
+        pcm, _ = synth_cw("CQ TEST K1ABC", 20, 773, seed=seed, noise_db=2, amplitude=12)
+        trial(f"low-level-{seed}", pcm, "CQ TEST", require_empty_normal=True)
+    for seed in (102, 200):
+        pcm, _ = synth_cw("CQ TEST K1ABC", 20, 1077, seed=seed, noise_db=-12, fade=.2)
+        trial(f"weak-in-noise-{seed}", pcm, "TEST", require_empty_normal=True)
+
+    trial("silence", bytes(length), "")
+    for seed in range(3):
+        rng = random.Random(301 + seed)
+        noise = array.array("h", (round(rng.gauss(0, 2000)) for _ in range(length // 2)))
+        carrier = array.array("h", (value + round(2600 * math.sin(math.tau * 720 * i / CW_RATE))
+                                    for i, value in enumerate(noise)))
+        trial(f"white-noise-{seed}", pcm16le(noise), "")
+        trial(f"continuous-carrier-{seed}", pcm16le(carrier), "")
+    if rtty_pcm:
+        recorded = rtty_pcm.read_bytes()
+        for start in range(0, len(recorded) - length + 1, length // 2):
+            trial(f"recorded-rtty-{start // 2}", recorded[start:start + length], "")
+
+    (OUT / "cw-acquire-results.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
+    print(f"CW independent acquisition: {len(rows)} cases, {len(failures)} failures")
+    if failures:
+        raise SystemExit("CW acquisition acceptance failures: " + ", ".join(failures))
+
+
 def main():
     global BASELINE, REPLAY, OUT, SLOT_SSTV_SECONDS
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--decoder", required=True, type=pathlib.Path, help="path to ats-ft8-pcm from CMake")
     parser.add_argument("--slot-decoder", type=pathlib.Path, help="optional older binary for one-shot reference trials")
     parser.add_argument("--out", required=True, type=pathlib.Path, help="directory for reports and rasters")
-    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7", "cw", "cw-deep"),
+    parser.add_argument("--suite", choices=("all", "ft", "auto-deep", "audio", "supplemental", "wspr", "r7a", "packet", "r7",
+                                            "cw", "cw-deep", "cw-acquire"),
                         default="all")
     parser.add_argument("--r7-reference", type=pathlib.Path, help="directory with prepared R7 reference WAV files")
     parser.add_argument("--cw-reference", type=pathlib.Path, help="directory with W1AW 12 kHz PCM and transcripts")
@@ -1016,6 +1062,8 @@ def main():
         run_cw(args.ffmpeg, args.cw_reference, args.cw_radio_pcm, args.cw_rtty_pcm)
     if args.suite in ("all", "cw-deep"):
         run_cw_deep(args.cw_step1, args.cw_radio_pcm)
+    if args.suite in ("all", "cw-acquire"):
+        run_cw_acquire(args.cw_rtty_pcm)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,7 @@ HEADERS = \
 	Common.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
 	Utils.h RdsText.h FmReception.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
-	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxEurope.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxIonosonde.h DxPropagation.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
+	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxWorldBorders.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxIonosonde.h DxPropagation.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
 	$(wildcard Page*.h)
 
 SRC = \

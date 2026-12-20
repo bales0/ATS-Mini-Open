@@ -26,4 +26,6 @@ Digitální panel přijímá JS8, JT9, JT65, FST4, FST4W, MFSK16, Olivia, Domino
 
 U komprimovaných zpráv JS8 lze zvolit čitelný text nebo kód přijatého rámce.
 CW dekóduje průběžně přes hranice bloků, zobrazuje stav naladění a rychlost a umožňuje ruční volbu 5 WPM.
+CW v USB a LSB umožňuje doladění po 10 Hz přímo na obrazovce dekodéru. Volba Auto x3 zobrazuje text až tří současných signálů v různých barvách.
 Volitelný CW AUTO DEEP znovu prověří nejisté znaky. Když opravu nestihne, zobrazí původní znak v pořadí textu.
+CW AUTO DEEP může obnovit část zprávy ze slabého signálu, i když běžný průchod žádný znak nepřečetl. Na displeji ukazuje počet samostatně obnovených znaků.
