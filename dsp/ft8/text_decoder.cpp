@@ -237,7 +237,7 @@ TextDecode decodeCw(AudioView audio, double toneHz, double wpm, TextRange range)
 
 struct CwStream::Impl {
     static constexpr unsigned fftSize = 512;
-    struct Edge { std::uint64_t at; bool on; };
+    struct Edge { std::uint64_t at; bool on; bool uncertain = false; };
 
     struct Text {
         float dot = 0, charGap = 0;
@@ -347,6 +347,8 @@ struct CwStream::Impl {
     unsigned filled = 0;
     float dc = 0, blockPower = 0;
     bool carryWord = false;
+    bool directKeying = false, haveKeyUp = false;
+    float markConfidence = 0;
 
     Impl(int fs, float toneHz, float wpm, bool multi)
         : rate(fs), hop(fs / 200), manualTone(toneHz), manualWpm(wpm), multiple(multi && !toneHz) {
@@ -383,6 +385,7 @@ struct CwStream::Impl {
         blockPower = 0;
         selected = -1;
         carryWord = false;
+        directKeying = false;
         tones = {};
         if (manualTone) resetTone(tones[0], manualTone);
     }
@@ -490,10 +493,11 @@ struct CwStream::Impl {
         const auto alpha = filterAlpha(tone);
         const auto beta = std::max(alpha, .44f);
         // The edge already accounts for one hop. Subtract the remaining mixer/low-pass delay.
-        const auto delay = std::uint64_t(std::max(0.0f, hop * (1 / alpha + 1 / beta - 2.5f)));
+        const auto delay = directKeying ? 0 : std::uint64_t(std::max(0.0f, hop * (1 / alpha + 1 / beta - 2.5f)));
         sink(context, {origin + start - std::min(start, delay), origin + end - std::min(end, delay),
                        origin + position, current.toneHz, current.wpm,
-                       current.quality, value, doubt, false, std::uint8_t(&tone - tones.data()), !tone.text.emitted});
+                       current.quality, value, doubt, false, std::uint8_t(&tone - tones.data()), !tone.text.emitted,
+                       std::uint8_t(directKeying && value != ' ' ? tone.text.symbols : 0)});
         tone.text.emitted = true;
     }
 
@@ -547,10 +551,46 @@ struct CwStream::Impl {
         if (!text.symbols) text.begin = text.rise;
         if (text.symbols < text.symbol.size()) text.symbol[text.symbols] = dash ? '-' : '.';
         text.symbols = std::min<unsigned>(text.symbol.size() + 1, text.symbols + 1);
-        text.uncertain |= std::abs(ratio - (dash ? 3 : 1)) > (dash ? .85f : .36f);
+        text.uncertain |= event.uncertain || std::abs(ratio - (dash ? 3 : 1)) > (dash ? .85f : .36f);
         if (!manualWpm && !text.uncertain)
             text.dot = std::clamp(text.dot + .13f * (length / (dash ? 3.0f : 1.0f) - text.dot), rate * .02f, rate * .24f);
         text.fall = event.at;
+    }
+
+    void keying(float confidence, Sink sink, void* context) {
+        auto& tone = tones[0];
+        position += hop;
+        const bool detected = confidence > (tone.on ? .30f : .38f);
+        if (!haveKeyUp) {
+            haveKeyUp = !detected;
+            return;
+        }
+        if (detected) markConfidence = std::max(markConfidence, confidence);
+        if (detected == tone.on) tone.pending = 0;
+        else if (!tone.pending++) tone.pendingAt = position - hop;
+        else {
+            tone.pending = 0;
+            tone.on = detected;
+            const Edge change{tone.pendingAt, detected, !detected && markConfidence < .57f};
+            if (tone.locked) edge(tone, change, sink, context);
+            else {
+                if (tone.count == tone.edges.size()) tone.count = tone.validMarks = 0;
+                tone.edges[tone.count++] = change;
+                if (!detected && tone.count >= 2 && !change.uncertain) {
+                    const auto length = change.at - tone.edges[tone.count - 2].at;
+                    if (length >= unsigned(rate * .013f) && length <= unsigned(rate * .86f)) ++tone.validMarks;
+                    if (tone.validMarks >= (manualWpm ? 1u : 2u)) {
+                        acquireSpeed(tone);
+                        selected = 0;
+                        tone.locked = true;
+                        for (unsigned i = 0; i < tone.count; ++i) edge(tone, tone.edges[i], sink, context);
+                    }
+                }
+            }
+            if (!detected) markConfidence = 0;
+        }
+        if (tone.locked && !tone.text.receiving && !tone.pending)
+            finishCharacter(tone, position, sink, context);
     }
 
     void push(AudioView audio, Sink sink, void* context) {
@@ -640,15 +680,25 @@ struct CwStream::Impl {
     }
 };
 
-CwStream::CwStream(int rate, float toneHz, float wpm, bool multiple) {
+CwStream::CwStream(int rate, float toneHz, float wpm, bool multiple, bool extendedManual) {
     checkAudio({nullptr, 0, rate});
-    if (!std::isfinite(toneHz) || (toneHz != 0 && (toneHz < CwMinTone || toneHz > CwMaxTone)) ||
+    const int low = extendedManual ? CwAcquisition::minTone : CwMinTone;
+    const int high = extendedManual ? CwAcquisition::maxTone : CwMaxTone;
+    if (!std::isfinite(toneHz) || (toneHz != 0 && (toneHz < low || toneHz > high)) ||
         !std::isfinite(wpm) || (wpm != 0 && (wpm < 5 || wpm > 60)))
         throw std::invalid_argument("invalid CW stream tone or speed");
     impl_ = std::make_unique<Impl>(rate, toneHz, wpm, multiple);
 }
 CwStream::~CwStream() = default;
 void CwStream::reset(std::uint64_t firstSample) { impl_->reset(firstSample); }
+void CwStream::startKeying(std::uint64_t firstSample, float toneHz) {
+    impl_->reset(firstSample);
+    impl_->resetTone(impl_->tones[0], toneHz);
+    impl_->directKeying = true;
+    impl_->haveKeyUp = false;
+    impl_->markConfidence = 0;
+}
+void CwStream::pushKeying(float confidence, Sink sink, void* context) { impl_->keying(confidence, sink, context); }
 void CwStream::push(AudioView audio, Sink sink, void* context) {
     checkAudio(audio);
     if (audio.rate != impl_->rate) throw std::invalid_argument("CW stream sample rate changed");
@@ -693,8 +743,10 @@ void CwRepair::drain(std::uint64_t now, CwStream::Sink sink, void* context) {
 }
 
 void CwRepair::submit(const CwEvent& event, CwStream::Sink sink, void* context) {
+    const int low = manualTone_ ? CwAcquisition::minTone : CwMinTone;
+    const int high = manualTone_ ? CwAcquisition::maxTone : CwMaxTone;
     const bool suspect = event.character != ' ' && event.uncertain && event.wpm >= 5 &&
-                         event.wpm <= 60 && event.toneHz >= CwMinTone && event.toneHz <= CwMaxTone;
+                         event.wpm <= 60 && event.toneHz >= low && event.toneHz <= high;
     if (!pending() && !suspect) {
         if (sink) sink(context, event);
         return;
@@ -857,7 +909,10 @@ bool CwRepair::work(std::uint64_t now, Reader reader, void* input, CwStream::Sin
             analysedTone_ = event.toneHz;
             recent_ = {};
             for (unsigned i = 0; i < phase_.size(); ++i) {
-                const float hz = std::clamp(event.toneHz + (int(i) - 1) * 18.0f, float(CwMinTone), float(CwMaxTone));
+                const bool extended = manualTone_ && (event.toneHz < CwMinTone || event.toneHz > CwMaxTone);
+                const float low = extended ? CwAcquisition::minTone : CwMinTone;
+                const float high = extended ? CwAcquisition::maxTone : CwMaxTone;
+                const float hz = std::clamp(event.toneHz + (int(i) - 1) * 18.0f, low, high);
                 phase_[i] = {1, 0};
                 rotation_[i] = std::polar(1.0f, float(-tau * hz / 12000));
             }
@@ -946,40 +1001,56 @@ static void* cwAcquisitionMemory(std::size_t bytes) {
 
 struct CwAcquisition::Impl {
     static constexpr unsigned rate = 12000, fftSize = 1024, frameSize = 60;
-    static constexpr unsigned narrow = 168, wide = 216, spectrumSamples = 36000;
+    static constexpr unsigned maxHalfWidth = 300, spectrumSamples = 36000;
+    static constexpr unsigned spectralHop = fftSize / 2;
+    static constexpr float binHz = float(rate) / fftSize;
+    static constexpr unsigned firstBin = unsigned(minTone / binHz), lastBin = unsigned(maxTone / binHz + .5f);
+    static constexpr unsigned noiseBins = 12, storedFirst = firstBin - noiseBins, storedLast = lastBin + noiseBins;
     static constexpr unsigned frames = windowSamples / frameSize;
+    static_assert(storedFirst > 0 && storedLast < fftSize / 2);
     enum class Phase { Idle, Spectrum, Envelope, Decode };
+    struct SpectrumFrame {
+        std::uint64_t sample = 0;
+        float scale = 0;
+        std::array<std::uint16_t, storedLast - storedFirst + 1> power{};
+    };
+    struct Candidate { float hz = 0, score = 0, prominence = 0; };
 
-    const float manualTone;
+    const float manualTone, manualWpm, upperTone;
     CwStream decoder;
     std::unique_ptr<void, decltype(&std::free)> fftMemory{nullptr, &std::free};
     kiss_fftr_cfg fft = nullptr;
     std::size_t fftBytes = 0;
     std::array<std::int16_t, fftSize> pcm{};
-    std::array<std::int16_t, frameSize> mark{};
     std::array<float, fftSize> taper{}, workBuffer{};
     std::array<kiss_fft_cpx, fftSize / 2 + 1> bins{};
-    std::array<float, 120> power{}; // Highest tone bin plus the local noise reference bins.
+    std::array<SpectrumFrame, 32> spectra{}; // Retain more than the nominal one-second spectral overlap.
+    std::array<float, storedLast + 1> power{}, squared{};
+    std::array<std::array<float, storedLast + 1>, 3> segments{};
+    std::array<Candidate, 3> candidates{};
     std::array<std::array<float, frames>, 2> levels{};
-    std::array<std::complex<float>, 2 * wide + 1> prefix{};
+    std::array<float, 2> strongLevel{};
+    std::array<std::complex<float>, 2 * maxHalfWidth + 1> prefix{};
     std::array<std::array<CwEvent, 96>, 2> text{};
     std::array<unsigned, 2> counts{};
-    std::complex<float> oscillator{1, 0}, rotation{};
+    std::complex<float> oscillator{1, 0}, rotation{}, rateStep{1, 0};
     Phase phase = Phase::Idle;
     Stats stats;
     std::uint64_t begin = 0, end = 0;
     std::uint32_t epoch = 0;
-    unsigned offset = 0, variant = 0;
-    float tone = 0, low = 0, span = 0;
-    bool key = false, overflow = false;
+    unsigned offset = 0, variant = 0, spectrumCount = 0, candidateIndex = 0;
+    unsigned narrow = 168, wide = 216, cachedNarrow = 0, cachedWide = 0, envelopeOrigin = 0, reusedFrames = 0;
+    std::uint64_t holdUntil = 0, cachedBegin = 0;
+    float tone = 0, anchor = 0, slope = 0, heldTone = 0, heldWpm = 0, cachedTone = 0, low = 0, span = 0;
+    bool overflow = false, cleanTone = false, strongEnvelope = false;
 
-    Impl(float requested, float wpm) : manualTone(requested), decoder(rate, 600, wpm) {
+    Impl(float requested, float wpm, float upper)
+        : manualTone(requested), manualWpm(wpm), upperTone(upper), decoder(rate, CwMinTone, wpm) {
         kiss_fftr_alloc(fftSize, 0, nullptr, &fftBytes);
         fftMemory.reset(cwAcquisitionMemory(fftBytes));
         fft = kiss_fftr_alloc(fftSize, 0, fftMemory.get(), &fftBytes);
         if (!fft) throw std::bad_alloc();
         for (unsigned i = 0; i < fftSize; ++i) taper[i] = .5f - .5f * std::cos(float(tau / fftSize) * i);
-        for (unsigned i = 0; i < frameSize; ++i) mark[i] = std::lround(4500 * std::sin(i * (tau / 20)));
     }
 
     bool read(CwRepair::Reader reader, void* input, unsigned samples) {
@@ -997,51 +1068,205 @@ struct CwAcquisition::Impl {
         phase = Phase::Idle;
     }
 
-    void spectrum() {
-        constexpr float binHz = float(rate) / fftSize;
-        constexpr unsigned first = unsigned(CwMinTone / binHz) + 1, last = unsigned(CwMaxTone / binHz);
-        static_assert(last + 12 < std::tuple_size<decltype(power)>::value, "CW band plus references must fit");
-        for (unsigned i = 0; i < fftSize; ++i) workBuffer[i] = pcm[i] * taper[i];
-        kiss_fftr(fft, workBuffer.data(), bins.data());
-        for (unsigned i = first - 12; i <= last + 12; ++i)
-            power[i] += bins[i].r * bins[i].r + bins[i].i * bins[i].i;
-        offset += fftSize / 2;
-        if (offset + fftSize <= spectrumSamples) return;
-        const unsigned peak = manualTone ? unsigned(std::lround(manualTone / binHz)) :
-            unsigned(std::max_element(power.begin() + first, power.begin() + last + 1) - power.begin());
+    float prominence(const std::array<float, storedLast + 1>& spectrum, unsigned peak) const {
         std::array<float, 18> noise;
-        std::copy_n(power.begin() + peak - 12, 9, noise.begin());
-        std::copy_n(power.begin() + peak + 4, 9, noise.begin() + 9);
+        std::copy_n(spectrum.begin() + peak - 12, 9, noise.begin());
+        std::copy_n(spectrum.begin() + peak + 4, 9, noise.begin() + 9);
         std::nth_element(noise.begin(), noise.begin() + 9, noise.end());
-        if (power[peak] < 8 * std::max(noise[9], 1.f)) { reject(); return; }
-        const float left = std::sqrt(power[peak - 1]), right = std::sqrt(power[peak + 1]);
-        const float curve = 2 * std::sqrt(power[peak]) - left - right;
+        return spectrum[peak] / std::max(noise[9], 1.f);
+    }
+
+    float interpolate(const std::array<float, storedLast + 1>& spectrum, unsigned peak) const {
+        const float left = std::sqrt(spectrum[peak - 1]), right = std::sqrt(spectrum[peak + 1]);
+        const float curve = 2 * std::sqrt(spectrum[peak]) - left - right;
         const float delta = curve > 0 ? std::clamp(.5f * (right - left) / curve, -.5f, .5f) : 0;
-        tone = manualTone ? manualTone : std::clamp((peak + delta) * binHz, float(CwMinTone), float(CwMaxTone));
-        rotation = std::polar(1.f, float(-tau * tone / rate));
+        return std::clamp((peak + delta) * binHz, float(minTone), upperTone);
+    }
+
+    bool complementary(unsigned a, unsigned b) const {
+        std::array<float, std::tuple_size<decltype(spectra)>::value> combined;
+        unsigned count = 0;
+        float sx = 0, sy = 0, xx = 0, yy = 0, xy = 0;
+        for (const auto& frame : spectra) {
+            if (frame.sample <= begin || frame.sample > begin + spectrumSamples - fftSize + 1) continue;
+            const float x = frame.power[a - storedFirst] * frame.scale;
+            const float y = frame.power[b - storedFirst] * frame.scale;
+            combined[count++] = x + y;
+            sx += x; sy += y;
+            xx += x * x; yy += y * y; xy += x * y;
+        }
+        if (count < 12) return false;
+        const float vx = count * xx - sx * sx, vy = count * yy - sy * sy;
+        if (vx <= 0 || vy <= 0 || count * xy - sx * sy >= -.60f * std::sqrt(vx) * std::sqrt(vy)) return false;
+        const auto quiet = combined.begin() + count / 10;
+        std::nth_element(combined.begin(), quiet, combined.begin() + count);
+        return *quiet >= .32f * (sx + sy) / count;
+    }
+
+    void chooseCandidates() {
+        const unsigned high = unsigned(upperTone / binHz + .5f);
+        if (manualTone) {
+            const float snr = prominence(power, unsigned(std::lround(manualTone / binHz)));
+            if (manualTone <= upperTone && snr >= 8) candidates[0] = {manualTone, 1, snr};
+        } else for (auto& candidate : candidates) {
+            for (unsigned bin = firstBin; bin <= high; ++bin) {
+                if (power[bin] <= power[bin-1] || power[bin] < power[bin+1]) continue;
+                const float snr = prominence(power, bin);
+                if (snr < 8) continue;
+                const float hz = interpolate(power, bin);
+                if (holdUntil > end && std::abs(hz - heldTone) > 45) continue;
+                bool fsk = false;
+                const unsigned lowNeighbor = std::max(firstBin, bin > 43 ? bin - 43 : 0u);
+                for (unsigned other = lowNeighbor; other <= std::min(high, bin + 43); ++other) {
+                    if (std::abs(int(other) - int(bin)) < 5 || power[other] < .24f * power[bin] ||
+                        power[other] <= power[other - 1] || power[other] < power[other + 1]) continue;
+                    if (complementary(bin, other)) { fsk = true; break; }
+                }
+                if (fsk) continue;
+                if (std::any_of(candidates.begin(), &candidate, [hz](const Candidate& prior) {
+                    return std::abs(prior.hz - hz) < 70;
+                })) continue;
+                const float variation = std::max(0.f, spectrumCount * squared[bin] / (power[bin] * power[bin]) - 1);
+                if (variation < .08f) continue;
+                const float score = std::min(snr, 100.f) * std::min(variation, 1.5f);
+                if (score > candidate.score) candidate = {hz, score, snr};
+            }
+            if (!candidate.hz) break;
+        }
+        chooseNext();
+    }
+
+    void estimateDrift(unsigned center) {
+        if (manualTone) return;
+        const unsigned first = std::max(firstBin, center - 5);
+        const unsigned last = std::min(unsigned(upperTone / binHz + .5f), center + 5);
+        std::array<float, 3> estimates{};
+        for (unsigned i = 0; i < segments.size(); ++i) {
+            const auto& segment = segments[i];
+            const auto peak = unsigned(std::max_element(segment.begin() + first, segment.begin() + last + 1) - segment.begin());
+            if (prominence(segment, peak) < 10) return;
+            estimates[i] = interpolate(segment, peak);
+        }
+        const float middle = (estimates.front() + estimates.back()) / 2;
+        const float change = (estimates.back() - estimates.front()) / 2;
+        const float start = middle - 1.5f * change, stop = middle + 2.5f * change;
+        if (std::abs(change) < 5 || std::abs(change) > 30 || std::abs(estimates[1] - middle) > 7 ||
+            std::min(start, stop) < minTone || std::max(start, stop) > upperTone) return;
+        tone = middle;
+        slope = change;
+        ++stats.tracked;
+    }
+
+    void chooseNext() {
+        if (candidateIndex == candidates.size() || !candidates[candidateIndex].hz) { reject(); return; }
+        anchor = tone = candidates[candidateIndex++].hz;
+        slope = 0;
+        const auto center = unsigned(std::lround(tone / binHz));
+        cleanTone = candidates[candidateIndex - 1].prominence >= 45;
+        // A second strong nearby carrier may be the other side of a keyed FSK signal.
+        for (unsigned bin = firstBin; cleanTone && bin <= unsigned(upperTone / binHz + .5f); ++bin) {
+            const unsigned distance = bin > center ? bin - center : center - bin;
+            if (distance * binHz >= 60 && distance * binHz <= 500 && power[bin] >= .30f * power[center] &&
+                power[bin] > power[bin - 1] && power[bin] >= power[bin + 1]) cleanTone = false;
+        }
+        ++stats.candidates;
+        const float wpm = manualWpm ? manualWpm : holdUntil > end ? heldWpm : 0;
+        if (wpm > 0 && (wpm < 15 || wpm > 29)) {
+            // Use 46% and 60% of a dot, with bounds for noise and 5 ms edge timing.
+            const float bucket = std::round(wpm / 5) * 5;
+            narrow = std::clamp(unsigned(3312 / bucket), 55u, 240u);
+            wide = std::clamp(unsigned(4320 / bucket), 72u, maxHalfWidth);
+        } else {
+            narrow = 168;
+            wide = 216;
+        }
+        estimateDrift(center);
+        beginEnvelope();
+    }
+
+    void retryCandidate() {
+        if (slope == 0) { chooseNext(); return; }
+        tone = anchor;
+        slope = 0;
+        beginEnvelope();
+    }
+
+    void beginEnvelope() {
+        strongEnvelope = cleanTone && slope == 0;
+        counts = {};
+        variant = 0;
+        overflow = false;
+        reusedFrames = 0;
+        if (!slope && cachedTone && cachedNarrow == narrow && cachedWide == wide && std::abs(tone - cachedTone) <= .35f &&
+            begin >= cachedBegin && begin - cachedBegin < windowSamples && (begin - cachedBegin) % frameSize == 0) {
+            const unsigned shift = (begin - cachedBegin) / frameSize;
+            const unsigned validFrames = (windowSamples - wide + frameSize / 2) / frameSize;
+            if (shift < validFrames) {
+                reusedFrames = validFrames - shift;
+                for (auto& envelope : levels) std::memmove(envelope.data(), envelope.data() + shift, reusedFrames * sizeof(float));
+                tone = cachedTone;
+                stats.reusedFrames += reusedFrames;
+            }
+        }
+        cachedTone = 0;
+        rotation = std::polar(1.f, float(-tau * (tone - 1.5f * slope) / rate));
+        rateStep = std::polar(1.f, float(-tau * slope / (rate * rate)));
         oscillator = {1, 0};
-        prefix[0] = {};
-        offset = 0;
+        offset = reusedFrames ? std::max(int(reusedFrames * frameSize + frameSize / 2) - int(wide), 0) : 0;
+        envelopeOrigin = offset;
         phase = Phase::Envelope;
+    }
+
+    void spectrum(CwRepair::Reader reader, void* input) {
+        const auto sample = begin + offset;
+        auto& frame = spectra[(sample / spectralHop) % spectra.size()];
+        const bool hit = frame.sample == sample + 1;
+        if (!read(reader, input, hit ? 0 : fftSize)) return;
+        if (!hit) {
+            for (unsigned i = 0; i < fftSize; ++i) workBuffer[i] = pcm[i] * taper[i];
+            kiss_fftr(fft, workBuffer.data(), bins.data());
+            float peak = 1;
+            for (unsigned i = storedFirst; i <= storedLast; ++i) {
+                workBuffer[i] = bins[i].r * bins[i].r + bins[i].i * bins[i].i;
+                peak = std::max(peak, workBuffer[i]);
+            }
+            frame.scale = peak / 65535.f;
+            for (unsigned i = storedFirst; i <= storedLast; ++i)
+                frame.power[i - storedFirst] = std::min(65535l, std::lround(workBuffer[i] / frame.scale));
+            frame.sample = sample + 1;
+            ++stats.spectra;
+        } else ++stats.reusedSpectra;
+        auto& segment = segments[std::min(unsigned(segments.size() - 1), (offset + fftSize / 2) / rate)];
+        for (unsigned i = storedFirst; i <= storedLast; ++i) {
+            const float p = frame.power[i - storedFirst] * frame.scale;
+            power[i] += p;
+            squared[i] += p * p;
+            segment[i] += p;
+        }
+        ++spectrumCount;
+        offset += spectralHop;
+        if (offset + fftSize > spectrumSamples) chooseCandidates();
     }
 
     void envelope(unsigned count, bool padding) {
         const auto sum = [&](int n) {
-            return n > 0 ? prefix[unsigned(n) % prefix.size()] : std::complex<float>{};
+            return n > int(envelopeOrigin) ? prefix[unsigned(n) % prefix.size()] : std::complex<float>{};
         };
         for (unsigned i = 0; i < count; ++i) {
             const int n = int(offset + i + 1);
             const auto next = sum(n - 1) + oscillator * (padding ? 0.f : float(pcm[i]) / 32768);
             const int center = n - wide;
-            if (center >= int(frameSize / 2) && center % frameSize == frameSize / 2) {
+            if (center >= int(reusedFrames * frameSize + frameSize / 2) && center % frameSize == frameSize / 2) {
                 const unsigned frame = center / frameSize;
                 levels[0][frame] = std::abs(sum(center + narrow) - sum(center - narrow)) / (2 * narrow);
                 levels[1][frame] = std::abs(next - sum(center - wide)) / (2 * wide);
             }
             prefix[unsigned(n) % prefix.size()] = next;
             oscillator *= rotation;
+            if (slope) rotation *= rateStep;
         }
         oscillator /= std::abs(oscillator);
+        if (slope) rotation /= std::abs(rotation);
         offset += count;
     }
 
@@ -1052,11 +1277,16 @@ struct CwAcquisition::Impl {
         std::nth_element(workBuffer.begin(), middle, workBuffer.begin() + frames);
         std::nth_element(middle + 1, upper, workBuffer.begin() + frames);
         low = *middle;
+        if (cleanTone && *upper <= std::max(low * 6, 1e-7f)) {
+            upper = workBuffer.begin() + frames * 24 / 25;
+            std::nth_element(middle + 1, upper, workBuffer.begin() + frames);
+        }
         span = *upper - low;
         if (*upper <= std::max(low * 2.7f, 1e-7f)) return false;
+        strongEnvelope &= *upper >= std::max(low * 8, 1e-7f);
+        strongLevel[variant] = low + .55f * span;
         offset = 0;
-        key = false;
-        decoder.reset(begin);
+        decoder.startKeying(begin, tone);
         return true;
     }
 
@@ -1068,16 +1298,30 @@ struct CwAcquisition::Impl {
     }
 
     void decode() {
-        const unsigned stop = std::min(frames, offset + 8);
-        for (; offset < stop; ++offset) {
-            key = levels[variant][offset] > low + (key ? .30f : .38f) * span;
-            decoder.push({key ? mark.data() : pcm.data(), frameSize, rate}, collect, this);
+        const unsigned stop = std::min(frames, offset + 16);
+        for (; offset < stop; ++offset)
+            decoder.pushKeying((levels[variant][offset] - low) / span, collect, this);
+    }
+
+    bool isolated(std::uint64_t first, std::uint64_t last) const {
+        if (first < begin + 720 || last + 1440 > end) return false;
+        const unsigned guardedFirst = (first - begin - 480) / frameSize;
+        const unsigned guardedLast = (last - begin + 480) / frameSize;
+        for (unsigned side = 0; side < levels.size(); ++side) {
+            unsigned active = 0;
+            for (unsigned i = 0; i < frames; ++i) {
+                if ((i < guardedFirst || i > guardedLast) && levels[side][i] > strongLevel[side]) {
+                    if (++active >= 2) return false;
+                } else active = 0;
+            }
         }
+        return true;
     }
 
     void emit(CwStream::Sink sink, void* output) {
         // A disagreement splits the run. Never fill gaps from likely text.
         unsigned matched = 0, run = 0, letters = 0, bestBegin = 0, bestEnd = 0, bestLetters = 0;
+        unsigned marks = 0, bestMarks = 0;
         for (unsigned i = 0; i < counts[0]; ++i) {
             const auto& a = text[0][i];
             while (matched < counts[1] && text[1][matched].end + 240 < a.end) ++matched;
@@ -1089,17 +1333,28 @@ struct CwAcquisition::Impl {
             }
             if (j == counts[1] || text[1][j].end > a.end + 240) {
                 run = i + 1;
-                letters = 0;
+                letters = marks = 0;
             } else {
                 matched = j + 1;
-                if (a.character != ' ' && ++letters > bestLetters) {
-                    bestBegin = run;
-                    bestEnd = i + 1;
-                    bestLetters = letters;
+                if (a.character != ' ') {
+                    marks += a.marks;
+                    if (++letters > bestLetters) {
+                        bestBegin = run;
+                        bestEnd = i + 1;
+                        bestLetters = letters;
+                        bestMarks = marks;
+                    }
                 }
             }
         }
-        if (overflow || bestLetters < 4) { reject(); return; }
+        const auto letterCount = [&](unsigned side) {
+            return std::count_if(text[side].begin(), text[side].begin() + counts[side],
+                                 [](const CwEvent& e) { return e.character != ' '; });
+        };
+        const bool strongShort = strongEnvelope && bestMarks >= 3 && bestLetters == letterCount(0) &&
+                                 bestLetters == letterCount(1) &&
+                                 isolated(text[0][bestBegin].begin, text[0][bestEnd - 1].end);
+        if (overflow || (bestLetters < 4 && !strongShort)) { retryCandidate(); return; }
         while (bestBegin < bestEnd && text[0][bestBegin].character == ' ') ++bestBegin;
         for (unsigned i = bestBegin; i < bestEnd; ++i) {
             auto event = text[0][i];
@@ -1110,28 +1365,39 @@ struct CwAcquisition::Impl {
             sink(output, event);
         }
         stats.recovered += bestLetters;
+        heldTone = tone;
+        heldWpm = text[0][bestEnd - 1].wpm;
+        holdUntil = end + 4 * rate;
         phase = Phase::Idle;
     }
 };
 
-CwAcquisition::CwAcquisition(float tone, float wpm) {
-    if (!std::isfinite(tone) || (tone != 0 && (tone < CwMinTone || tone > CwMaxTone)))
+CwAcquisition::CwAcquisition(float tone, float wpm, float upperTone) {
+    if (!std::isfinite(tone) || (tone != 0 && (tone < minTone || tone > maxTone)) ||
+        !std::isfinite(upperTone) || upperTone < minTone || upperTone > maxTone)
         throw std::invalid_argument("invalid CW acquisition tone");
     void* memory = cwAcquisitionMemory(sizeof(Impl));
-    try { impl_ = new(memory) Impl(tone, wpm); }
+    try { impl_ = new(memory) Impl(tone, wpm, upperTone); }
     catch (...) { std::free(memory); throw; }
 }
 CwAcquisition::~CwAcquisition() { impl_->~Impl(); std::free(impl_); }
 void CwAcquisition::start(std::uint32_t epoch, std::uint64_t end) {
     if (end < windowSamples || pending()) return;
     auto& d = *impl_;
+    if (d.epoch != epoch) {
+        for (auto& frame : d.spectra) frame.sample = 0;
+        d.holdUntil = 0;
+        d.cachedTone = 0;
+    }
     d.epoch = epoch;
     d.begin = end - windowSamples;
     d.end = end;
-    d.offset = d.variant = 0;
-    d.counts = {};
+    d.offset = (Impl::spectralHop - d.begin % Impl::spectralHop) % Impl::spectralHop;
+    d.spectrumCount = d.candidateIndex = 0;
+    d.candidates = {};
     d.power.fill(0);
-    d.overflow = false;
+    d.squared.fill(0);
+    for (auto& segment : d.segments) segment.fill(0);
     ++d.stats.attempts;
     d.phase = Impl::Phase::Spectrum;
 }
@@ -1148,7 +1414,7 @@ void CwAcquisition::work(CwRepair::Reader reader, void* input, CwStream::Sink si
     switch (d.phase) {
         case Impl::Phase::Idle: return;
         case Impl::Phase::Spectrum:
-            if (d.read(reader, input, Impl::fftSize)) d.spectrum();
+            d.spectrum(reader, input);
             return;
         case Impl::Phase::Envelope:
             if (d.offset < windowSamples) {
@@ -1156,10 +1422,13 @@ void CwAcquisition::work(CwRepair::Reader reader, void* input, CwStream::Sink si
                 if (d.read(reader, input, count)) d.envelope(count, false);
             } else {
                 if (!d.read(reader, input, 0)) return;
-                d.envelope(Impl::wide, true);
-                d.pcm.fill(0);
+                d.envelope(d.wide, true);
+                d.cachedBegin = d.begin;
+                d.cachedTone = d.slope == 0 ? d.tone : 0;
+                d.cachedNarrow = d.narrow;
+                d.cachedWide = d.wide;
                 if (d.prepareVariant()) d.phase = Impl::Phase::Decode;
-                else d.reject();
+                else d.retryCandidate();
             }
             return;
         case Impl::Phase::Decode:
@@ -1169,7 +1438,7 @@ void CwAcquisition::work(CwRepair::Reader reader, void* input, CwStream::Sink si
             d.decoder.finish(Impl::collect, &d);
             if (d.variant == 0) {
                 ++d.variant;
-                if (!d.prepareVariant()) d.reject();
+                if (!d.prepareVariant()) d.retryCandidate();
             } else d.emit(sink, output);
     }
 }

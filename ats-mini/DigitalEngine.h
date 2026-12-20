@@ -48,6 +48,8 @@ struct Config {
   uint16_t cwTone = 0;
   uint8_t cwWpm = 0;
   bool cwRepair = false;
+  uint16_t cwDeepTone = UINT16_MAX; // Inherit the normal tone until DEEP gets its own choice.
+  uint16_t cwAcquireUpper = 2700;
   bool cwMulti = true;
   bool cwMultiple() const { return cwMulti && !cwTone && !cwRepair; }
   uint16_t pskTone = 1000;
@@ -134,6 +136,8 @@ struct Snapshot {
   uint32_t pcmMaxUs;
   uint32_t cwDeepCompleted, cwDeepExpired, cwDeepOverloaded, cwDeepSamples, cwDeepMerged;
   uint32_t cwAcquireAttempts, cwAcquireRejected, cwAcquireRecovered, cwAcquireExpired, cwAcquireLost, cwAcquireBytes;
+  uint32_t cwAcquireSpectra, cwAcquireReusedSpectra, cwAcquireReusedFrames, cwAcquireCandidates, cwAcquireTracked;
+  float cwAcquireTone, cwAcquireWpm;
   bool cwAcquireAvailable;
   uint32_t wsprExpiredStarts;
   uint32_t wsprWorkMaxUs;

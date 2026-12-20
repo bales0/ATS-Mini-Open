@@ -57,7 +57,7 @@ V `cw-results.json` je SHA-256 každého společného PCM vstupu, výsledek obou
 
 Pro porovnání **NORMAL / AUTO DEEP** spusťte `tests/host/radio_replay.py --suite cw-deep`. Parametr `--cw-step1` přijímá uložený dekodér z kroku 1. Soubor `cw-deep-results.json` uvádí užitečné, škodlivé a neutrální náhrady, dotčené PCM vzorky, latenci a zkoušky nedostupné historie.
 
-Nezávislou akvizici ověřuje `tests/host/radio_replay.py --decoder <ats-ft8-pcm> --out build/cw-acquire --suite cw-acquire`. Volitelný parametr `--cw-rtty-pcm` přidá skutečný záznam RTTY. Sada obsahuje slabé známé zprávy bez výstupu NORMAL, zašuměné výřezy, ticho, šum a nosnou. Výsledky zachytí `cw-acquire-results.json`. Na přijímači navíc ověřte odezvu ovladače, přeladění uprostřed dávky a minimum volné paměti při souběhu s Wi-Fi.
+Nezávislou akvizici ověřuje `tests/host/radio_replay.py --decoder <ats-ft8-pcm> --out build/cw-acquire --suite cw-acquire`. Volitelný parametr `--cw-rtty-pcm` přidá skutečný záznam RTTY. Sada pokrývá slabé zprávy bez výstupu NORMAL, frekvenční okraje, ruční rychlost do 60 WPM, krátké texty, šum a nosnou. Výsledky včetně hashů PCM a CER jsou v `cw-acquire-results.json`. Na přijímači navíc ověřte odezvu ovladače, přeladění uprostřed dávky a minimum volné paměti při souběhu s Wi-Fi.
 
 Při zkoušce AUTO DEEP na přijímači sledujte i vytížený průběžný příjem. Po vypršení času na opravu má přijímač zobrazit původní znak a zachovat pořadí následujícího textu. Počet vypršených oprav je v diagnostice dekodéru.
 

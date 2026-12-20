@@ -62,13 +62,14 @@ struct CwEvent {
     bool repaired = false;
     std::uint8_t channel = 0;
     bool first = false;
+    std::uint8_t marks = 0;
 };
 
 class CwStream {
 public:
     static constexpr unsigned channels = 3;
     using Sink = void (*)(void*, const CwEvent&);
-    CwStream(int rate, float toneHz, float wpm, bool multiple = false);
+    CwStream(int rate, float toneHz, float wpm, bool multiple = false, bool extendedManual = false);
     ~CwStream();
     void reset(std::uint64_t firstSample = 0);
     void push(AudioView audio, Sink sink, void* context);
@@ -78,6 +79,9 @@ public:
     std::size_t workspaceBytes() const;
 
 private:
+    friend class CwAcquisition;
+    void startKeying(std::uint64_t firstSample, float toneHz);
+    void pushKeying(float confidence, Sink, void* context);
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -137,8 +141,12 @@ private:
 class CwAcquisition {
 public:
     static constexpr unsigned windowSamples = 48000;
-    struct Stats { unsigned attempts = 0, rejected = 0, recovered = 0, expired = 0, lost = 0; };
-    CwAcquisition(float tone, float wpm);
+    static constexpr int minTone = 200, maxTone = 2700;
+    struct Stats {
+        unsigned attempts = 0, rejected = 0, recovered = 0, expired = 0, lost = 0;
+        unsigned spectra = 0, reusedSpectra = 0, reusedFrames = 0, candidates = 0, tracked = 0;
+    };
+    CwAcquisition(float tone, float wpm, float upperTone = maxTone);
     ~CwAcquisition();
     CwAcquisition(const CwAcquisition&) = delete;
     CwAcquisition& operator=(const CwAcquisition&) = delete;

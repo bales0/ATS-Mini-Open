@@ -966,18 +966,21 @@ def run_cw_acquire(rtty_pcm):
     rows, failures = [], []
     length = 4 * CW_RATE * 2
 
-    def trial(name, pcm, expected, require_empty_normal=False):
+    def trial(name, pcm, expected, require_empty_normal=False, *, preferred=None, tone=0, wpm=0, upper=2700):
         pcm = pcm[:length].ljust(length, b"\0")
         live, _ = decode(REPLAY, ["replay", 1200, "-", "normal", "cw", CW_RATE, 0, 0], pcm)
-        result, elapsed = decode(REPLAY, ["cw-acquire", 0, 0], pcm)
+        result, elapsed = decode(REPLAY, ["cw-acquire", tone, wpm, upper], pcm)
         if live.returncode or result.returncode:
             raise RuntimeError(f"{name}: {live.stderr!r} {result.stderr!r}")
         events = [line.split("\t") for line in result.stdout.decode().splitlines()]
         actual = "".join(chr(int(event[4])) for event in events)
         normal = live.stdout.decode()
-        if actual != expected or (require_empty_normal and normal):
+        complete = preferred and actual.replace(" ", "") == preferred.replace(" ", "")
+        if (actual != expected and not complete) or (require_empty_normal and normal):
             failures.append(name)
-        rows.append(dict(name=name, expected=expected, normal=normal, acquired=actual, ms=elapsed,
+        rows.append(dict(name=name, expected=preferred or expected, normal=normal, acquired=actual, ms=elapsed,
+                         cer=cw_edits(preferred or expected, actual) / len(preferred or expected)
+                         if preferred or expected else None,
                          samples=length // 2, sha256=hashlib.sha256(pcm).hexdigest(),
                          diagnostics=result.stderr.decode().strip()))
 
@@ -986,7 +989,21 @@ def run_cw_acquire(rtty_pcm):
         trial(f"low-level-{seed}", pcm, "CQ TEST", require_empty_normal=True)
     for seed in (102, 200):
         pcm, _ = synth_cw("CQ TEST K1ABC", 20, 1077, seed=seed, noise_db=-12, fade=.2)
-        trial(f"weak-in-noise-{seed}", pcm, "TEST", require_empty_normal=True)
+        trial(f"weak-in-noise-{seed}", pcm, "TEST", require_empty_normal=True, preferred="CQ TEST")
+
+    for hz, seed in ((200, 815), (255, 816), (1460, 817), (2050, 818), (2700, 819)):
+        pcm, _ = synth_cw("CQ TEST K1ABC", 20, hz, seed=seed, noise_db=3, amplitude=12)
+        trial(f"extended-tone-{hz}", pcm, "CQ TEST", require_empty_normal=True)
+    trial("tone-above-filter", pcm, "", require_empty_normal=True, upper=1200)
+    for wpm in (40, 50, 60):
+        pcm, _ = synth_cw("CQ TEST K1ABC", wpm, 913, seed=932 + wpm, noise_db=3, amplitude=12)
+        trial(f"fast-fixed-{wpm}", pcm, "CQ TEST K1ABC", require_empty_normal=True, tone=913, wpm=wpm)
+    for text, seed in (("CQ", 905), ("73", 907), ("599", 909)):
+        pcm, _ = synth_cw(text, 20, 800, seed=seed, noise_db=8, amplitude=12)
+        trial(f"short-{text}", pcm, text, require_empty_normal=True)
+    for seed, drift in ((811, -15), (811, 20), (823, -20), (823, 15), (922, -20), (922, 20)):
+        pcm, _ = synth_cw("CQ TEST K1ABC", 20, 915, seed=seed, noise_db=-9, amplitude=30, drift=drift)
+        trial(f"drift-{seed}-{drift}", pcm, "CQ TEST")
 
     trial("silence", bytes(length), "")
     for seed in range(3):

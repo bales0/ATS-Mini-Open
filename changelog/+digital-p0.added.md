@@ -29,3 +29,4 @@ CW dekóduje průběžně přes hranice bloků, zobrazuje stav naladění a rych
 CW v USB a LSB umožňuje doladění po 10 Hz přímo na obrazovce dekodéru. Volba Auto x3 zobrazuje text až tří současných signálů v různých barvách.
 Volitelný CW AUTO DEEP znovu prověří nejisté znaky. Když opravu nestihne, zobrazí původní znak v pořadí textu.
 CW AUTO DEEP může obnovit část zprávy ze slabého signálu, i když běžný průchod žádný znak nepřečetl. Na displeji ukazuje počet samostatně obnovených znaků.
+CW AUTO DEEP hledá v širším zvukovém pásmu a může obnovit i krátký izolovaný přenos. Při ruční volbě tónu a vyšší rychlosti se přizpůsobí délce značek.

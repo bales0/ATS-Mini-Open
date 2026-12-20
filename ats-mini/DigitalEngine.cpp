@@ -521,6 +521,7 @@ void reportInputGap(InputGap reason) {
     output.signal = Signal::None;
     output.signalUntilUs = 0;
     output.cwToneHz = output.cwWpm = output.cwQuality = 0;
+    output.cwAcquireTone = output.cwAcquireWpm = 0;
     output.cwSync = ats::CwSync::Searching;
     output.cwChannels = {};
     memset(output.waterfall, 0, sizeof(output.waterfall));
@@ -1405,6 +1406,12 @@ struct CwFollowUp {
     }
     job.recoveredUntil = event.end;
     if(event.character != ' ') ++job.recoveredCharacters;
+    portENTER_CRITICAL(&snapshotLock);
+    if(session.requested && job.latest.generation == session.generation) {
+      output.cwAcquireTone = event.toneHz;
+      output.cwAcquireWpm = event.wpm;
+    }
+    portEXIT_CRITICAL(&snapshotLock);
     job.publishCharacter(event, true);
   }
 
@@ -1469,6 +1476,11 @@ struct CwFollowUp {
     output.cwAcquireExpired = acquired.expired;
     output.cwAcquireLost = acquired.lost;
     output.cwAcquireBytes = bytes;
+    output.cwAcquireSpectra = acquired.spectra;
+    output.cwAcquireReusedSpectra = acquired.reusedSpectra;
+    output.cwAcquireReusedFrames = acquired.reusedFrames;
+    output.cwAcquireCandidates = acquired.candidates;
+    output.cwAcquireTracked = acquired.tracked;
     portEXIT_CRITICAL(&snapshotLock);
   }
 
@@ -1727,7 +1739,7 @@ void decoderTask(void *) {
                                             KeyboardReception::report, &keyboardReception);
     } else if(cfg.mode == Mode::Cw) {
       static_assert(CwChannels == ats::CwStream::channels);
-      cw = std::make_unique<ats::CwStream>(Rate, cfg.cwTone, cfg.cwWpm, cfg.cwMultiple());
+      cw = std::make_unique<ats::CwStream>(Rate, cfg.cwTone, cfg.cwWpm, cfg.cwMultiple(), cfg.cwRepair);
       if(cfg.cwRepair) {
         const std::lock_guard<std::mutex> guard(recordingMutex);
         constexpr auto bytes = sizeof(ats::CwRepairWorkspace);
@@ -1739,7 +1751,7 @@ void decoderTask(void *) {
             cwFollowUp.reset(new(std::nothrow) CwFollowUp(scratch, cfg.cwTone != 0, cwNewLine));
             if(!cwFollowUp) std::free(scratch);
             else {
-              try { cwFollowUp->acquisition = std::make_unique<ats::CwAcquisition>(cfg.cwTone, cfg.cwWpm); }
+              try { cwFollowUp->acquisition = std::make_unique<ats::CwAcquisition>(cfg.cwTone, cfg.cwWpm, cfg.cwAcquireUpper); }
               catch(const std::bad_alloc &) { /* Keep the existing character repair available. */ }
             }
           }

@@ -200,10 +200,12 @@ void fieldValue(int index, char *out, size_t size) {
   constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP", "AUTO DEEP"};
   switch(index) {
     case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
-    case 1:
-      if(settings.cwTone) snprintf(out, size, "%u Hz", settings.cwTone);
+    case 1: {
+      const auto tone = settings.cwRepair && settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
+      if(tone) snprintf(out, size, "%u Hz", tone);
       else snprintf(out, size, "%s", settings.cwRepair ? "Auto 1 (DEEP)" : settings.cwMulti ? "Auto x3" : "Auto x1");
       break;
+    }
     case 2: if(settings.cwWpm) snprintf(out, size, "%u WPM", settings.cwWpm); else snprintf(out, size, "Auto"); break;
     case 3: snprintf(out, size, "%u Hz", settings.pskTone); break;
     case 4: snprintf(out, size, "%u Hz", settings.mark); break;
@@ -255,6 +257,16 @@ void adjust(int amount) {
   switch(option) {
     case 0: czech = !czech; break;
     case 1: {
+      if(settings.cwRepair) {
+        const auto tone = settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
+        const int low = ats::CwAcquisition::minTone;
+        const int high = isSSB() ? std::min(int(getCurrentBandwidth()->hz), ats::CwAcquisition::maxTone) :
+                                  ats::CwAcquisition::maxTone;
+        const int selection = tone ? (tone - low) / 10 + 1 : 0;
+        const int next = std::clamp(selection + amount, 0, 1 + (high - low) / 10);
+        settings.cwDeepTone = next ? low + 10 * (next - 1) : 0;
+        break;
+      }
       const int selection = settings.cwTone ? (settings.cwTone - ats::CwMinTone) / 10 + 2 : !settings.cwMulti;
       const int next = std::clamp(selection + amount, 0, 2 + (ats::CwMaxTone - ats::CwMinTone) / 10);
       settings.cwTone = next >= 2 ? ats::CwMinTone + 10 * (next - 2) : 0;
@@ -438,7 +450,11 @@ void drawResults(const digital::Snapshot &data) {
     char rate[14] = "-- WPM";
     if(data.cwWpm > 0) snprintf(rate, sizeof(rate), "%.0f WPM", data.cwWpm);
     char meta[54];
-    if(data.cwToneHz > 0) {
+    if(settings.cwRepair && !data.cwToneHz && data.cwAcquireTone > 0) {
+      snprintf(meta, sizeof(meta), "DEEP %.0f Hz %.0f WPM", data.cwAcquireTone, data.cwAcquireWpm);
+      const int marker = ChartX + lroundf(data.cwAcquireTone * 2 / digital::SpectrumBinHz);
+      spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
+    } else if(data.cwToneHz > 0) {
       snprintf(meta, sizeof(meta), "%s %.0f Hz %s Q %.2f", state, data.cwToneHz, rate, data.cwQuality);
       const int marker = ChartX + lroundf(data.cwToneHz * 2 / digital::SpectrumBinHz);
       spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
@@ -761,7 +777,12 @@ bool digitalClick(bool shortPress) {
     stationMap = {};
     if(digital::hasStationFields(settings.mode)) dxHome = dx::home();
     digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
-    if(digital::start(settings)) receiverCaptureAudio(true);
+    auto active = settings;
+    if(active.mode == Mode::Cw && active.cwRepair) {
+      if(active.cwDeepTone != UINT16_MAX) active.cwTone = active.cwDeepTone;
+      if(isSSB()) active.cwAcquireUpper = std::min(unsigned(getCurrentBandwidth()->hz), unsigned(ats::CwAcquisition::maxTone));
+    }
+    if(digital::start(active)) receiverCaptureAudio(true);
   }
   return true;
 }
