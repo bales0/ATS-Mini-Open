@@ -6,6 +6,7 @@
 #include "Display.h"
 #include "HardwareProfile.h"
 #include "FmReception.h"
+#include "RadioFont.h"
 #include <SI4735-fixed.h>
 
 static constexpr uint16_t DISPLAY_WIDTH  = 320;
@@ -14,10 +15,9 @@ static constexpr uint32_t BACKGROUND_REFRESH_TIME = 5000; // Fallback screen ref
 static constexpr uint32_t BMP_FILE_SIZE = 66 + (uint32_t)DISPLAY_WIDTH * DISPLAY_HEIGHT * 2;
 
 // Shorthands for the LovyanGFX fonts used by the UI
-static constexpr const lgfx::IFont* FONT_DEFAULT = &lgfx::fonts::Font0;  // 6x8 system font
-static constexpr const lgfx::IFont* FONT_RADIO_TEXT = &lgfx::fonts::efontJA_12;
-static constexpr const lgfx::IFont* FONT_SMALL   = &lgfx::fonts::Font2;  // 16px general UI text
-static constexpr const lgfx::IFont* FONT_LARGE   = &lgfx::fonts::Font4;  // 26px values and titles
+static constexpr const lgfx::IFont* FONT_DEFAULT = &radioFont::Default;  // 6x8 system font
+static constexpr const lgfx::IFont* FONT_SMALL   = &radioFont::Small;    // 16px general UI text
+static constexpr const lgfx::IFont* FONT_LARGE   = &radioFont::Large;    // 26px values and titles
 static constexpr const lgfx::IFont* FONT_DIGITS  = &lgfx::fonts::Font7;  // 48px 7-segment digits
 
 #define RECEIVER_DESC  "ESP32-SI4732 Receiver"

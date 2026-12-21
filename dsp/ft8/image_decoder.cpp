@@ -248,7 +248,7 @@ int visAt(const FmTrace& trace, double t) {
 }
 
 // Fraction of window power explained by one sinusoid, with DC removed.
-float visEnergy(const std::int16_t* pcm, unsigned size, float hz) {
+float visEnergy(const std::int16_t* pcm, unsigned size, float hz, float minPower = 100.f) {
     const float coefficient = 2 * std::cos(hz * (6.28318530718f / 12000));
     float mean = 0;
     for (unsigned i = 0; i < size; ++i) mean += pcm[i];
@@ -261,7 +261,7 @@ float visEnergy(const std::int16_t* pcm, unsigned size, float hz) {
         last = next;
         power += sample * sample;
     }
-    if (power < size * 100.f) return 0;
+    if (power < size * minPower) return 0;
     return 2 * (last * last + previous * previous - coefficient * last * previous) / (size * power);
 }
 
@@ -382,6 +382,107 @@ const SstvFormat* findFormat(unsigned vis) {
     return nullptr;
 }
 
+// A sync pulse must rise above the same tone on both sides of the burst.
+struct SstvPcmSync {
+    static constexpr int Rate = 12000;
+    struct Pulse { float offset = 0, score = 0; };
+    static float energy(const std::int16_t* data, int first, int size, float hz) {
+        return visEnergy(data + first, size, hz, 4.f);
+    }
+
+    static Pulse pulse(const std::int16_t* data, int edge, int length, float offset) {
+        const auto tone = 1200 + offset;
+        const int guard = std::min(9, length / 6);
+        const float core = energy(data, edge - length + guard, length - 2 * guard, tone);
+        if (core < .25f) return {};
+        const float before = energy(data, edge - length - 57, 48, tone);
+        const float after = energy(data, edge + 9, 48, tone);
+        const float context = std::max(before, after);
+        if (core < context + .12f) return {};
+        return {offset, core - .65f * context};
+    }
+
+    static int parity(const std::int16_t* data, int edge, float offset) {
+        const auto red = energy(data, edge + 1099, 46, 1500 + offset);
+        const auto blue = energy(data, edge + 1099, 46, 2300 + offset);
+        if (std::max(red, blue) < .27f || std::max(red, blue) < 1.6f * std::min(red, blue)) return -1;
+        return red > blue ? 0 : 1;
+    }
+
+    static bool hasVideo(const std::int16_t* data, int edge, float offset) {
+        unsigned supporting = 0;
+        for (int delay : {230, 571, 961}) {
+            float peak = 0;
+            for (float nominal : {1500, 1700, 1900, 2100, 2300})
+                peak = std::max(peak, energy(data, edge + delay, 40, nominal + offset));
+            const float sync = energy(data, edge + delay, 40, 1200 + offset);
+            supporting += peak >= .23f && peak > sync + .12f;
+        }
+        return supporting >= 2;
+    }
+
+    struct Track {
+        double last = 0, period = 0;
+        std::array<float, 5> offsets{};
+        unsigned hits = 0;
+        float score = 0;
+        int lastParity = -1;
+
+        float offset() const {
+            auto sorted = offsets;
+            const auto used = std::min<unsigned>(hits, sorted.size());
+            if (!used) return 0;
+            std::sort(sorted.begin(), sorted.begin() + used);
+            return sorted[used / 2];
+        }
+
+        void add(double edge, double nominal, Pulse p, int parity) {
+            if (!hits) {
+                period = nominal;
+                score = p.score;
+            } else {
+                period += .18 * (std::clamp(edge - last, nominal * .99, nominal * 1.01) - period);
+                score += .22f * (p.score - score);
+            }
+            offsets[hits++ % offsets.size()] = p.offset;
+            last = edge;
+            lastParity = parity;
+        }
+    };
+
+    struct Peaks {
+        double at = 0;
+        Pulse best;
+        int parity = -1;
+        std::array<Track, 3> tracks{};
+
+        void flush(double now, double period) {
+            if (!best.score || now - at < .011) return;
+            auto* oldest = &*std::min_element(tracks.begin(), tracks.end(), [](const Track& a, const Track& b) {
+                return a.last < b.last;
+            });
+            Track* match = nullptr;
+            double error = .009;
+            for (auto& trial : tracks) {
+                if (!trial.hits || (parity >= 0 && trial.lastParity == parity)) continue;
+                const double distance = std::abs(at - trial.last - trial.period);
+                if (distance >= error || std::abs(best.offset - trial.offset()) > 75) continue;
+                error = distance;
+                match = &trial;
+            }
+            if (match) match->add(at, period, best, parity);
+            else if (!oldest->hits || at - oldest->last > period * 1.35) {
+                *oldest = {};
+                oldest->add(at, period, best, parity);
+            }
+            best = {};
+        }
+    };
+
+    std::array<Peaks, sizeof(formats) / sizeof(formats[0])> modes{};
+    std::uint64_t cursor = 320;
+};
+
 // A centered analytic FIR leaves video time stamps unchanged. Demodulate in
 // baseband, retaining phase changes across a block rather than taking one
 // crossing or one phase difference per pixel.
@@ -434,15 +535,27 @@ struct SstvCoherentVideo {
     }
 
     bool scan(const std::int16_t* pcm, std::size_t count, Scan& out, unsigned width, const FmTrace& trace,
-              double origin, double start, double span, float offset, bool (*cancel)(void*), void* user) const {
+              double origin, double start, double span, float offset, bool pcmTimed,
+              bool (*cancel)(void*), void* user) const {
         const int first = std::max(0, int(std::ceil(start)));
         const int last = std::min(int(count), int(std::floor(start + span)));
         const unsigned blocks = width / SstvQualityBlock;
         for (unsigned block = 0; block < blocks; ++block) {
             if (cancel && block % 8 == 0 && cancel(user)) return false;
             const int center = std::lround(start + (block + .5) * (span / blocks));
-            const auto sharp = estimate(pcm, center, first, last, offset, 6);
-            out[block] = sharp.power >= .67f ? sharp : estimate(pcm, center, first, last, offset, 14);
+            if (pcmTimed) {
+                for (int pixels : {1, 2, 4, 8}) {
+                    const int half = std::max(3, int(std::ceil(pixels * span / (2 * width))));
+                    const auto candidate = estimate(pcm, center, first, last, offset, half);
+                    if (candidate.power >= .67f || pixels == 8) {
+                        out[block] = candidate;
+                        break;
+                    }
+                }
+            } else {
+                const auto sharp = estimate(pcm, center, first, last, offset, 6);
+                out[block] = sharp.power >= .67f ? sharp : estimate(pcm, center, first, last, offset, 14);
+            }
             const auto pitch = trace.hz(origin + center / double(Rate));
             const int begin = std::max(first, center - 16), end = std::min(last, center + 16);
             if (pitch && end > begin) out[block].fastPower = visEnergy(pcm + begin, end - begin, pitch);
@@ -711,6 +824,7 @@ struct SstvStream::Impl {
         unsigned row;
         double edge, period, offset;
         SstvBlockMask first, second;
+        bool pcmTimed = false;
     };
     static constexpr double HistorySeconds = 8;
     // Robot 36 has the shortest line period. Keep at most one job per group in the PCM window.
@@ -718,11 +832,15 @@ struct SstvStream::Impl {
         std::array<Repair, 54> queue{};
         SstvRows corrected;
         SstvCoherentVideo coherent;
+        SstvPcmSync sync;
     };
     std::unique_ptr<RepairWorkspace, decltype(&std::free)> repairWorkspace{nullptr, &std::free};
     bool repairEnabled() const { return bool(repairWorkspace); }
     unsigned queued = 0;
     bool finishing = false;
+    bool pcmLocked = false, pcmPending = false;
+    SstvPcmSync::Track pcmAfc;
+    SstvSyncStats syncStats;
     std::bitset<616> missingRows, uncertainRows;
 
     void emit(SstvEvent event, unsigned y, const std::uint8_t* rgb = nullptr,
@@ -772,6 +890,9 @@ struct SstvStream::Impl {
         period = format->line;
         lastEdge = pitchOffset = 0;
         periodsSeen = 0;
+        pcmLocked = pcmPending = false;
+        pcmAfc = {};
+        syncStats = {};
         row = published = missed = 0;
         robotEven = false;
         finishing = false;
@@ -807,6 +928,146 @@ struct SstvStream::Impl {
                 return;
             }
         }
+    }
+
+    void probePcm(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                  bool (*cancel)(void*), void* user) {
+        if ((!autoMidFrame && !midFrameFormat) || !scratch || !read) return;
+        constexpr unsigned before = 320, after = 1150, stride = 24, batch = 1500;
+        auto& evidence = repairWorkspace->sync;
+        const auto now = static_cast<std::uint64_t>(trace.duration() * SstvPcmSync::Rate);
+        if (now < before + after) return;
+        const auto latest = now - after;
+        if (latest > evidence.cursor + 6000) {
+            evidence.modes = {};
+            evidence.cursor = latest - 1500;
+        }
+        const auto first = evidence.cursor;
+        if (first > latest) return;
+        const auto last = std::min(latest, first + batch - stride);
+        const auto size = last - first + before + after;
+        if (size > capacity) return;
+        if (!read(user, first - before, size, scratch)) {
+            if (!cancel || !cancel(user)) evidence.cursor = last + stride;
+            return;
+        }
+        for (; evidence.cursor <= last; evidence.cursor += stride) {
+            if (cancel && cancel(user)) return;
+            const int pos = evidence.cursor - first + before;
+            const double time = evidence.cursor / double(SstvPcmSync::Rate);
+            std::array<SstvPcmSync::Pulse, 3> lengths{};
+            for (unsigned l = 0; l < lengths.size(); ++l) {
+                constexpr int pulseSamples[] = {58, 108, 240};
+                for (int offset = useAfc ? -180 : 0; offset <= (useAfc ? 180 : 0); offset += 60) {
+                    const auto p = SstvPcmSync::pulse(scratch, pos, pulseSamples[l], offset);
+                    if (p.score > lengths[l].score) lengths[l] = p;
+                }
+            }
+            for (std::size_t m = 0; m < evidence.modes.size(); ++m) {
+                const auto& mode = formats[m];
+                if (!autoMidFrame && &mode != midFrameFormat) continue;
+                auto& track = evidence.modes[m];
+                track.flush(time, mode.line);
+                const auto p = lengths[mode.sync < .006 ? 0 : mode.sync < .015 ? 1 : 2];
+                if (p.score < .27f || p.score <= track.best.score || !SstvPcmSync::hasVideo(scratch, pos, p.offset))
+                    continue;
+                const int parity = mode.color == ColorScan::Robot36 ? SstvPcmSync::parity(scratch, pos, p.offset) : -1;
+                if (mode.color == ColorScan::Robot36 && parity < 0) continue;
+                track.at = time;
+                track.best = p;
+                track.parity = parity;
+            }
+        }
+        const double time = evidence.cursor / double(SstvPcmSync::Rate);
+        const SstvFormat* winner = nullptr;
+        const SstvPcmSync::Track* selected = nullptr;
+        float score = 0, alternative = 0;
+        for (std::size_t m = 0; m < evidence.modes.size(); ++m) {
+            const auto& mode = formats[m];
+            for (const auto& track : evidence.modes[m].tracks) {
+                if (track.hits < 5 || track.score < .59f || time - track.last > mode.line * 1.15) continue;
+                const float rank = track.score * std::min(track.hits, 8u);
+                if (rank > score) {
+                    alternative = score;
+                    score = rank;
+                    winner = &mode;
+                    selected = &track;
+                } else alternative = std::max(alternative, rank);
+            }
+        }
+        if (!selected || score < 1.75f || score < 1.16f * alternative ||
+            (winner->color == ColorScan::Robot36 && selected->lastParity != 0)) return;
+        unsigned rewind = std::min(selected->hits - 1, 4u);
+        if (winner->color == ColorScan::Robot36) rewind &= ~1u;
+        startImage(*winner, selected->last - rewind * selected->period, true);
+        pcmLocked = true;
+        period = selected->period;
+        pitchOffset = selected->offset();
+        pcmAfc = *selected;
+        syncStats.acquisitionSeconds = time;
+        syncStats.confidence = selected->score;
+    }
+
+    double trackPcm(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
+                    bool (*cancel)(void*), void* user, double radius, float& offset) {
+        constexpr int Rate = SstvPcmSync::Rate;
+        const int length = std::lround(format->sync * period / format->line * Rate);
+        const auto middle = std::llround(expected * Rate);
+        const int range = std::lround(radius * Rate);
+        const auto start = std::max(0LL, middle - range - length - 58);
+        const auto end = middle + range + 58;
+        if (end <= start || std::size_t(end - start) > capacity || !read(user, start, end - start, scratch)) return 0;
+        int best = 0;
+        SstvPcmSync::Pulse chosen{};
+        const int first = std::max(length + 57, int(middle - range - start));
+        const int last = middle + range - start;
+        for (int edge = first; edge <= last; edge += 6) {
+            if (cancel && edge % 24 == first % 24 && cancel(user)) return 0;
+            const float guess = useAfc ? pitchOffset : 0;
+            const int spread = useAfc ? 60 : 0;
+            for (int shift = -spread; shift <= spread; shift += 30) {
+                const auto candidate = SstvPcmSync::pulse(scratch, edge, length, std::clamp(guess + shift, -180.f, 180.f));
+                const float distance = std::abs(start + edge - middle) * .00012f;
+                if (candidate.score <= 0 || candidate.score - distance <= chosen.score) continue;
+                chosen = {candidate.offset, candidate.score - distance};
+                best = edge;
+            }
+        }
+        if (chosen.score >= .30f && useAfc) {
+            // Choose timing with the edges, then estimate pitch from the
+            // interior so audio immediately before or after cannot pull AFC.
+            const int guard = std::min(9, length / 6);
+            float peak = 0;
+            const float guess = pitchOffset;
+            for (int step = -4; step <= 4; ++step) {
+                const float trial = std::clamp(guess + 15 * step, -180.f, 180.f);
+                const float strength = SstvPcmSync::energy(scratch, best - length + guard, length - 2 * guard, 1200 + trial);
+                if (strength > peak) {
+                    peak = strength;
+                    chosen.offset = trial;
+                }
+            }
+        } else if (chosen.score < .30f) {
+            if (!pcmLocked || missed > 2 || chosen.score < .18f || std::abs(start + best - middle) > 30) return 0;
+            // Confirm the phase with earlier rows before promoting a weak pulse.
+            constexpr int flank = 18, neighborhood = 58;
+            unsigned support = 0;
+            for (int prior : {1, 2, 3}) {
+                if (cancel && cancel(user)) return 0;
+                const auto edge = start + best - std::llround(prior * period * Rate);
+                const int lead = length + neighborhood + flank;
+                const int size = lead + neighborhood + flank;
+                if (edge < lead || std::size_t(size) > capacity || !read(user, edge - lead, size, scratch)) continue;
+                float strongest = 0;
+                for (int shift : {-flank, 0, flank})
+                    strongest = std::max(strongest, SstvPcmSync::pulse(scratch, lead + shift, length, pitchOffset).score);
+                support += strongest >= .30f;
+            }
+            if (support < 2) return 0;
+            chosen.offset = pitchOffset;
+        }
+        offset = chosen.offset;
+        return (start + best) / double(Rate);
     }
 
     void detectVis(double duration) {
@@ -890,6 +1151,11 @@ struct SstvStream::Impl {
         format = nullptr;
         queued = 0;
         finishing = false;
+        pcmLocked = pcmPending = false;
+        if (repairWorkspace) {
+            repairWorkspace->sync.modes = {};
+            repairWorkspace->sync.cursor = std::max<std::uint64_t>(320, std::llround(search * SstvPcmSync::Rate));
+        }
     }
 
     void queueRepairs(double edge, double measured) {
@@ -905,7 +1171,7 @@ struct SstvStream::Impl {
     }
 
     void queueRepair(unsigned y, double edge, double scalePeriod,
-                     const SstvBlockMask& first = {}, const SstvBlockMask& second = {}) {
+                     const SstvBlockMask& first = {}, const SstvBlockMask& second = {}, bool pcmTimed = false) {
         if (!repairEnabled() || edge < trace.duration() - HistorySeconds) return;
         auto& repairs = repairWorkspace->queue;
         const auto end = repairs.begin() + queued;
@@ -913,8 +1179,9 @@ struct SstvStream::Impl {
         if (existing != end) {
             existing->first |= first;
             existing->second |= second;
+            existing->pcmTimed |= pcmTimed;
         } else if (queued < repairs.size()) {
-            repairs[queued++] = {y, edge, scalePeriod, pitchOffset, first, second};
+            repairs[queued++] = {y, edge, scalePeriod, pitchOffset, first, second, pcmTimed};
         }
     }
 
@@ -976,7 +1243,7 @@ struct SstvStream::Impl {
             weakChannels += weak >= 4;
             lostChroma |= color != ColorScan::Rgb && (c == 1 || c == 2) && silent >= 4;
         }
-        if (weakChannels < 2 && !lostChroma && !firstMissing && !secondMissing) return false;
+        if (weakChannels < 2 && !lostChroma && !firstMissing && !secondMissing && !job.pcmTimed) return false;
         if (robot) {
             // Cadence identifies row positions, but only measured separators
             // justify applying chroma to either row.
@@ -995,7 +1262,7 @@ struct SstvStream::Impl {
             auto& target = work.coherent.scans[c];
             if (!spans[c]) target.fill({});
             else if (!work.coherent.scan(pcm, count, target, width, trace, origin, sample(starts[c]),
-                                         spans[c] * scale * 12000, job.offset, cancel, user)) return false;
+                                         spans[c] * scale * 12000, job.offset, job.pcmTimed, cancel, user)) return false;
         }
         SstvBlockMask first, second;
         bool grayFirst = false, graySecond = false;
@@ -1018,8 +1285,10 @@ struct SstvStream::Impl {
                     if (light.power < .32f) return;
                 } else if (rgbMode) {
                     if (!(better(0) || better(1) || better(2))) return;
+                    unsigned trustworthy = 0;
                     for (unsigned c = 0; c < 3; ++c)
-                        if (!better(c) && gains[c][block].fastPower < .40f) return;
+                        trustworthy += better(c) || gains[c][block].fastPower >= .40f;
+                    if (trustworthy < (job.pcmTimed ? 2u : 3u)) return;
                 } else if (!(better(luma) || (light.power > .30f && (weakColor || better(1) || better(2))))) {
                     return;
                 }
@@ -1028,7 +1297,9 @@ struct SstvStream::Impl {
                 for (unsigned x = block * SstvQualityBlock; x < (block + 1) * SstvQualityBlock; ++x) {
                     auto* pixel = rgb.data() + 3 * x;
                     if (rgbMode) {
-                        for (unsigned channel = 0; channel < 3; ++channel) pixel[channel] = byte(value(channel, x));
+                        for (unsigned channel = 0; channel < 3; ++channel)
+                            pixel[channel] = better(channel) || gains[channel][block].fastPower >= .40f ?
+                                             byte(value(channel, x)) : 0;
                         continue;
                     }
                     const double lightValue = missing ? byte((light.hz - job.offset - 1500) * (255.0 / 800)) : value(luma, x);
@@ -1062,6 +1333,9 @@ struct SstvStream::Impl {
                    bool (*cancel)(void*), void* user) {
         if (!repairEnabled()) return;
         detectVisFromPcm(scratch, capacity, read, cancel, user);
+        if (!format) probePcm(scratch, capacity, read, cancel, user);
+        if (format && (pcmLocked || pcmPending) && scratch && read && (!cancel || !cancel(user)))
+            service(scratch, capacity, read, cancel, user);
         if (!format || !queued) return;
         auto& repairs = repairWorkspace->queue;
         const bool robot = format->color == ColorScan::Robot36;
@@ -1133,7 +1407,8 @@ struct SstvStream::Impl {
         if (!queued && finishing) endImage(true);
     }
 
-    void service() {
+    void service(std::int16_t* scratch = nullptr, std::size_t capacity = 0, ImageReadPcm read = nullptr,
+                 bool (*cancel)(void*) = nullptr, void* user = nullptr) {
         if (finishing) return;
         const double duration = trace.duration();
         if (!format || missed >= 2) detectVis(duration);
@@ -1147,7 +1422,8 @@ struct SstvStream::Impl {
             const int radius = !row && !lastEdge ? 120 : 16 + 8 * std::min(missed, 8U);
             if (duration < expected + format->pixelsAfterSync() * (period / format->line) + radius * 0.00025) return;
             double edge = 0;
-            for (int step = 0; step <= radius && !edge; ++step) {
+            if (pcmLocked && !scratch) return;
+            for (int step = 0; !pcmLocked && step <= radius && !edge; ++step) {
                 for (int direction : {-1, 1}) {
                     const double candidate = expected + direction * step * 0.00025;
                     if (syncEdge(candidate, *format, 1200 + pitchOffset)) {
@@ -1156,7 +1432,23 @@ struct SstvStream::Impl {
                     }
                 }
             }
+            float pcmOffset = pitchOffset;
+            bool rawEdge = false;
+            if (!edge && repairEnabled() && (pcmLocked || lastEdge)) {
+                if (!scratch && duration < expected + format->pixelsAfterSync() + .35) {
+                    pcmPending = true;
+                    return;
+                }
+                if (scratch) {
+                    if (cancel && cancel(user)) return;
+                    edge = trackPcm(scratch, capacity, read, cancel, user, std::min(.020, radius * .00025), pcmOffset);
+                    if (cancel && cancel(user)) return;
+                    rawEdge = edge != 0;
+                }
+            }
+            pcmPending = false;
             if (edge) {
+                if (rawEdge) ++syncStats.pcmRows;
                 if (lastEdge) {
                     const double measured = (edge - lastEdge) / (missed + 1);
                     queueRepairs(edge, measured);
@@ -1170,7 +1462,10 @@ struct SstvStream::Impl {
                         period += 0.12 * (std::clamp(interval, format->line * .99, format->line * 1.01) - period);
                     }
                 }
-                if (useAfc) {
+                if (useAfc && rawEdge) {
+                    pcmAfc.offsets[pcmAfc.hits++ % pcmAfc.offsets.size()] = pcmOffset;
+                    pitchOffset += std::clamp(.24 * (pcmAfc.offset() - pitchOffset), -12.0, 12.0);
+                } else if (useAfc) {
                     const double pitch = trace.hz(edge - format->sync * 0.55);
                     pitchOffset += 0.2 * (std::clamp(pitch - 1200, -180.0, 180.0) - pitchOffset);
                 }
@@ -1195,17 +1490,24 @@ struct SstvStream::Impl {
                 }
                 if (usable && (!robot || parity == 0 || robotEven)) {
                     rows.decode(trace, *format, row, edge, scale, pitchOffset);
+                    // A recovered timing edge establishes cadence, not pixel quality.
+                    // Phase-based block improvements keep this provisional status.
+                    const auto quality = [&](unsigned invalid) {
+                        return rawEdge ? std::max(invalid, format->width / 16 + 1) : invalid;
+                    };
                     if (format->color == ColorScan::Pd) {
-                        publishRow(row, rows.current.data(), rows.invalidCurrent, rows.previous.data(), rows.invalidPrevious);
-                    } else if (!robot) publishRow(row, rows.current.data(), rows.invalidCurrent);
+                        publishRow(row, rows.current.data(), quality(rows.invalidCurrent),
+                                   rows.previous.data(), quality(rows.invalidPrevious));
+                    } else if (!robot) publishRow(row, rows.current.data(), quality(rows.invalidCurrent));
                     else if (parity == 1) {
-                        publishRow(row - 1, rows.previous.data(), rows.invalidPrevious, rows.current.data(), rows.invalidCurrent);
+                        publishRow(row - 1, rows.previous.data(), quality(rows.invalidPrevious),
+                                   rows.current.data(), quality(rows.invalidCurrent));
                     }
                     if (!robot || parity == 1) {
                         const bool second = robot && parity == 1;
                         queueRepair(row - unsigned(second), edge - (second ? period : 0), period,
                                     second ? rows.badPrevious : rows.badCurrent,
-                                    second ? rows.badCurrent : rows.badPrevious);
+                                    second ? rows.badCurrent : rows.badPrevious, rawEdge);
                     }
                 }
                 robotEven = usable && parity == 0;
@@ -1242,6 +1544,11 @@ SstvStream::~SstvStream() = default;
 
 bool SstvStream::repairActive() const { return impl_->repairEnabled(); }
 int SstvStream::afcHz() const { return std::lround(impl_->pitchOffset); }
+SstvSyncStats SstvStream::syncStats() const {
+    auto stats = impl_->syncStats;
+    stats.periodMs = impl_->period * 1000;
+    return stats;
+}
 
 void SstvStream::push(const std::int16_t* samples, std::size_t count) {
     // Keep service intervals bounded so VIS and line data are still in the ring.
@@ -1273,6 +1580,8 @@ void SstvStream::reset() {
     decoder.queued = 0;
     decoder.finishing = false;
     decoder.samplesUntilService = decoder.serviceInterval;
+    decoder.pcmLocked = decoder.pcmPending = false;
+    if (decoder.repairWorkspace) decoder.repairWorkspace->sync = {};
 }
 
 void SstvStream::skip(std::size_t count) {
@@ -1281,6 +1590,11 @@ void SstvStream::skip(std::size_t count) {
     if (now - decoder.gapEnd > 1 || decoder.gapEnd == 0) decoder.gapStart = now;
     decoder.trace.skip(count);
     decoder.gapEnd = decoder.trace.duration();
+    if (decoder.repairWorkspace) {
+        decoder.repairWorkspace->sync.modes = {};
+        decoder.repairWorkspace->sync.cursor =
+            std::llround(decoder.gapEnd * SstvPcmSync::Rate) + 320;
+    }
 }
 
 void SstvStream::runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,

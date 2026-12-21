@@ -292,14 +292,18 @@ struct ImageReplayPcm {
 
 void replayImage(int argc, char** argv, const Replay& replay) {
     const bool sstv = std::string_view(argv[1]) == "sstv";
-    if ((sstv && argc != 3 && argc != 4) || (!sstv && argc != 9))
+    if ((sstv && (argc < 3 || argc > 5)) || (!sstv && argc != 9))
         throw std::invalid_argument("invalid image replay arguments");
     const int rate = std::stoi(argv[2]);
     const bool repair = replay.autoDeep && rate == 12000;
     ImageReplayPcm input(rate, repair, sstv ? ats::SstvRepairSamples : ats::WefaxRepairSamples);
     ReplayImage image{{sstv ? ats::SstvWidth : ats::WefaxWidth, 0, sstv ? 3U : 1U, {}}};
+    ats::SstvSyncStats sstvSync;
+    int sstvAfc = 0;
     if (sstv) {
-        const std::string_view selection = argc == 4 ? argv[3] : "off";
+        const std::string_view selection = argc >= 4 ? argv[3] : "off";
+        const bool afc = argc != 5 || std::string_view(argv[4]) != "off";
+        if (argc == 5 && afc) throw std::invalid_argument("expected off for optional SSTV AFC argument");
         const int vis = selection == "off" ? ats::SstvNoMidFrame :
                         selection == "auto" ? ats::SstvAutoMidFrame : std::stoi(argv[3]);
         if (vis >= 0 && !ats::sstvHeight(vis)) throw std::invalid_argument("unsupported SSTV replay VIS");
@@ -362,7 +366,7 @@ void replayImage(int argc, char** argv, const Replay& replay) {
             };
             update(event, row, pixels, blocks);
             if (next) update(next->event, row + 1, next->rgb, next->blocks);
-        }, &image, vis, true, repair);
+        }, &image, vis, afc, repair);
         replayPcm(replay, [&](const auto* pcm, auto size, auto, bool gap) {
             if (gap) {
                 stream.reset();
@@ -373,6 +377,8 @@ void replayImage(int argc, char** argv, const Replay& replay) {
         });
         for (unsigned i = 0; repair && !image.ended && i < 54; ++i)
             stream.runRepair(input.scratch.data(), input.scratch.size(), ImageReplayPcm::read, nullptr, &input);
+        sstvSync = stream.syncStats();
+        sstvAfc = stream.afcHz();
     } else {
         if (std::stoul(argv[4]) != ats::WefaxWidth) throw std::invalid_argument("live WEFAX requires width 576");
         const auto lpm = std::stoul(argv[3]);
@@ -419,6 +425,10 @@ void replayImage(int argc, char** argv, const Replay& replay) {
     if (sstv && image.uncertainRows.any()) std::cerr << " uncertain=" << image.uncertainRows.count();
     if (replay.autoDeep) std::cerr << " repaired=" << image.repaired;
     if (image.enhanced) std::cerr << " enhanced=" << image.enhanced << " grayscale=" << image.grayscale;
+    if (sstv && replay.autoDeep && sstvSync.pcmRows)
+        std::cerr << " pcm_sync=" << sstvSync.pcmRows << " afc_hz=" << sstvAfc
+                  << " period_ms=" << sstvSync.periodMs << " acquired_s=" << sstvSync.acquisitionSeconds
+                  << " sync_confidence=" << sstvSync.confidence;
     if (!sstv) std::cerr << " cropped=" << image.cropped << " apt_stop=" << image.aptStop;
     std::cerr << '\n';
     writeRaster(image.raster);

@@ -68,6 +68,8 @@ Volba **SSTV row repair → AUTO DEEP** hledá i slabší hlavičky VIS, obnovuj
 
 Pro ověření slabého Robot 36 uložte během příjmu přes **Audio recording** 15sekundový WAV a doprovodný JSON. Záznam spusťte před hlavičkou VIS nebo během problematické části obrazu. Pořiďte jeden záznam na baterii a druhý přes USB se stejnou frekvencí, SSB filtrem, nastavením AGC a audio úrovní. Uložte i BMP a poznamenejte nastavení **SSTV without VIS**.
 
+Pro slabý signál bez hlavičky zvolte **SSTV without VIS → AUTO** a **SSTV row repair → AUTO DEEP**. Příjem může potřebovat několik opakujících se řádků, než potvrdí jejich časování. Výsledek začíná částí zachycenou v audio historii a export je označený jako částečný.
+
 Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení k webu rádia. Plný BMP má 320 × 240 u Robot, 320 × 256 u Martin a Scottie, 640 × 496 u PD120/180 a 800 × 616 u PD290. Při nedostatku souvislé PSRAM se PD ukládá v šířce 320 pixelů se stejnou výškou. Částečný export má v názvu `partial`. Opravené řádky jsou uvedené v hlavičce `X-Image-Repaired-Rows`. Poslední snímek lze stahovat i během dalšího příjmu. Souběžný požadavek na tentýž export hlásí obsazeno. [Časování a kódy VIS](https://www.classicsstv.com/downloads/daytonpaper.pdf)
 
 ### WEFAX

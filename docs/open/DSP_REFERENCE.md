@@ -41,7 +41,15 @@ Přehrávač končí posledním vzorkem souboru. Volba `--replay-eof` pro FT8, F
 
 SSTV AUTO DEEP používá stávající osmivteřinovou kruhovou historii mono PCM16 o 12 kHz (192 000 B) a pracovní úsek do 12 000 vzorků (24 000 B). Pokud rychlá cesta nezachytí VIS, vyhodnotí historii podle energie tónů hlavičky a parity. Oprava kopíruje jen potřebný úsek se sousedními vzorky pro fázový odhad. U publikovaného nejistého řádku nahrazuje jen bloky po osmi pixelech, které měly neplatnou složku a prošly opakovaným měřením. Průběžný výstup uvádí vedle VIS a rozměrů počty chybějících, nejistých a opravených řádků.
 
-Ve druhé etapě AUTO DEEP měří tónovou energii v několika částech každé obrazové složky. Při slabém výsledku demoduluje bloky centrovaným pásmovým I/Q filtrem s krátkým nebo delším integračním oknem podle koherence a energie. Okna zůstávají uvnitř barevného scanu. Robot 36 ověřuje oba oddělovací tóny před použitím sdílených barev. Robot a PD mohou použít ověřený jas s neutrální barvou. Hostitelská diagnostika uvádí doplněné řádky jako `enhanced` a řádky s neutrální náhradou barvy jako `grayscale`.
+AUTO DEEP měří tónovou energii v několika částech každé obrazové složky. Při slabém výsledku demoduluje bloky centrovaným pásmovým I/Q filtrem s krátkým nebo delším integračním oknem podle koherence a energie. Okna zůstávají uvnitř barevného scanu. Robot 36 ověřuje oba oddělovací tóny před použitím sdílených barev. Robot a PD mohou použít ověřený jas s neutrální barvou. Hostitelská diagnostika uvádí doplněné řádky jako `enhanced` a řádky s neutrální náhradou barvy jako `grayscale`.
+
+Při příjmu bez VIS může AUTO DEEP ověřit délku a kadenci tónových impulsů přímo z PCM. Akvizice potřebuje nejméně pět potvrzených opakování a kontrolu obrazových tónů. Začátek částečného obrazu může zahrnout řádky ještě v PCM historii. Po akvizici se perioda počítá z hran a AFC z vnitřku sync impulsů. Hostitelský výstup uvádí `pcm_sync`, `afc_hz`, `period_ms` a skóre akvizice. `--sstv-metadata` vypisuje odhad vzorkovací frekvence z JSON pouze diagnosticky a `--sstv-afc-off` vypne AFC pro porovnání.
+
+Reprodukce krátkého záznamu bez VIS s automatickou volbou formátu. Pro vynucený Martin M1 použijte `--sstv-vis 44`.
+
+```powershell
+py -3 dsp/ft8/decode_wav.py tests/fixtures/radio/SSTV/realsstvatsminiopen/ats-audio.wav --mode sstv --replay-block 383 --sstv-vis auto --depth auto-deep --sstv-metadata tests/fixtures/radio/SSTV/realsstvatsminiopen/ats-audio.json --output real-sstv.ppm
+```
 
 Pro reprodukci nepravidelného obrazce Robot 36 při 0 dB s rušením a výpadky chrominance použijte následující příkazy z kořene repozitáře.
 

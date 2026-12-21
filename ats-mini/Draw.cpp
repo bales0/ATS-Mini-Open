@@ -157,7 +157,7 @@ void drawRadioText(int y, int ymax)
   {
     char text[64 * 3 + 1];
     rds::toUtf8(rt, text, sizeof(text), 64);
-    spr.drawString(text, 160, y, FONT_RADIO_TEXT);
+    spr.drawString(text, 160, y, FONT_SMALL);
   }
 
   // Show program info if we have it and there is enough space
@@ -417,13 +417,7 @@ void drawStationName(const char *name, int x, int y)
 {
   spr.setTextDatum(TC_DATUM);
   spr.setTextColor(TH.rds_text);
-  if(currentMode == FM)
-  {
-    spr.setTextSize(2);
-    spr.drawString(name, x, y, FONT_RADIO_TEXT);
-    spr.setTextSize(1);
-  }
-  else spr.drawString(name, x, y, FONT_LARGE);
+  spr.drawString(name, x, y, FONT_LARGE);
 }
 
 //

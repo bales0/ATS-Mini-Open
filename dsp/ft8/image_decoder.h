@@ -67,6 +67,11 @@ using SstvSink = void (*)(void* context, SstvEvent event, unsigned vis, unsigned
                           const std::uint8_t* rgb, const SstvBlockMask* blocks, const SstvRowUpdate* next);
 using ImageReadPcm = bool (*)(void* context, std::uint64_t start, std::size_t count, std::int16_t* pcm);
 
+struct SstvSyncStats {
+    unsigned pcmRows = 0;
+    float acquisitionSeconds = 0, periodMs = 0, confidence = 0;
+};
+
 class SstvStream {
 public:
     SstvStream(int rate, SstvSink sink, void* context, int midFrameVis = SstvNoMidFrame, bool afc = true,
@@ -79,6 +84,7 @@ public:
     void reset();
     bool repairActive() const;
     int afcHz() const;
+    SstvSyncStats syncStats() const;
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

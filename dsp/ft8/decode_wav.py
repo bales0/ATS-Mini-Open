@@ -1,6 +1,7 @@
 """Decode digital radio modes from a mono PCM16 WAV file."""
 
 import argparse
+import json
 import math
 import os
 from pathlib import Path
@@ -63,6 +64,8 @@ def main():
     parser.add_argument("--depth", choices=("fast", "normal", "auto-deep", "deep"),
                         help="depth for FT, CW, SSTV or WEFAX streaming replay, default: normal")
     parser.add_argument("--sstv-vis", help="streaming SSTV mid-frame mode: off, auto or a supported numeric VIS code")
+    parser.add_argument("--sstv-afc-off", action="store_true", help="disable frequency correction in SSTV streaming replay")
+    parser.add_argument("--sstv-metadata", type=Path, help="report the ADC JSON rate estimate without changing replay timing")
     parser.add_argument("--mode", choices=("ft8", "ft4", "ft2", "cw", "rtty", "rtty-dwd", "psk31", "psk63", "psk125",
                                            "psk250", "dtmf", "navtex", "sstv", "wefax", "wspr", "feld-hell",
                                            "packet1200", "js8", "jt9", "jt65a", "jt65b", "fst4", "fst4w",
@@ -97,8 +100,14 @@ def main():
             raise ValueError("replay block length must be within 1 to 65536 samples")
         if args.replay_gap is not None and (not replay or args.replay_gap <= 0):
             raise ValueError("replay gap requires --replay-block and a positive sample index")
-        if args.sstv_vis is not None and (not replay or args.mode != "sstv"):
-            raise ValueError("--sstv-vis requires SSTV streaming replay")
+        if (args.sstv_vis is not None or args.sstv_afc_off or args.sstv_metadata) and (not replay or args.mode != "sstv"):
+            raise ValueError("SSTV VIS and AFC options require SSTV streaming replay")
+        if args.sstv_metadata:
+            metadata = json.loads(args.sstv_metadata.read_text(encoding="utf-8-sig"))
+            rate_hint = metadata.get("estimated_rate_hz") if isinstance(metadata, dict) else None
+            if not isinstance(rate_hint, (int, float)) or not math.isfinite(rate_hint) or rate_hint <= 0:
+                raise ValueError("expected a positive estimated_rate_hz in SSTV ADC metadata")
+            print(f"adc_reported_rate_hz={rate_hint:g} (diagnostic)", file=sys.stderr)
         if args.depth is not None and (not replay or
                 (args.mode not in ("ft8", "ft4", "ft2") and
                  not (args.mode in ("cw", "sstv", "wefax") and args.depth in ("normal", "auto-deep")))):
@@ -157,8 +166,10 @@ def main():
                 if not 8000 <= rate <= 48000 or frames > limit * rate:
                     raise ValueError(f"image mode accepts up to {limit} seconds at 8000 to 48000 Hz")
                 native.append(str(rate))
-                if args.mode == "sstv" and args.sstv_vis is not None:
-                    native.append(args.sstv_vis)
+                if args.mode == "sstv" and (args.sstv_vis is not None or args.sstv_afc_off):
+                    native.append(args.sstv_vis or "off")
+                    if args.sstv_afc_off:
+                        native.append("off")
                 if args.mode == "wefax":
                     if not 0 <= args.lines <= 3600:
                         raise ValueError("WEFAX line limit must be within 0 to 3600")

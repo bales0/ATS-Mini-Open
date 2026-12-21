@@ -25,57 +25,6 @@ inline constexpr std::uint16_t EbuLatin[256] = {
   0x00E3, 0x00E5, 0x00E6, 0x0153, 0x0175, 0x00FD, 0x00F5, 0x00F8, 0x00FE, 0x014B, 0x0155, 0x0107, 0x015B, 0x017A, 0x0165, 0x0127, // 0xF0..0xFF
 };
 
-inline char fontFallback(std::uint16_t code)
-{
-  // These EBU and Windows-1252 characters are missing in efontJA 12.
-  struct Substitution { std::uint16_t code; char ascii; };
-  static constexpr Substitution replacements[] = {
-    {0x010a,'C'}, {0x010b,'c'}, {0x0116,'E'}, {0x0117,'e'}, {0x011e,'G'}, {0x011f,'g'},
-    {0x0120,'G'}, {0x0121,'g'}, {0x0122,'G'}, {0x0123,'g'}, {0x0126,'H'}, {0x012e,'I'},
-    {0x012f,'i'}, {0x0130,'I'}, {0x0131,'i'}, {0x0136,'K'}, {0x0137,'k'}, {0x013b,'L'},
-    {0x013c,'l'}, {0x013f,'L'}, {0x0140,'l'}, {0x0145,'N'}, {0x0146,'n'}, {0x014a,'N'},
-    {0x0172,'U'}, {0x0173,'u'}, {0x0175,'w'}, {0x0177,'y'}, {0x0178,'Y'}, {0x0192,'f'},
-    {0x0218,'S'}, {0x0219,'s'}, {0x021a,'T'}, {0x021b,'t'}, {0x02c6,'^'}, {0x02dc,'~'},
-    {0x201a,','}, {0x201e,'"'}, {0x2039,'<'}, {0x203a,'>'}, {0x2122,'*'}
-  };
-  if(code >= replacements[0].code)
-    for(const auto &replacement : replacements)
-      if(code == replacement.code) return replacement.ascii;
-  return 0;
-}
-
-// Narrow display-only substitution. Keep original Unicode in stored and web metadata.
-inline void fitRadioFont(char *text)
-{
-  auto *out = text;
-  while(*text)
-  {
-    const auto first = static_cast<unsigned char>(*text);
-    const auto next = static_cast<unsigned char>(text[1]);
-    unsigned size = 1;
-    std::uint16_t code = 0;
-    if(first >= 0xc2 && first <= 0xdf && (next & 0xc0) == 0x80)
-    {
-      code = ((first & 31) << 6) | (next & 63);
-      size = 2;
-    }
-    else if(first >= 0xe0 && first <= 0xef && (next & 0xc0) == 0x80 &&
-            (static_cast<unsigned char>(text[2]) & 0xc0) == 0x80)
-    {
-      code = ((first & 15) << 12) | ((next & 63) << 6) | (text[2] & 63);
-      size = 3;
-    }
-    if(const auto replacement = fontFallback(code))
-    {
-      *out++ = replacement;
-      text += size;
-    }
-    else
-      while(size--) *out++ = *text++;
-  }
-  *out = 0;
-}
-
 inline void toUtf8(const char *input, char *output, std::size_t capacity, std::size_t limit)
 {
   if(!capacity) return;
@@ -85,7 +34,6 @@ inline void toUtf8(const char *input, char *output, std::size_t capacity, std::s
     --limit;
     auto code = EbuLatin[static_cast<unsigned char>(*input++)];
     if(!code) continue;
-    if(const auto replacement = fontFallback(code)) code = replacement;
     const unsigned size = code < 128 ? 1 : code < 2048 ? 2 : 3;
     if(size >= capacity - used) break;
     if(size == 3)

@@ -607,14 +607,14 @@ void etmDraw(int x, int y, int width)
       snprintf(line, sizeof(line), "PI %04X  PS %s", pi, name);
     }
     else strlcpy(line, "PI not stable", sizeof(line));
-    spr.drawString(line, cx, y + 44, FONT_RADIO_TEXT);
+    spr.drawString(line, cx, y + 44, FONT_DEFAULT);
     rdsAnalysis(line, sizeof(line));
     spr.drawString(line, cx, y + 57, FONT_DEFAULT);
     if(!etmUtc && !etmCount)
     {
       char text[29 * 3 + 1];
       rds::toUtf8(getRadioText(), text, sizeof(text), 29);
-      spr.drawString(text, cx, y + 70, FONT_RADIO_TEXT);
+      spr.drawString(text, cx, y + 70, FONT_DEFAULT);
     }
   }
   else if(const auto *beacon = expectedBeacon(currentFrequency, measurementTime()))

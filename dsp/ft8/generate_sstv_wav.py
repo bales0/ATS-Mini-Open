@@ -1,4 +1,4 @@
-"""Generate deterministic Robot 36 or Robot 72 test cards for SSTV PCM replay."""
+"""Generate deterministic Robot and Martin M1 test cards for SSTV PCM replay."""
 
 import argparse
 from array import array
@@ -45,21 +45,38 @@ def robot36_segments(args):
     yield 750, 0, 0, 0
 
 
+def martin_segments(args):
+    for row in range(args.rows):
+        sync = 0 if args.sync_loss_at <= row < args.sync_loss_at + args.sync_loss_rows else 1200
+        yield 4.862, sync, .5, 0
+        for channel in (1, 2, 0):
+            yield .572, 1500, .5, 0
+            for column in range(10):
+                mark = 700 if channel == 0 and 4 <= column <= 7 else 0
+                yield 14.6432, 1500 + (column * 147 + row // 4 * 85 + mark) % 800, 1, 0
+        yield .572, 1500, .5, 0
+    yield 150, 0, 0, 0
+
+
 def segments(args):
     robot36 = args.mode == "robot36"
-    header_noise = 0 if robot36 else 1
+    martin = args.mode == "martin-m1"
+    header_noise = .1 if martin else 0 if robot36 else 1
     yield 150, 0, header_noise, 0
     if not args.mid_frame:
-        yield from ((ms, hz, header_noise, 0) for ms, hz in vis_header(8 if robot36 else 12, args.bad_parity))
+        vis = 44 if martin else 8 if robot36 else 12
+        yield from ((ms, hz, header_noise, 0) for ms, hz in vis_header(vis, args.bad_parity))
     if robot36:
         yield from robot36_segments(args)
+    elif martin:
+        yield from martin_segments(args)
     else:
         yield from ((ms, hz, 1, 0) for ms, hz in robot72_segments(args.rows, args.sync_loss_at, args.sync_loss_rows))
 
 
 def write_wave(output, args):
     rng = random.Random(args.seed)
-    amplitude = 7500
+    amplitude = 7500 if args.level_dbfs is None else 32768 * math.sqrt(2) * 10 ** (args.level_dbfs / 20)
     # SNR uses the active sine RMS and input white noise across the PCM Nyquist band.
     noise = amplitude / (math.sqrt(2) * 10 ** (args.snr / 20))
     phase = 0.0
@@ -70,7 +87,8 @@ def write_wave(output, args):
     for ms, hz, noise_gain, jammer in segments(args):
         ideal_count += ms * RATE / 1000 * (1 + args.clock_ppm / 1e6)
         end = round(ideal_count)
-        rotation = math.tau * (hz + args.offset) / RATE
+        frequency_rate = RATE * (1 + args.clock_ppm / 1e6) if args.mode == "martin-m1" else RATE
+        rotation = math.tau * (hz + args.offset) / frequency_rate
         while count < end:
             tone = amplitude * math.sin(phase) if hz else 0
             awgn = rng.gauss(0, noise * noise_gain) if noise_gain else 0
@@ -94,10 +112,11 @@ def write_wave(output, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", help="new WAV file")
-    parser.add_argument("--mode", choices=("robot36", "robot72"), default="robot72")
+    parser.add_argument("--mode", choices=("robot36", "robot72", "martin-m1"), default="robot72")
     parser.add_argument("--rows", type=int, default=240, choices=range(1, 241), metavar="1..240")
     parser.add_argument("--seed", type=int, default=1713)
     parser.add_argument("--snr", type=float, default=40, help="active-tone SNR in dB")
+    parser.add_argument("--level-dbfs", type=float, help="RMS of the transmitted tone before noise")
     parser.add_argument("--offset", type=float, default=0, help="audio frequency offset in Hz")
     parser.add_argument("--clock-ppm", type=float, default=0)
     parser.add_argument("--sync-loss-at", type=int, default=10, help="first zero-based row with no sync tone")
@@ -111,6 +130,8 @@ def main():
         parser.error("SNR, offset and clock mismatch must be finite")
     if not -60 <= args.snr <= 100 or not -500 <= args.offset <= 500 or not -10000 <= args.clock_ppm <= 10000:
         parser.error("out of range SNR, audio offset or clock mismatch")
+    if args.level_dbfs is not None and not -100 <= args.level_dbfs <= -3:
+        parser.error("level must be between -100 and -3 dBFS")
     if min(args.sync_loss_at, args.sync_loss_rows) < 0:
         parser.error("sync loss row indices must be non-negative")
     if not 0 <= args.jammer <= 32767 or (args.mode != "robot36" and (args.chroma_loss or args.jammer)):

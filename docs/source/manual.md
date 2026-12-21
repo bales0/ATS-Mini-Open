@@ -17,6 +17,8 @@
 
 In both layouts, the FM tuning scale follows **FM Range**. **OIRT/CCIR** shows the two ranges with a short gap between them.
 
+FM station names and RadioText support European accents, Greek and Cyrillic at their regular text sizes. Unsupported characters display as a question mark.
+
 ## Alternative UI
 
 ![](_static/screenshot-smeter.png)
@@ -98,7 +100,7 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 
 ## SSTV reception
 
-Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
+Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. Set **SSTV without VIS** to **AUTO** to start receiving a partial image after several consistent lines. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
 
 ## Wi-Fi
 

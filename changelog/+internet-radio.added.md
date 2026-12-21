@@ -9,7 +9,7 @@ Internet radio selects the HLS audio track for the chosen variant and identifies
 Internet radio can play unencrypted audio-only fMP4 HLS with AAC-LC or FLAC, including SomaFM Groove Salad.
 Internet radio keeps FLAC frames intact across network reads and distinguishes playlist errors from audio decoding errors.
 Internet radio displays the local clock alongside separate Wi-Fi and battery indicators and estimates bitrate when the stream decoder does not report it.
-FM RDS and Internet radio display accented characters in station names and programme text.
+FM RDS and Internet radio use the original text sizes and display European accents, Greek and Cyrillic in station names and programme text.
 Internet radio checks channels in the other FM band first when reception is limited to one band. Auto and fixed channel choices are ordered by estimated output strength.
 Opening Internet radio silences the receiver until playback starts or the screen closes.
 FM reception can be limited to CCIR, OIRT or both.

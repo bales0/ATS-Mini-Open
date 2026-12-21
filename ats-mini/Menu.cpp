@@ -15,7 +15,6 @@
 #include "Memories.h"
 #include "Patches.h"
 #include "Storage.h"
-#include "RdsText.h"
 
 #include <time.h>
 #include <WiFi.h>
@@ -2116,8 +2115,8 @@ static void drawStreamDiagnostic(int x, int y)
   drawMenuText(line, center, y + 68, FONT_DEFAULT);
   if(internetRadio::busy()) internetRadio::copyStationName(line, sizeof(line));
   else snprintf(line, sizeof(line), czech ? "Stisk+otoc: delka" : "Hold+turn: duration");
-  rds::fitRadioFont(line);
-  if(*line) drawMenuText(line, center, y + 89, FONT_RADIO_TEXT);
+  radioFont::compose(line);
+  if(*line) drawMenuText(line, center, y + 89, FONT_DEFAULT);
 }
 #endif
 
@@ -2148,10 +2147,8 @@ void drawInternetRadioScreen()
   char stationName[sizeof(internetPresetName)];
   strlcpy(stationName, internetStationMask ? internetPresetName : czech ? "Žádné stanice" : "No stations",
           sizeof(stationName));
-  rds::fitRadioFont(stationName);
-  spr.setTextSize(2);
-  draw(stationName, 37, FONT_RADIO_TEXT, TH.text);
-  spr.setTextSize(1);
+  radioFont::compose(stationName);
+  draw(stationName, 37, FONT_LARGE, TH.text);
   spr.clearClipRect();
 
   if(playing)
@@ -2160,11 +2157,11 @@ void drawInternetRadioScreen()
     internetRadio::copyStationName(source, sizeof(source));
     if(*source && strcmp(source, internetPresetName))
     {
-      rds::fitRadioFont(source);
+      radioFont::compose(source);
       char station[112];
       snprintf(station, sizeof(station), "%s: %s", czech ? "Zdroj" : "Stream", source);
       spr.setClipRect(12, 65, 296, 13);
-      draw(station, 65, FONT_RADIO_TEXT, TH.text_muted);
+      draw(station, 65, FONT_DEFAULT, TH.text_muted);
       spr.clearClipRect();
     }
   }
@@ -2194,9 +2191,9 @@ void drawInternetRadioScreen()
     internetRadio::copyStreamTitle(title, sizeof(title));
     if(*title)
     {
-      rds::fitRadioFont(title);
+      radioFont::compose(title);
       spr.setClipRect(12, 126, 296, 16);
-      draw(title, 126, FONT_RADIO_TEXT, TH.text);
+      draw(title, 126, FONT_SMALL, TH.text);
       spr.clearClipRect();
     }
   }
