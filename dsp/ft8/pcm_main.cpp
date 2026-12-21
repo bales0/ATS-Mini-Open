@@ -244,7 +244,9 @@ struct ReplayImage {
     ats::Raster raster;
     unsigned vis = 0, limit = 0, missing = 0, repaired = 0;
     bool partial = false, ended = false, cropped = false, aptStop = false;
+    unsigned enhanced = 0, grayscale = 0;
     std::bitset<616> uncertainRows;
+    std::bitset<616> sstvMissingRows;
 
     void row(unsigned y, const std::uint8_t* pixels, bool close = true) {
         if (ended || y != raster.height || y >= limit) return;
@@ -322,7 +324,9 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                         out.ended = true;
                         return;
                     case ats::SstvEvent::RepairedRow:
-                    case ats::SstvEvent::RefinedRow: {
+                    case ats::SstvEvent::RefinedRow:
+                    case ats::SstvEvent::EnhancedRow:
+                    case ats::SstvEvent::GrayscaleRow: {
                         const auto stride = out.raster.width * out.raster.channels;
                         auto* destination = out.raster.pixels.data() + row * stride;
                         if (blocks) {
@@ -331,6 +335,16 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                                     std::copy_n(pixels + x * 3, 3 * std::min(ats::SstvQualityBlock, out.raster.width - x),
                                                 destination + x * 3);
                         } else std::copy_n(pixels, stride, destination);
+                        if (event == ats::SstvEvent::EnhancedRow || event == ats::SstvEvent::GrayscaleRow) {
+                            if (out.sstvMissingRows.test(row)) {
+                                --out.missing;
+                                out.sstvMissingRows.reset(row);
+                                out.uncertainRows.set(row);
+                            }
+                            ++out.enhanced;
+                            if (event == ats::SstvEvent::GrayscaleRow) ++out.grayscale;
+                            return;
+                        }
                         if (event == ats::SstvEvent::RefinedRow) return;
                         if (out.uncertainRows.test(row)) out.uncertainRows.reset(row);
                         else --out.missing;
@@ -342,6 +356,7 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                     case ats::SstvEvent::MissingRow:
                         out.row(row, pixels, false);
                         if (event == ats::SstvEvent::UncertainRow) out.uncertainRows.set(row);
+                        if (event == ats::SstvEvent::MissingRow) out.sstvMissingRows.set(row);
                         return;
                 }
             };
@@ -399,9 +414,11 @@ void replayImage(int argc, char** argv, const Replay& replay) {
     }
     if (!image.raster.height) throw std::runtime_error("live replay produced no image rows");
     std::cerr << "vis=" << image.vis << " rows=" << image.raster.height << " missing=" << image.missing
-              << " partial=" << (image.partial || !image.ended || image.cropped || image.missing != 0 || image.uncertainRows.any());
+              << " partial=" << (image.partial || !image.ended || image.cropped || image.missing != 0 ||
+                                   image.uncertainRows.any() || image.grayscale);
     if (sstv && image.uncertainRows.any()) std::cerr << " uncertain=" << image.uncertainRows.count();
     if (replay.autoDeep) std::cerr << " repaired=" << image.repaired;
+    if (image.enhanced) std::cerr << " enhanced=" << image.enhanced << " grayscale=" << image.grayscale;
     if (!sstv) std::cerr << " cropped=" << image.cropped << " apt_stop=" << image.aptStop;
     std::cerr << '\n';
     writeRaster(image.raster);

@@ -41,6 +41,15 @@ Přehrávač končí posledním vzorkem souboru. Volba `--replay-eof` pro FT8, F
 
 SSTV AUTO DEEP používá stávající osmivteřinovou kruhovou historii mono PCM16 o 12 kHz (192 000 B) a pracovní úsek do 12 000 vzorků (24 000 B). Pokud rychlá cesta nezachytí VIS, vyhodnotí historii podle energie tónů hlavičky a parity. Oprava kopíruje jen potřebný úsek se sousedními vzorky pro fázový odhad. U publikovaného nejistého řádku nahrazuje jen bloky po osmi pixelech, které měly neplatnou složku a prošly opakovaným měřením. Průběžný výstup uvádí vedle VIS a rozměrů počty chybějících, nejistých a opravených řádků.
 
+Ve druhé etapě AUTO DEEP měří tónovou energii v několika částech každé obrazové složky. Při slabém výsledku demoduluje bloky centrovaným pásmovým I/Q filtrem s krátkým nebo delším integračním oknem podle koherence a energie. Okna zůstávají uvnitř barevného scanu. Robot 36 ověřuje oba oddělovací tóny před použitím sdílených barev. Robot a PD mohou použít ověřený jas s neutrální barvou. Hostitelská diagnostika uvádí doplněné řádky jako `enhanced` a řádky s neutrální náhradou barvy jako `grayscale`.
+
+Pro reprodukci nepravidelného obrazce Robot 36 při 0 dB s rušením a výpadky chrominance použijte následující příkazy z kořene repozitáře.
+
+```powershell
+py -3 dsp/ft8/generate_sstv_wav.py robot36-weak.wav --mode robot36 --rows 80 --snr 0 --offset 80 --seed 817 --chroma-loss --jammer 2500
+py -3 dsp/ft8/decode_wav.py robot36-weak.wav --mode sstv --replay-block 383 --depth auto-deep --output robot36-weak.ppm
+```
+
 Lokální reprodukce výpadku dvanácti synchronizačních impulsů na kartě Robot 72:
 
 ```powershell

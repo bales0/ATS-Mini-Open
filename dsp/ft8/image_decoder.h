@@ -50,7 +50,10 @@ unsigned sstvHeight(unsigned vis);
 constexpr unsigned SstvMaxWidth = 800;
 constexpr unsigned SstvQualityBlock = 8;
 using SstvBlockMask = std::bitset<SstvMaxWidth / SstvQualityBlock>;
-enum class SstvEvent { Started, StartedPartial, Row, UncertainRow, MissingRow, RepairedRow, RefinedRow, Finished, Interrupted };
+enum class SstvEvent {
+    Started, StartedPartial, Row, UncertainRow, MissingRow, RepairedRow, RefinedRow, EnhancedRow, GrayscaleRow,
+    Finished, Interrupted
+};
 constexpr int SstvNoMidFrame = -1;
 constexpr int SstvAutoMidFrame = -2;
 constexpr std::size_t SstvRepairSamples = 12000; // One line or paired rows at 12 kHz.

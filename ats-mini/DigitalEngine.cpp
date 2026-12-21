@@ -418,9 +418,10 @@ void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row
   }
   const auto publishRow = [&](unsigned row, ats::SstvEvent event, const uint8_t *rgb,
                               const ats::SstvBlockMask *blocks) {
-    const bool correction = event == ats::SstvEvent::RepairedRow || event == ats::SstvEvent::RefinedRow;
+    const bool enhancement = event == ats::SstvEvent::EnhancedRow || event == ats::SstvEvent::GrayscaleRow;
+    const bool correction = enhancement || event == ats::SstvEvent::RepairedRow || event == ats::SstvEvent::RefinedRow;
     if(row >= info.limit || (correction ? row >= info.rows : row != info.rows)) return;
-    if(correction && !sstvMissingRows.test(row) && !sstvUncertainRows.test(row)) return;
+    if(correction && !enhancement && !sstvMissingRows.test(row) && !sstvUncertainRows.test(row)) return;
     const unsigned width = sstv.image->width;
     auto *pixels = sstv.image->color.get() + row * width;
     if(event == ats::SstvEvent::MissingRow) {
@@ -439,13 +440,24 @@ void publishSstv(void *context, ats::SstvEvent event, unsigned vis, unsigned row
       }
     }
     if(correction) {
+      if(enhancement) {
+        if(sstvMissingRows.test(row)) {
+          sstvMissingRows.reset(row);
+          sstvUncertainRows.set(row);
+          --info.missing;
+          ++info.uncertain;
+        }
+        info.grayscale |= event == ats::SstvEvent::GrayscaleRow;
+        info.partial |= info.grayscale;
+        return;
+      }
       if(event == ats::SstvEvent::RefinedRow) return;
       if(sstvMissingRows.test(row)) --info.missing;
       if(sstvUncertainRows.test(row)) --info.uncertain;
       sstvMissingRows.reset(row);
       sstvUncertainRows.reset(row);
       ++info.repaired;
-      info.partial = sstv.startedPartial || info.missing || info.uncertain;
+      info.partial = sstv.startedPartial || info.missing || info.uncertain || info.grayscale;
     } else {
       if(event == ats::SstvEvent::UncertainRow) {
         sstvUncertainRows.set(row);

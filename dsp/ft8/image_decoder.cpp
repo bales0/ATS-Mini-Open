@@ -4,6 +4,7 @@
 #include <array>
 #include <bitset>
 #include <cmath>
+#include <complex>
 #include <cstdlib>
 #include <new>
 #include <optional>
@@ -381,6 +382,75 @@ const SstvFormat* findFormat(unsigned vis) {
     return nullptr;
 }
 
+// A centered analytic FIR leaves video time stamps unchanged. Demodulate in
+// baseband, retaining phase changes across a block rather than taking one
+// crossing or one phase difference per pixel.
+struct SstvCoherentVideo {
+    using Complex = std::complex<float>;
+    static constexpr int Radius = 15, Rate = 12000;
+    static constexpr float Center = 1900, Tau = 6.28318530718f;
+    std::array<Complex, 2 * Radius + 1> taps{};
+    const Complex unrotate = std::polar(1.f, -2 * Tau * Center / Rate);
+    struct Estimate { float hz = 0, power = 0, fastPower = 0; };
+    using Scan = std::array<Estimate, SstvMaxWidth / SstvQualityBlock>;
+    std::array<Scan, 4> scans{};
+
+    SstvCoherentVideo() {
+        constexpr float bandwidth = 760;
+        for (int d = -Radius; d <= Radius; ++d) {
+            const float sinc = d ? std::sin(Tau * bandwidth * d / Rate) / (.5f * Tau * d) : 2 * bandwidth / Rate;
+            const float taper = .54f + .46f * std::cos(.5f * Tau * d / Radius);
+            taps[d + Radius] = std::polar(1.f, Tau * Center * d / Rate) * (sinc * taper);
+        }
+    }
+
+    Complex filter(const std::int16_t* pcm) const {
+        Complex result{};
+        for (int d = -Radius; d <= Radius; ++d)
+            result += taps[d + Radius] * float(pcm[-d]);
+        return result;
+    }
+
+    Estimate estimate(const std::int16_t* pcm, int center, int first, int last,
+                      float offset, int half) const {
+        const int lo = std::max(first + Radius, center - half);
+        const int hi = std::min(last - Radius - 1, center + half);
+        if (hi - lo < 4) return {};
+        auto prior = filter(pcm + lo);
+        Complex phase{};
+        float weight = 0;
+        for (int i = lo + 2; i <= hi; i += 2) {
+            const auto next = filter(pcm + i);
+            const auto product = next * std::conj(prior);
+            phase += product;
+            weight += std::abs(product);
+            prior = next;
+        }
+        if (weight < 500 || std::abs(phase) < .76f * weight) return {};
+        const float hz = Center + std::arg(phase * unrotate) * (Rate / (2 * Tau));
+        if (hz < 1400 + offset || hz > 2400 + offset) return {};
+        const int begin = std::max(first, center - 16), end = std::min(last, center + 16);
+        return {hz, visEnergy(pcm + begin, end - begin, hz)};
+    }
+
+    bool scan(const std::int16_t* pcm, std::size_t count, Scan& out, unsigned width, const FmTrace& trace,
+              double origin, double start, double span, float offset, bool (*cancel)(void*), void* user) const {
+        const int first = std::max(0, int(std::ceil(start)));
+        const int last = std::min(int(count), int(std::floor(start + span)));
+        const unsigned blocks = width / SstvQualityBlock;
+        for (unsigned block = 0; block < blocks; ++block) {
+            if (cancel && block % 8 == 0 && cancel(user)) return false;
+            const int center = std::lround(start + (block + .5) * (span / blocks));
+            const auto sharp = estimate(pcm, center, first, last, offset, 6);
+            out[block] = sharp.power >= .67f ? sharp : estimate(pcm, center, first, last, offset, 14);
+            const auto pitch = trace.hz(origin + center / double(Rate));
+            const int begin = std::max(first, center - 16), end = std::min(last, center + 16);
+            if (pitch && end > begin) out[block].fastPower = visEnergy(pcm + begin, end - begin, pitch);
+        }
+        return true;
+    }
+};
+
 struct SstvRows {
     std::array<std::uint8_t, SstvMaxWidth * 3> current{}, previous{};
     std::array<std::uint8_t, SstvWidth> chroma{};
@@ -647,6 +717,7 @@ struct SstvStream::Impl {
     struct RepairWorkspace {
         std::array<Repair, 54> queue{};
         SstvRows corrected;
+        SstvCoherentVideo coherent;
     };
     std::unique_ptr<RepairWorkspace, decltype(&std::free)> repairWorkspace{nullptr, &std::free};
     bool repairEnabled() const { return bool(repairWorkspace); }
@@ -847,6 +918,146 @@ struct SstvStream::Impl {
         }
     }
 
+    bool improveVideo(const Repair& job, const std::int16_t* pcm, std::size_t count, double origin,
+                      bool (*cancel)(void*), void* user) {
+        const auto color = format->color;
+        const bool robot = color == ColorScan::Robot36;
+        const bool pd = color == ColorScan::Pd;
+        const bool pair = robot || pd;
+        const bool firstMissing = missingRows.test(job.row);
+        const bool secondMissing = pair && missingRows.test(job.row + 1);
+        if ((firstMissing || secondMissing) && !robot) return false;
+        auto& work = *repairWorkspace;
+        const auto width = format->width;
+        const double scale = job.period / format->line;
+        using Bands = std::array<double, 4>;
+        Bands starts{}, spans{};
+        if (robot) {
+            starts = {.003, .097, job.period / scale + .097, job.period / scale + .003};
+            spans = {.088, .044, .044, .088};
+        } else if (color == ColorScan::Robot72) {
+            starts = {.003, .147, .222, 0};
+            spans = {.138, .069, .069, 0};
+        } else if (pd) {
+            const auto s = format->separator, n = format->scan;
+            starts = {s, s + n, s + 2 * n, s + 3 * n};
+            spans.fill(n);
+        } else {
+            const double s = format->separator, n = format->scan;
+            const double green = format->scottie ? -format->sync - 2 * n - s : s;
+            starts = {format->scottie ? s : s + 2 * (s + n), green, green + n + s, 0};
+            spans.fill(n);
+        }
+        const auto sample = [&](float t) { return (job.edge - origin + t * scale) * 12000; };
+        const auto verifiedSync = [&](double line) {
+            const int center = std::lround(sample(line - format->sync * .55));
+            const int half = std::lround(format->sync * scale * 12000 * .33);
+            return center >= half && center + half <= int(count) &&
+                   visEnergy(pcm + center - half, 2 * half, 1200 + job.offset) > .48f;
+        };
+        const bool firstSync = !firstMissing || verifiedSync(0);
+        const bool secondSync = !secondMissing || verifiedSync(job.period / scale);
+        if (!firstSync && !secondSync) return false;
+        // Check a few disjoint interior windows first. Clean video retains the
+        // live raster at full resolution and avoids the expensive FIR.
+        unsigned weakChannels = 0;
+        bool lostChroma = false;
+        const unsigned channels = pair ? 4 : 3;
+        for (unsigned c = 0; c < channels; ++c) {
+            unsigned weak = 0, silent = 0;
+            for (float f : {.13f, .29f, .47f, .66f, .84f}) {
+                const int center = std::lround(sample(starts[c] + f * spans[c]));
+                if (center < 16 || center + 16 > int(count)) continue;
+                const auto pitch = trace.hz(origin + center / 12000.0);
+                const float score = pitch ? visEnergy(pcm + center - 16, 32, pitch) : 0;
+                weak += score < .57f;
+                silent += score < .10f;
+            }
+            weakChannels += weak >= 4;
+            lostChroma |= color != ColorScan::Rgb && (c == 1 || c == 2) && silent >= 4;
+        }
+        if (weakChannels < 2 && !lostChroma && !firstMissing && !secondMissing) return false;
+        if (robot) {
+            // Cadence identifies row positions, but only measured separators
+            // justify applying chroma to either row.
+            const auto separator = [&](double elapsed, float hz) {
+                const int center = std::lround(sample(elapsed + .09325));
+                if (center < 19 || center + 19 > int(count)) return false;
+                const auto* signal = pcm + center - 19;
+                const auto power = visEnergy(signal, 38, hz + job.offset);
+                return power > .35f && power > 1.8f * visEnergy(signal, 38, 3800 - hz + job.offset);
+            };
+            const bool pairedColor = separator(0, 1500) && separator(job.period / scale, 2300);
+            if (!pairedColor) spans[1] = spans[2] = 0;
+        }
+        const auto& gains = work.coherent.scans;
+        for (unsigned c = 0; c < channels; ++c) {
+            auto& target = work.coherent.scans[c];
+            if (!spans[c]) target.fill({});
+            else if (!work.coherent.scan(pcm, count, target, width, trace, origin, sample(starts[c]),
+                                         spans[c] * scale * 12000, job.offset, cancel, user)) return false;
+        }
+        SstvBlockMask first, second;
+        bool grayFirst = false, graySecond = false;
+        for (unsigned block = 0; block < width / SstvQualityBlock; ++block) {
+            const auto better = [&](unsigned c) {
+                const auto& e = gains[c][block];
+                return e.power >= .15f && (e.fastPower < .60f || e.power > e.fastPower + .10f);
+            };
+            const auto value = [&](unsigned c, unsigned x) {
+                if (better(c)) return double(byte((gains[c][block].hz - job.offset - 1500) * (255.0 / 800)));
+                const double t = starts[c] + (x + .5) * spans[c] / width;
+                return double(byte((trace.hz(job.edge + t * scale) - job.offset - 1500) * (255.0 / 800)));
+            };
+            const auto makeRow = [&](unsigned luma, bool missing, SstvBlockMask& mask, auto& rgb, bool& usedGray) {
+                const bool rgbMode = color == ColorScan::Rgb;
+                const bool weakColor = missing || (!rgbMode &&
+                    (gains[1][block].power < .62f || gains[2][block].power < .62f));
+                const auto& light = gains[luma][block];
+                if (missing) {
+                    if (light.power < .32f) return;
+                } else if (rgbMode) {
+                    if (!(better(0) || better(1) || better(2))) return;
+                    for (unsigned c = 0; c < 3; ++c)
+                        if (!better(c) && gains[c][block].fastPower < .40f) return;
+                } else if (!(better(luma) || (light.power > .30f && (weakColor || better(1) || better(2))))) {
+                    return;
+                }
+                mask.set(block);
+                usedGray |= weakColor;
+                for (unsigned x = block * SstvQualityBlock; x < (block + 1) * SstvQualityBlock; ++x) {
+                    auto* pixel = rgb.data() + 3 * x;
+                    if (rgbMode) {
+                        for (unsigned channel = 0; channel < 3; ++channel) pixel[channel] = byte(value(channel, x));
+                        continue;
+                    }
+                    const double lightValue = missing ? byte((light.hz - job.offset - 1500) * (255.0 / 800)) : value(luma, x);
+                    const double cr = weakColor ? 0 : value(1, x) - 128;
+                    const double cb = weakColor ? 0 : value(2, x) - 128;
+                    pixel[0] = byte(lightValue + 1.402 * cr);
+                    pixel[1] = byte(lightValue - .344136 * cb - .714136 * cr);
+                    pixel[2] = byte(lightValue + 1.772 * cb);
+                }
+            };
+            if (firstSync) makeRow(0, firstMissing, first, work.corrected.current, grayFirst);
+            if (pair && secondSync) makeRow(3, secondMissing, second, work.corrected.previous, graySecond);
+        }
+        if (cancel && cancel(user)) return false;
+        const auto commitMissing = [&](unsigned y, SstvBlockMask& mask) {
+            if (mask.count() < width / (2 * SstvQualityBlock)) mask.reset();
+            if (mask.none()) return;
+            missingRows.reset(y);
+            uncertainRows.set(y);
+        };
+        if (firstMissing) commitMissing(job.row, first);
+        if (secondMissing) commitMissing(job.row + 1, second);
+        const auto event = [](bool gray) { return gray ? SstvEvent::GrayscaleRow : SstvEvent::EnhancedRow; };
+        const SstvRowUpdate next{event(graySecond), work.corrected.previous.data(), &second};
+        if (first.any()) emit(event(grayFirst), job.row, work.corrected.current.data(), &first, second.any() ? &next : nullptr);
+        else if (second.any()) emit(next.event, job.row + 1, next.rgb, next.blocks);
+        return first.any() || second.any();
+    }
+
     void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
                    bool (*cancel)(void*), void* user) {
         if (!repairEnabled()) return;
@@ -866,18 +1077,25 @@ struct SstvStream::Impl {
         const auto attempt = [&] {
             if (job.row + count > published || !scratch || !read || (cancel && cancel(user))) return;
             const auto needsRepair = [&](unsigned y) { return missingRows.test(y) || uncertainRows.test(y); };
-            if (!needsRepair(job.row) && (count == 1 || !needsRepair(job.row + 1))) return;
             constexpr double rate = 12000;
             const double scale = job.period / format->line;
-            const double before = format->scottie ? format->sync + 2 * format->scan + format->separator : 0;
+            const double before = format->scottie ? format->sync + 2 * format->scan + format->separator :
+                                  robot ? format->sync : 0;
             const auto start = static_cast<std::int64_t>(std::floor((job.edge - before * scale) * rate)) - 12;
             const auto end = static_cast<std::int64_t>(std::ceil((job.edge + (robot ? job.period : 0) +
                                                        format->pixelsAfterSync() * scale) * rate)) + 12;
             if (start < 0 || end <= start || std::size_t(end - start) > capacity ||
                 !read(user, start, end - start, scratch)) return;
+            const auto enhance = [&] { return improveVideo(job, scratch, end - start, start / rate, cancel, user); };
+            const bool missing = missingRows.test(job.row) || (count == 2 && missingRows.test(job.row + 1));
+            if (!missing && enhance()) return;
+            if (!needsRepair(job.row) && (count == 1 || !needsRepair(job.row + 1))) return;
             const PhaseTrace audio(scratch, end - start, start / rate);
             if (robot && (robotParity(audio, job.edge, scale, job.offset) != 0 ||
-                          robotParity(audio, job.edge + job.period, scale, job.offset) != 1)) return;
+                          robotParity(audio, job.edge + job.period, scale, job.offset) != 1)) {
+                if (missing) enhance();
+                return;
+            }
             auto& corrected = repairWorkspace->corrected;
             if (!corrected.decode(audio, *format, job.row, job.edge, scale, job.offset, cancel, user)) return;
             if (robot && !corrected.decode(audio, *format, job.row + 1, job.edge + job.period,
@@ -909,6 +1127,7 @@ struct SstvStream::Impl {
                                     robot ? corrected.badCurrent : corrected.badPrevious, replaceSecond);
             if (first) emit(first->event, job.row, first->rgb, first->blocks, second ? &*second : nullptr);
             else if (second) emit(second->event, job.row + 1, second->rgb, second->blocks);
+            else if (missing) enhance();
         };
         attempt();
         if (!queued && finishing) endImage(true);
@@ -970,6 +1189,10 @@ struct SstvStream::Impl {
                     queueRepair(row - unsigned(second), edge - (second ? period : 0), period);
                 }
                 const bool usable = validVideo && (!robot || parity == int(row % 2));
+                if (robot && (!usable || (parity == 1 && !robotEven))) {
+                    const bool second = row % 2;
+                    queueRepair(row - unsigned(second), edge - (second ? period : 0), period);
+                }
                 if (usable && (!robot || parity == 0 || robotEven)) {
                     rows.decode(trace, *format, row, edge, scale, pitchOffset);
                     if (format->color == ColorScan::Pd) {
@@ -978,8 +1201,7 @@ struct SstvStream::Impl {
                     else if (parity == 1) {
                         publishRow(row - 1, rows.previous.data(), rows.invalidPrevious, rows.current.data(), rows.invalidCurrent);
                     }
-                    const bool pair = format->rowsPerSync() == 2 || (robot && parity == 1);
-                    if (rows.invalidCurrent > format->width / 16 || (pair && rows.invalidPrevious > format->width / 16)) {
+                    if (!robot || parity == 1) {
                         const bool second = robot && parity == 1;
                         queueRepair(row - unsigned(second), edge - (second ? period : 0), period,
                                     second ? rows.badPrevious : rows.badCurrent,

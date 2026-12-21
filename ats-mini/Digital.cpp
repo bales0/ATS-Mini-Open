@@ -595,6 +595,10 @@ void drawImage(const digital::Snapshot &data) {
       const char *depth = image.deepActive ? "AUTO DEEP" : settings.sstvRepair ? "NORMAL (PSRAM)" : "NORMAL";
       if(settings.sstvAfc) snprintf(line, sizeof(line), "%s  %+d Hz", depth, image.afcHz);
       else snprintf(line, sizeof(line), "%s", depth);
+      if(image.grayscale) {
+        const auto length = strlen(line);
+        snprintf(line + length, sizeof(line) - length, " %s", tr("Gray", "Seda"));
+      }
       drawText(line, InfoX, ImageY + 55, FONT_DEFAULT);
     }
     snprintf(line, sizeof(line), "%.0f dBFS  ADC %lu  DSP %lu", data.rmsDbfs,

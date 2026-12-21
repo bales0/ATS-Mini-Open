@@ -1,4 +1,4 @@
-"""Generate a deterministic Robot 72 test card for SSTV PCM replay."""
+"""Generate deterministic Robot 36 or Robot 72 test cards for SSTV PCM replay."""
 
 import argparse
 from array import array
@@ -11,20 +11,50 @@ import wave
 RATE = 12000
 
 
-def robot72_segments(rows, sync_loss_at, sync_loss_rows, bad_parity, mid_frame):
-    yield 150, 0
-    if not mid_frame:
-        yield from ((300, 1900), (10, 1200), (300, 1900), (30, 1200))
-        bits = [(12 >> bit) & 1 for bit in range(7)]
-        bits.append((sum(bits) + bad_parity) % 2)
-        yield from ((30, 1100 if bit else 1300) for bit in bits)
-        yield 30, 1200
+def vis_header(vis, bad_parity):
+    yield from ((300, 1900), (10, 1200), (300, 1900), (30, 1200))
+    bits = [(vis >> bit) & 1 for bit in range(7)]
+    bits.append((sum(bits) + bad_parity) % 2)
+    yield from ((30, 1100 if bit else 1300) for bit in bits)
+    yield 30, 1200
+
+
+def robot72_segments(rows, sync_loss_at, sync_loss_rows):
     for row in range(rows):
         yield 9, 0 if sync_loss_at <= row < sync_loss_at + sync_loss_rows else 1200
         yield 3, 1500
         yield from ((34.5, hz) for hz in (1500, 1750, 2050, 2300))
         yield from ((4.5, 1500), (1.5, 1900), (69, 1900), (4.5, 2300), (1.5, 1900), (69, 1900))
     yield 750, 0
+
+
+def robot36_segments(args):
+    for row in range(args.rows):
+        sync = 0 if args.sync_loss_at <= row < args.sync_loss_at + args.sync_loss_rows else 1200
+        yield 9, sync, .1, 0
+        yield 3, 1500, .1, 0
+        for column in range(16):
+            inside = (column - 7) ** 2 + (row // 5 - 6) ** 2 < 19
+            shade = 203 if inside else (column * 37 + row // 7 * 19) % 161 + 35
+            if (column + row // 9) % 11 == 0:
+                shade = 242
+            yield 5.5, 1500 + 800 * shade / 255, 1, args.jammer if row % 3 else 0
+        yield 4.5, 2300 if row % 2 else 1500, .1, 0
+        yield 1.5, 1900, .1, 0
+        yield 44, 0 if args.chroma_loss and row % 6 == 1 else 1900, 1, 0
+    yield 750, 0, 0, 0
+
+
+def segments(args):
+    robot36 = args.mode == "robot36"
+    header_noise = 0 if robot36 else 1
+    yield 150, 0, header_noise, 0
+    if not args.mid_frame:
+        yield from ((ms, hz, header_noise, 0) for ms, hz in vis_header(8 if robot36 else 12, args.bad_parity))
+    if robot36:
+        yield from robot36_segments(args)
+    else:
+        yield from ((ms, hz, 1, 0) for ms, hz in robot72_segments(args.rows, args.sync_loss_at, args.sync_loss_rows))
 
 
 def write_wave(output, args):
@@ -37,14 +67,15 @@ def write_wave(output, args):
     ideal_count = 0.0
     samples = array("h")
     output.setparams((1, 2, RATE, 0, "NONE", "not compressed"))
-    for ms, hz in robot72_segments(args.rows, args.sync_loss_at, args.sync_loss_rows,
-                                  args.bad_parity, args.mid_frame):
+    for ms, hz, noise_gain, jammer in segments(args):
         ideal_count += ms * RATE / 1000 * (1 + args.clock_ppm / 1e6)
         end = round(ideal_count)
         rotation = math.tau * (hz + args.offset) / RATE
         while count < end:
             tone = amplitude * math.sin(phase) if hz else 0
-            value = round(tone + rng.gauss(0, noise))
+            awgn = rng.gauss(0, noise * noise_gain) if noise_gain else 0
+            interference = jammer * math.sin(math.tau * 2820 * count / RATE)
+            value = round(tone + awgn + interference)
             samples.append(max(-32768, min(32767, value)))
             phase += rotation
             if phase >= math.tau or phase < 0:
@@ -63,6 +94,7 @@ def write_wave(output, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", help="new WAV file")
+    parser.add_argument("--mode", choices=("robot36", "robot72"), default="robot72")
     parser.add_argument("--rows", type=int, default=240, choices=range(1, 241), metavar="1..240")
     parser.add_argument("--seed", type=int, default=1713)
     parser.add_argument("--snr", type=float, default=40, help="active-tone SNR in dB")
@@ -72,6 +104,8 @@ def main():
     parser.add_argument("--sync-loss-rows", type=int, default=0)
     parser.add_argument("--bad-parity", action="store_true")
     parser.add_argument("--mid-frame", action="store_true", help="start with video, omitting VIS")
+    parser.add_argument("--chroma-loss", action="store_true", help="Robot 36: omit chroma in every sixth scan")
+    parser.add_argument("--jammer", type=int, default=0, help="Robot 36: peak level of intermittent 2820 Hz interference")
     args = parser.parse_args()
     if not all(math.isfinite(v) for v in (args.snr, args.offset, args.clock_ppm)):
         parser.error("SNR, offset and clock mismatch must be finite")
@@ -79,6 +113,8 @@ def main():
         parser.error("out of range SNR, audio offset or clock mismatch")
     if min(args.sync_loss_at, args.sync_loss_rows) < 0:
         parser.error("sync loss row indices must be non-negative")
+    if not 0 <= args.jammer <= 32767 or (args.mode != "robot36" and (args.chroma_loss or args.jammer)):
+        parser.error("use --chroma-loss and a jammer between 0 and 32767 with --mode robot36")
     with open(args.output, "xb") as file, wave.open(file, "wb") as output:
         write_wave(output, args)
 

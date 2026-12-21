@@ -191,6 +191,7 @@ struct ImageInfo {
   unsigned uncertain = 0;
   int afcHz = 0;
   bool deepActive = false;
+  bool grayscale = false;
 };
 
 struct ReceivedImage {

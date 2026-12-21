@@ -11,6 +11,7 @@ AUTO DEEP může u dodatečně přečtené zprávy zpřesnit audio frekvenci. Po
 AUTO DEEP může přečíst další zprávy FT8, FT4 a FT2 při frekvenčním driftu nebo nepřesném časování. Shodný text ze dvou různých frekvencí může být zobrazen samostatně.
 
 SSTV AUTO DEEP lépe rozpoznává slabou hlavičku a může obnovit chybějící řádky i poškozené části přijatých řádků. Panel rozlišuje chybějící, nejisté a opravené řádky a ukazuje frekvenční korekci.
+U slabého SSTV pomáhá AUTO DEEP zachovat obrysy. Pokud u Robot nebo PD nelze spolehlivě určit barvy, zobrazí přijatý jas v odstínech šedi.
 
 Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX ukazuje start APT a fázování, umožňuje obnovit dostupné chybějící řádky v AUTO DEEP a při stažení přerušeného faxu označuje částečný nebo oříznutý obraz.
 

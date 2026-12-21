@@ -98,7 +98,7 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 
 ## SSTV reception
 
-Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
+Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
 
 ## Wi-Fi
 
