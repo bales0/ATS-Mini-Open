@@ -8,6 +8,9 @@
 
 namespace ats::localfm {
 
+// Buffers must hold 254, 256 and StreamHeaders::maxUrl + 32 bytes respectively.
+bool pinPublicStreamUrl(std::string_view url, char *host, char *authority, char *pinned, size_t capacity);
+
 class EspStreamStop {
 public:
     void reset() { canceled_ = false; }
@@ -29,7 +32,7 @@ public:
                        Content, Playlist, HlsInit, HlsEncrypted, HlsFormat };
     enum class Read { Data, Waiting, End, Failed, Canceled };
 
-    explicit EspStream(EspStreamStop& cancel) : cancel_(cancel) {}
+    explicit EspStream(EspStreamStop& cancel, bool publicOnly = false) : cancel_(cancel), publicOnly_(publicOnly) {}
     ~EspStream();
     EspStream(const EspStream&) = delete;
     EspStream& operator=(const EspStream&) = delete;
@@ -60,6 +63,7 @@ private:
 
     struct HlsSession;
     EspStreamStop& cancel_;
+    const bool publicOnly_;
     HlsSession* hls_ = nullptr;
     esp_http_client_handle_t client_ = nullptr;
     StreamUrl url_{};

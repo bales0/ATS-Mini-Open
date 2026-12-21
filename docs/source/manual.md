@@ -102,6 +102,10 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 
 Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. Set **SSTV without VIS** to **AUTO** to start receiving a partial image after several consistent lines. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
 
+## Internet radio catalog
+
+Open the **Internet radio** screen and hold the encoder while turning it to browse the Radio Browser catalog. During playback, use a short press. Browse popular stations or enter a name, country code, genre or language. Choose **Play** or **Save preset**. The authenticated web page also offers playlist preview, import and export. After sound starts, refresh the web radio page to see the station logo or its download status.
+
 ## Wi-Fi
 
 There are a couple of modes (2.4GHz only):

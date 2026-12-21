@@ -65,6 +65,16 @@ HLS podporuje nešifrované playlisty AAC v ADTS nebo MPEG‑TS a čistě zvukov
 
 Obrazovka internetového rádia ukazuje místní čas přijímače a datový tok. U HLS, FLAC a Ogg se datový tok podle potřeby dopočítá po první sekundě dekódovaného zvuku. Názvy stanic zachovávají původní velké písmo, názvy skladeb běžnou velikost textu. Displej podporuje evropskou diakritiku z UTF‑8 i Windows‑1252, řečtinu a azbuku. Nepodporované znaky se na displeji zobrazí jako otazník. Uložené názvy a metadata zůstávají v Unicode.
 
+### Online katalog
+
+V obrazovce internetového rádia otevřete katalog přidržením a otočením enkodéru. Při přehrávání lze katalog otevřít krátkým stiskem. Nabízí populární stanice, hledání podle názvu, ISO kódu země, žánru a jazyka. V editoru vyberte znak otočením a vložte jej kliknutím. Volba **Hotovo** spustí hledání. Z výsledku lze stanici přehrát nebo uložit do stávajících předvoleb. Katalog vyžaduje Wi‑Fi a čas pro ověření TLS.
+
+Ve webu otevřete **Internetové rádio → Online katalog**. Stránka používá stejný výsledek jako přijímač. Import M3U/M3U8 a PLS má náhled před zápisem, stávající předvolby nepřepisuje a automaticky nepřehrává. Pole zdrojové URL umožní vyřešit relativní cesty. HLS manifest zadejte jako URL streamu. Export M3U je v UTF‑8. Historie katalogu drží až 20 položek do restartu.
+
+Logo katalogové stanice se načítá až po odeslání prvních audio vzorků. Stránka **Internetové rádio** ve webu po obnovení zobrazí logo nebo stav jeho stažení. Podporuje PNG a JPEG do 32 KiB na veřejných HTTPS adresách. Obrázky se při procházení katalogu nestahují. Vlastní LAN stream lze přidat ručně.
+
+Katalog a identifikátory stanic poskytuje [Radio Browser](https://api.radio-browser.info/). Po uživatelském spuštění katalogové stanice rádio nahlásí výběr poskytovateli. Nedostupnost tohoto hlášení přehrávání nezastaví.
+
 V **Settings → Local FM** přepnete pole krátkým podržením a otočením enkodéru. Samotné otočení mění vybranou hodnotu a kliknutí ji uloží. Pro CCIR i OIRT lze nastavit špičkový zdvih ±25, ±35 nebo ±45 kHz. Výchozí hodnota je ±25 kHz. Změna se použije při příštím spuštění Local FM.
 
 Na PC lze přehrát stažené MP3 nebo tělo HTTP odpovědi s ICY metadaty. Výstup je surové mono PCM16 little endian při 48 kHz. Volitelný poslední argument je hodnota hlavičky `icy-metaint`.

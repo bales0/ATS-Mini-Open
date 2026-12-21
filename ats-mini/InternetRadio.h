@@ -17,6 +17,8 @@ bool readStation(unsigned slot, Station& station);
 std::uint32_t stationMask();
 unsigned stationRevision();
 Save saveStation(unsigned slot, std::string_view name, std::string_view url);
+Save saveCatalogStation(const Station &station, const char *uuid);
+Save savePlaylistStation(const Station &station);
 Save deleteStation(unsigned slot);
 void start(unsigned slot, unsigned seconds);
 void stop();
@@ -28,6 +30,7 @@ unsigned peakBufferMs();
 unsigned reconnectAttempts();
 int httpStatus();
 void copyStationName(char* name, unsigned size);
+void copySelectedName(char* name, unsigned size);
 void copyStreamTitle(char* title, unsigned size);
 #ifdef ATS_LOCAL_FM_LAB
 std::uint32_t fixedPlaybackChannel();
@@ -37,6 +40,8 @@ std::uint32_t playbackChoice(unsigned index);
 std::uint32_t playbackChannel();
 void setPlaybackScreenVisible(bool visible);
 void startPlayback(unsigned slot);
+bool queueCatalogPlayback(const Station &station, const char *uuid);
+void cancelCatalogPlayback();
 struct LabAudioStatus {
   bool measured, muted;
   unsigned rssi, snr;

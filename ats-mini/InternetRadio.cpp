@@ -1,4 +1,5 @@
 #include "InternetRadio.h"
+#include "RadioCatalog.h"
 #include "DxConditions.h"
 
 #ifdef ATS_UNIVERSAL
@@ -51,6 +52,9 @@ struct Job {
 
 std::mutex stationMutex;
 StreamUrl activeUrl{};
+bool activePublicOnly = false;
+char activeLogoUuid[37]{};
+char activeSelectedName[65]{};
 PreEmphasis activeEmphasis = PreEmphasis::Us50;
 std::uint32_t activeTargetSamples;
 constexpr const char* oldStationKeys[] = {"station1", "station2", "station3"};
@@ -287,7 +291,7 @@ State playTone()
 
 State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
 {
-  EspStream source(canceled);
+  EspStream source(canceled, activePublicOnly);
   const auto error = source.open(url.data());
   if(error == EspStream::Error::Canceled) return State::Canceled;
   if(error == EspStream::Error::OutOfMemory) return State::NoMemory;
@@ -460,7 +464,10 @@ void stationKey(unsigned slot, char (&key)[12])
   snprintf(key, sizeof(key), "preset%u", slot);
 }
 
-bool readPreset(Preferences& settings, unsigned slot, Station& station)
+struct CatalogPreset { Station station; char uuid[37]; };
+
+bool readPreset(Preferences& settings, unsigned slot, Station& station, char *uuid = nullptr,
+                bool *publicOnly = nullptr)
 {
   station = {};
   if(slot >= stationCount) return false;
@@ -469,7 +476,14 @@ bool readPreset(Preferences& settings, unsigned slot, Station& station)
   if(settings.getType(key) == PT_BLOB)
   {
     // An empty blob-backed preset shadows the legacy URL after deletion.
-    if(settings.getBytes(key, &station, sizeof(station)) != sizeof(station)) return false;
+    if(settings.getBytesLength(key) == sizeof(CatalogPreset)) {
+      CatalogPreset record{};
+      if(settings.getBytes(key, &record, sizeof(record)) != sizeof(record) ||
+         (record.uuid[0] && strnlen(record.uuid, sizeof(record.uuid)) != 36)) return false;
+      station = record.station;
+      if(uuid) memcpy(uuid, record.uuid, sizeof(record.uuid));
+      if(publicOnly) *publicOnly = true;
+    } else if(settings.getBytes(key, &station, sizeof(station)) != sizeof(station)) return false;
   }
   else if(slot < std::size(oldStationKeys) && settings.isKey(oldStationKeys[slot]))
   {
@@ -480,7 +494,7 @@ bool readPreset(Preferences& settings, unsigned slot, Station& station)
          validStreamUrl(station.url);
 }
 
-Save writePreset(unsigned slot, const Station& station)
+Save writePreset(unsigned slot, const Station& station, const char *uuid = nullptr)
 {
   std::lock_guard<std::mutex> lock(stationMutex);
 #ifdef ATS_LOCAL_FM_LAB
@@ -491,16 +505,28 @@ Save writePreset(unsigned slot, const Station& station)
   Preferences settings;
   if(!settings.begin("internetRadio", false, STORAGE_PARTITION)) return Save::StorageError;
   Station previous;
+  char previousUuid[37]{};
+  bool previousPublic = false;
   if(slot == stationCount)
   {
+    if(uuid) for(unsigned i = 0; i < stationCount; ++i) {
+      char savedUuid[37]{};
+      if(readPreset(settings, i, previous, savedUuid) &&
+         ((*uuid && !strcmp(savedUuid, uuid)) || !strcmp(previous.url, station.url))) return Save::Ok;
+    }
     slot = 0;
     while(slot < stationCount && readPreset(settings, slot, previous)) ++slot;
     if(slot == stationCount) return Save::Full;
   }
-  else if(!readPreset(settings, slot, previous)) return Save::Invalid;
+  else if(!readPreset(settings, slot, previous, previousUuid, &previousPublic)) return Save::Invalid;
+  if(!uuid && previousPublic && station.url[0] && !strcmp(station.url, previous.url)) uuid = previousUuid;
   char key[12];
   stationKey(slot, key);
-  if(settings.putBytes(key, &station, sizeof(station)) != sizeof(station)) return Save::StorageError;
+  if(uuid) {
+    CatalogPreset record{station, {}};
+    strlcpy(record.uuid, uuid, sizeof(record.uuid));
+    if(settings.putBytes(key, &record, sizeof(record)) != sizeof(record)) return Save::StorageError;
+  } else if(settings.putBytes(key, &station, sizeof(station)) != sizeof(station)) return Save::StorageError;
   ++revision;
   return Save::Ok;
 }
@@ -544,8 +570,20 @@ Save deleteStation(unsigned slot)
   return slot < stationCount ? writePreset(slot, {}) : Save::Invalid;
 }
 
+Save saveCatalogStation(const Station &station, const char *uuid)
+{
+  return strlen(uuid) == 36 && validStreamUrl(station.url) && station.name[0] ?
+         writePreset(stationCount, station, uuid) : Save::Invalid;
+}
+
+Save savePlaylistStation(const Station &station)
+{
+  return validStreamUrl(station.url) && station.name[0] ? writePreset(stationCount, station, "") : Save::Invalid;
+}
+
 static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, bool tone,
-                         bool recover = false, bool automatic = false)
+                         bool recover = false, bool automatic = false, const Station *catalog = nullptr,
+                         const char *catalogUuid = nullptr)
 {
   std::lock_guard<std::mutex> lock(stationMutex);
   if(running.load()) return;
@@ -559,14 +597,25 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
   peakFrames = reconnects = 0;
   responseCode = 0;
   stationName.front() = streamTitle.front() = '\0';
-  if(slot >= stationCount) return;
+  if(!catalog && slot >= stationCount) return;
   activeUrl.front() = '\0';
+  activePublicOnly = false;
+  activeLogoUuid[0] = 0;
+  activeSelectedName[0] = 0;
+  radioCatalog::clearLogo();
+  char uuid[37]{};
+  Station station;
   if(!tone) {
     Preferences settings;
-    Station station;
-    if(!settings.begin("internetRadio", true, STORAGE_PARTITION) || !readPreset(settings, slot, station))
+    if(catalog) {
+      station = *catalog;
+      strlcpy(uuid, catalogUuid, sizeof(uuid));
+      activePublicOnly = true;
+    } else if(!settings.begin("internetRadio", true, STORAGE_PARTITION) ||
+              !readPreset(settings, slot, station, uuid, &activePublicOnly))
     { state = State::NoUrl; return; }
     std::copy_n(station.url, activeUrl.size(), activeUrl.begin());
+    strlcpy(activeSelectedName, station.name, sizeof(activeSelectedName));
     if(WiFi.status() != WL_CONNECTED) { state = State::NoWifi; return; }
   }
   if(digitalRunning()) { state = State::Busy; return; }
@@ -633,6 +682,12 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
   {
     state = State::NoMemory;
     running = false;
+  }
+  else if(*uuid) {
+    radioCatalog::reportPlay(station, uuid);
+#ifdef ATS_LOCAL_FM_LAB
+    strlcpy(activeLogoUuid, uuid, sizeof(activeLogoUuid));
+#endif
   }
 }
 
@@ -740,6 +795,31 @@ void startPlayback(unsigned slot)
 {
   const auto fixed = fixedPlaybackChannel();
   startSession(slot, 0, fixed ? fixed : rankedChannel(0, playbackOrder()), false, true, !fixed);
+}
+
+namespace {
+Station pendingCatalogStation;
+char pendingCatalogUuid[37]{};
+}
+
+bool queueCatalogPlayback(const Station &station, const char *uuid)
+{
+  if(strlen(uuid) != 36 || !validStreamUrl(station.url) || sleepOn()) return false;
+  {
+    const std::lock_guard<std::mutex> lock(stationMutex);
+    if(*pendingCatalogUuid || labRestoreFailed()) return false;
+    pendingCatalogStation = station;
+    strlcpy(pendingCatalogUuid, uuid, sizeof(pendingCatalogUuid));
+    if(busy()) stop();
+  }
+  return true;
+}
+
+void cancelCatalogPlayback()
+{
+  const std::lock_guard<std::mutex> lock(stationMutex);
+  pendingCatalogUuid[0] = 0;
+  stop();
 }
 std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
 std::uint32_t labChannel() { return labChannel(labUseOirt); }
@@ -880,6 +960,24 @@ static void checkLabChannel()
 
 void tickLab()
 {
+  if(*activeLogoUuid && labStarted && fmOutput.played() > 0) {
+    radioCatalog::requestPlayingLogo(activeLogoUuid);
+    activeLogoUuid[0] = 0;
+  }
+  Station station;
+  char uuid[37]{};
+  {
+    const std::lock_guard<std::mutex> lock(stationMutex);
+    if(*pendingCatalogUuid && !busy() && !ownsRadio()) {
+      station = pendingCatalogStation;
+      std::swap(uuid, pendingCatalogUuid);
+    }
+  }
+  if(*uuid) {
+    const auto fixed = fixedPlaybackChannel();
+    startSession(stationCount, 0, fixed ? fixed : rankedChannel(0, playbackOrder()), false, true, !fixed, &station, uuid);
+    if(busy() || ownsRadio()) currentCmd = CMD_STREAM_DIAG;
+  }
   if(ownsRadio() && !busy() && !restoreFailed)
   {
     holdReceiverPlaybackAudio(true);
@@ -1012,6 +1110,7 @@ static void copyMetadata(char* output, unsigned size, const char* value)
 
 void copyStationName(char* name, unsigned size) { copyMetadata(name, size, stationName.data()); }
 void copyStreamTitle(char* title, unsigned size) { copyMetadata(title, size, streamTitle.data()); }
+void copySelectedName(char* name, unsigned size) { copyMetadata(name, size, activeSelectedName); }
 
 const char* description(bool czech)
 {

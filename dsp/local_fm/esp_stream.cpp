@@ -9,6 +9,7 @@
 #include <esp_timer.h>
 #include <esp_tls_errors.h>
 #include <lwip/sockets.h>
+#include <lwip/netdb.h>
 #include <mbedtls/x509.h>
 #include <new>
 
@@ -22,6 +23,47 @@ constexpr unsigned maxHops = 5;
 constexpr std::size_t maxSegmentBytes = 8 * 1024 * 1024;
 using Content = StreamHeaders::Content;
 
+bool pinPublicUrl(std::string_view url, char *host, char *authority, char *pinned, size_t capacity) {
+    const auto scheme = url.find("://") + 3;
+    const auto end = url.find_first_of("/?#", scheme);
+    auto address = url.substr(scheme, end == url.npos ? url.size() - scheme : end - scheme);
+    const auto colon = address.find(':');
+    const auto name = address.substr(0, colon);
+    if (name.empty() || address.size() >= 256 || name.size() >= 254 ||
+        name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") != url.npos)
+        return false;
+    const auto port = colon == address.npos ? std::string_view{} : address.substr(colon);
+    if (!port.empty() && (port.size() < 2 || port.size() > 6 ||
+        port.substr(1).find_first_not_of("0123456789") != url.npos)) return false;
+    memcpy(host, name.data(), name.size());
+    host[name.size()] = 0;
+    memcpy(authority, address.data(), address.size());
+    authority[address.size()] = 0;
+    addrinfo hints{};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo *resolved = nullptr;
+    if (getaddrinfo(host, nullptr, &hints, &resolved) != 0) return false;
+    char ipv4[INET_ADDRSTRLEN]{};
+    for (auto *peer = resolved; peer; peer = peer->ai_next) {
+        const auto ip = reinterpret_cast<const sockaddr_in *>(peer->ai_addr)->sin_addr;
+        const auto value = ntohl(ip.s_addr);
+        const auto a = value >> 24, b = (value >> 16) & 255, c = (value >> 8) & 255;
+        if (a == 0 || a == 10 || a == 127 || a >= 224 || (a == 100 && b >= 64 && b < 128) ||
+            (a == 169 && b == 254) || (a == 172 && b >= 16 && b < 32) ||
+            (a == 192 && (b == 168 || (b == 0 && (c == 0 || c == 2)) || (b == 88 && c == 99))) ||
+            (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100))) ||
+            (a == 203 && b == 0 && c == 113)) continue;
+        if (inet_ntop(AF_INET, &ip, ipv4, sizeof(ipv4))) break;
+    }
+    freeaddrinfo(resolved);
+    if (!*ipv4) return false;
+    const auto path = end == url.npos ? std::string_view("/") : url.substr(end);
+    const int size = snprintf(pinned, capacity, "%.*s%s%.*s%.*s", int(scheme), url.data(), ipv4,
+                              int(port.size()), port.empty() ? "" : port.data(), int(path.size()), path.data());
+    return size > 0 && size_t(size) < capacity;
+}
+
 bool redirect(int status) {
     return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
 }
@@ -31,6 +73,10 @@ std::uint32_t boxWord(const std::uint8_t* bytes) {
 }
 
 } // namespace
+
+bool pinPublicStreamUrl(std::string_view url, char *host, char *authority, char *pinned, size_t capacity) {
+    return validStreamUrl(url) && pinPublicUrl(url, host, authority, pinned, capacity);
+}
 
 struct EspStream::HlsSession {
     StreamUrl playlistUrl{};
@@ -102,6 +148,12 @@ EspStream::Error EspStream::connect(bool secure, bool metadata) {
     status_ = 0;
     esp_http_client_config_t config{};
     config.url = url_.data();
+    char host[254], authority[256], pinned[StreamHeaders::maxUrl + 32];
+    if (publicOnly_) {
+        if (!pinPublicStreamUrl(url_.data(), host, authority, pinned, sizeof(pinned))) return Error::InvalidUrl;
+        config.url = pinned;
+        if (secure) config.common_name = host;
+    }
     config.user_agent = "ATS-Mini-Open";
     config.method = HTTP_METHOD_GET;
     config.timeout_ms = connectTimeoutMs;
@@ -113,7 +165,8 @@ EspStream::Error EspStream::connect(bool secure, bool metadata) {
     client_ = esp_http_client_init(&config);
     if (!client_) return Error::OutOfMemory;
 
-    if (esp_http_client_set_header(client_, "Accept-Encoding", "identity") != ESP_OK ||
+    if ((publicOnly_ && esp_http_client_set_header(client_, "Host", authority) != ESP_OK) ||
+        esp_http_client_set_header(client_, "Accept-Encoding", "identity") != ESP_OK ||
         (metadata && esp_http_client_set_header(client_, "Icy-MetaData", "1") != ESP_OK))
         return Error::OutOfMemory;
     failure_ = esp_http_client_open(client_, 0);
