@@ -28,6 +28,7 @@ public:
   bool done() const { return done_.load(); }
   std::uint32_t played() const { return played_.load(); }
   unsigned peakBufferMs() const { return peakBufferMs_.load(); }
+  unsigned bufferMs() const { return bufferMs_.load(); }
   bool backlightReady() const { return backlightReady_.load(); }
   // Read only once the output task has finished.
   Summary summary() const;
@@ -44,7 +45,7 @@ private:
   std::atomic<Result> result_{Result::Idle};
   std::atomic<bool> done_{true}, stop_{false}, finished_{false}, permitted_{false}, backlightReady_{true};
   std::atomic<std::uint32_t> played_{0};
-  std::atomic<unsigned> peakBufferMs_{0};
+  std::atomic<unsigned> peakBufferMs_{0}, bufferMs_{0};
   std::atomic<std::uint32_t> frequency_{0};
   unsigned deviation_ = 25000;
   std::size_t prefillBytes_ = 0;

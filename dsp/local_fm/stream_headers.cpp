@@ -53,6 +53,14 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
     if (equal(key, "Location")) return store(location, value);
     if (equal(key, "Content-Type")) return store(mime, trim(value.substr(0, value.find(';'))));
     if (equal(key, "Content-Encoding")) return equal(value, "identity");
+    if (equal(key, "Retry-After")) {
+        std::uint32_t seconds = 0;
+        const auto end = value.data() + value.size();
+        const auto result = std::from_chars(value.data(), end, seconds);
+        if (result.ec == std::errc{} && result.ptr == end) retryAfter = seconds;
+        else retryAfter = 0xffffffffu; // Leave dates and invalid delays to the operator.
+        return true;
+    }
     if (equal(key, "icy-name")) {
         copyRadioText(station.data(), station.size(), value);
     } else if (equal(key, "icy-metaint")) {

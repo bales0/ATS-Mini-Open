@@ -17,6 +17,10 @@ int main()
     const auto split = [](std::string_view text, unsigned limit) {
         return splitCatalogObjects(text, limit, [](std::string_view) { return true; });
     };
+    StreamHeaders response;
+    if (!response.add("Retry-After", " 12 ") || response.retryAfter != 12 ||
+        !response.add("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT") || response.retryAfter <= 30 ||
+        !response.add("Retry-After", "18446744073709551616") || response.retryAfter <= 30) return 1;
     if (!split("[{\"name\":\"Rádio } Ελληνικά\",\"meta\":{\"x\":[1]}},{}]", 2) ||
         !split("[]", 0) || split("[{},]", 2) || split("[{}", 2) || split("[{},{}]", 1) ||
         split("[{\"x\":[[[[1]]]]}]", 1) || split("[{\"url\":\"https://a\\u0000evil\"}]", 1) ||

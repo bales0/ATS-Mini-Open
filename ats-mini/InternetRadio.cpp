@@ -54,6 +54,7 @@ std::mutex stationMutex;
 StreamUrl activeUrl{};
 bool activePublicOnly = false;
 char activeLogoUuid[37]{};
+bool activeHistoryPending = false;
 char activeSelectedName[65]{};
 PreEmphasis activeEmphasis = PreEmphasis::Us50;
 std::uint32_t activeTargetSamples;
@@ -69,6 +70,8 @@ std::atomic<std::uint32_t> delivered{0};
 std::atomic<unsigned> kbps{0};
 std::atomic<unsigned> peakFrames{0};
 std::atomic<unsigned> reconnects{0};
+constexpr unsigned unknownBufferMs = 0xffffffffu;
+std::atomic<unsigned> minimumQueued{unknownBufferMs}, maxNetworkRead{0}, starvation{0}, dmaUnderruns{0};
 std::atomic<int> responseCode{0};
 #ifdef ATS_LOCAL_FM_LAB
 FmOutput fmOutput;
@@ -89,7 +92,8 @@ struct LabReceiver {
   int bfo;
   bool avcHold, squelch, forced, temporary;
 } previous;
-bool labRestoreNeeded, restoreFailed, modeChanged;
+bool labRestoreNeeded, modeChanged;
+std::atomic<bool> restoreFailed{false};
 LabTuning tuning{};
 SI4735_fixed::FmStatusReply lastTune{}, lastRsq{};
 std::uint32_t labReportFrequency;
@@ -204,8 +208,15 @@ uint16_t labReadFrequency(uint8_t mode)
 
 struct OutputSession {
   bool opened = false;
+  bool failureCounted = false;
   unsigned refills = 0;
-  ~OutputSession() { if(opened) fmOutput.release(); }
+  void countFailure() {
+    if(failureCounted || !fmOutput.done()) return;
+    failureCounted = true;
+    if(fmOutput.result() == FmOutput::Result::Starved) ++starvation;
+    if(fmOutput.result() == FmOutput::Result::Underrun) ++dmaUnderruns;
+  }
+  ~OutputSession() { if(opened) { countFailure(); fmOutput.release(); } }
 };
 
 State outputResult()
@@ -224,6 +235,7 @@ bool openOutput(OutputSession& output)
 {
   if(canceled.requested()) return false;
   output.opened = fmOutput.start(labFrequency, !labTone, deviationKhz * 1000);
+  output.failureCounted = false;
   labStarted = output.opened;
   return output.opened;
 }
@@ -231,6 +243,7 @@ bool openOutput(OutputSession& output)
 bool ensureOutput(OutputSession& output)
 {
   if(!fmOutput.done()) return true;
+  output.countFailure();
   if(!recoverPlayback || canceled.requested() || fmOutput.result() != FmOutput::Result::Starved) return false;
   if(fmOutput.played() >= 30 * PcmTransport::outputRate) output.refills = 0;
   if(output.refills >= 2) return false;
@@ -289,7 +302,7 @@ State playTone()
 }
 #endif
 
-State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
+State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned &retryAfter)
 {
   EspStream source(canceled, activePublicOnly);
   const auto error = source.open(url.data());
@@ -306,6 +319,7 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   if(error == EspStream::Error::Status)
   {
     responseCode = source.status();
+    retryAfter = source.headers().retryAfter;
     return State::HttpStatus;
   }
   if(error != EspStream::Error::None) return State::Network;
@@ -326,6 +340,10 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
   unsigned steps = 0;
   while(!canceled.requested())
   {
+#ifdef ATS_LOCAL_FM_LAB
+    if(output.opened && fmOutput.result() == FmOutput::Result::Playing)
+      minimumQueued = std::min(minimumQueued.load(), fmOutput.bufferMs());
+#endif
     if(WiFi.status() != WL_CONNECTED || esp_timer_get_time() >= deadline) return State::Network;
 #ifdef ATS_LOCAL_FM_LAB
     if(output.opened && !ensureOutput(output)) return outputResult();
@@ -353,13 +371,22 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples)
            source.content() != StreamHeaders::Content::FlacFrames &&
            source.content() != StreamHeaders::Content::Ts) request = 256;
 #endif
-        switch(source.read(job.bytes.data(), request, size))
+        const auto readStart = esp_timer_get_time();
+        const auto readResult = source.read(job.bytes.data(), request, size);
+        maxNetworkRead = std::max(maxNetworkRead.load(), unsigned((esp_timer_get_time() - readStart) / 1000));
+        switch(readResult)
         {
           case EspStream::Read::Waiting: vTaskDelay(1); continue;
           case EspStream::Read::End:
             if(!job.decoder.finish()) return State::Format;
             continue;
-          case EspStream::Read::Failed: return State::Network;
+          case EspStream::Read::Failed:
+            if(source.status() >= 400) {
+              responseCode = source.status();
+              retryAfter = source.headers().retryAfter;
+              return State::HttpStatus;
+            }
+            return State::Network;
           case EspStream::Read::Canceled: return State::Canceled;
           case EspStream::Read::Data: break;
         }
@@ -422,13 +449,15 @@ void worker(void*)
   if(auto* memory = heap_caps_malloc(sizeof(Job), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT))
   {
     auto* job = new(memory) Job(emphasis);
+    unsigned retryAfter = 0;
     for(unsigned attempt = 0; attempt < 4; ++attempt)
     {
       if(attempt)
       {
         reconnects = attempt;
         state = State::Reconnecting;
-        const auto resumeAt = esp_timer_get_time() + (500000LL << (attempt - 1));
+        const auto waitUs = std::max(500000LL << (attempt - 1), 1000000LL * retryAfter);
+        const auto resumeAt = esp_timer_get_time() + waitUs + esp_random() % 250000;
         while(!canceled.requested() && esp_timer_get_time() < resumeAt) vTaskDelay(pdMS_TO_TICKS(40));
         if(canceled.requested()) break;
         if(WiFi.status() != WL_CONNECTED) { result = State::Network; continue; }
@@ -439,8 +468,13 @@ void worker(void*)
         }
         state = State::Connecting;
       }
-      result = run(*job, url, targetSamples);
-      bool retry = result == State::Network || result == State::Tls;
+      retryAfter = 0;
+      responseCode = 0;
+      result = run(*job, url, targetSamples, retryAfter);
+      const auto code = responseCode.load();
+      if(code == 429 && !retryAfter) retryAfter = 5;
+      bool retry = result == State::Network || result == State::Tls ||
+                   (result == State::HttpStatus && (code == 429 || code >= 500) && retryAfter <= 30);
 #ifdef ATS_LOCAL_FM_LAB
       if(labFrequency)
         retry = recoverPlayback && (retry || result == State::LabDrop);
@@ -456,6 +490,7 @@ void worker(void*)
 #endif
     state = canceled.requested() ? State::Canceled : result;
   running = false;
+  radioCatalog::playbackEnded();
   vTaskDelete(nullptr);
 }
 
@@ -595,12 +630,15 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
 #endif
   delivered = kbps = 0;
   peakFrames = reconnects = 0;
+  minimumQueued = unknownBufferMs;
+  maxNetworkRead = starvation = dmaUnderruns = 0;
   responseCode = 0;
   stationName.front() = streamTitle.front() = '\0';
   if(!catalog && slot >= stationCount) return;
   activeUrl.front() = '\0';
   activePublicOnly = false;
   activeLogoUuid[0] = 0;
+  activeHistoryPending = false;
   activeSelectedName[0] = 0;
   radioCatalog::clearLogo();
   char uuid[37]{};
@@ -684,9 +722,9 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
     running = false;
   }
   else if(*uuid) {
-    radioCatalog::reportPlay(station, uuid);
 #ifdef ATS_LOCAL_FM_LAB
     strlcpy(activeLogoUuid, uuid, sizeof(activeLogoUuid));
+    activeHistoryPending = true;
 #endif
   }
 }
@@ -696,6 +734,7 @@ void start(unsigned slot, unsigned seconds) { startSession(slot, seconds, 0, fal
 void stop()
 {
   if(running.load()) {
+    radioCatalog::clearLogo();
 #ifdef ATS_LOCAL_FM_LAB
     if(radioOwned.load()) fmOutput.requestStop();
 #endif
@@ -720,6 +759,22 @@ unsigned peakBufferMs()
   return peakFrames.load() * 1000 / PcmTransport::outputRate;
 }
 unsigned reconnectAttempts() { return reconnects.load(); }
+unsigned bufferMs() {
+#ifdef ATS_LOCAL_FM_LAB
+  if(state.load() == State::LabPlaying && !canceled.requested() && !fmOutput.done()) return fmOutput.bufferMs();
+#endif
+  return 0;
+}
+unsigned minimumBufferMs() { const auto ms = minimumQueued.load(); return ms == unknownBufferMs ? 0 : ms; }
+unsigned maxReadMs() { return maxNetworkRead.load(); }
+unsigned starvationCount() { return starvation.load(); }
+unsigned dmaUnderrunCount() { return dmaUnderruns.load(); }
+bool requestStationLogo() {
+  std::lock_guard<std::mutex> lock(stationMutex);
+  if(!*activeLogoUuid || !bufferMs()) return false;
+  radioCatalog::requestPlayingLogo(activeLogoUuid);
+  return true;
+}
 int httpStatus() { return responseCode.load(); }
 
 #ifdef ATS_LOCAL_FM_LAB
@@ -960,14 +1015,18 @@ static void checkLabChannel()
 
 void tickLab()
 {
-  if(*activeLogoUuid && labStarted && fmOutput.played() > 0) {
-    radioCatalog::requestPlayingLogo(activeLogoUuid);
-    activeLogoUuid[0] = 0;
-  }
+  if(!busy() && !ownsRadio() && !digitalRunning()) radioCatalog::serviceHistory();
   Station station;
   char uuid[37]{};
   {
     const std::lock_guard<std::mutex> lock(stationMutex);
+    if(activeHistoryPending && bufferMs() && fmOutput.played()) {
+      Station heard;
+      strlcpy(heard.url, activeUrl.data(), sizeof(heard.url));
+      strlcpy(heard.name, activeSelectedName, sizeof(heard.name));
+      radioCatalog::reportPlay(heard, activeLogoUuid);
+      activeHistoryPending = false;
+    }
     if(*pendingCatalogUuid && !busy() && !ownsRadio()) {
       station = pendingCatalogStation;
       std::swap(uuid, pendingCatalogUuid);
@@ -1000,6 +1059,10 @@ void tickLab()
     if(!usesAdc1Audio()) rx.setVolume(volume);
     muteOn(MUTE_TEMP, true, true);
     restoreFailed = !restored;
+    if(restoreFailed) {
+      const std::lock_guard<std::mutex> lock(stationMutex);
+      pendingCatalogUuid[0] = 0;
+    }
 #ifdef ATS_LOCAL_FM_DIAG
     labTrace.restoreError = restoreFailed;
     sampleReceiver(restored ? "restored" : "restore_failed");

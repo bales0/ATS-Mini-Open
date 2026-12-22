@@ -10,6 +10,7 @@
 #include "RadioCatalog.h"
 #ifdef ATS_UNIVERSAL
 #include <station_playlist.h>
+#include <esp_heap_caps.h>
 #endif
 #ifdef ATS_ADC1_MOD
 #include "DigitalEngine.h"
@@ -1314,7 +1315,7 @@ void webInit()
   });
   server.on("/internet-radio/catalog", HTTP_GET, [catalogToken, escapeCatalog](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    const auto status = radioCatalog::status();
+    const auto status = radioCatalog::status(radioCatalog::Surface::Web);
     String page;
     page.reserve(7500);
     page = F("<!doctype html><meta charset=utf-8><title>Radio Browser</title>"
@@ -1328,22 +1329,30 @@ void webInit()
     hidden();
     page += F("<label>Filter <select name=filter><option value=0>Popular / Populární</option>"
               "<option value=1>Name / Název</option><option value=2>Country / Země (ISO)</option>"
-              "<option value=3>Genre / Žánr</option><option value=4>Language / Jazyk</option></select></label> "
+              "<option value=3>Genre / Žánr</option><option value=4>Language / Jazyk</option>"
+              "<option value=5>All stations / Všechny stanice</option><option value=6>Countries / Země</option>"
+              "<option value=7>Genres / Žánry</option><option value=8>Languages / Jazyky</option></select></label> "
               "<input name=value maxlength=64><button name=action value=search>Search / Hledat</button>"
               "<button name=action value=cancel>Cancel / Zrušit</button>"
               "<button name=action value=stop>Stop</button></form>");
-    if(status.state == radioCatalog::State::Ready) {
+    if(status.state == radioCatalog::State::Ready || status.count) {
       if(!status.count) page += F("<p>No results / Bez výsledků</p>");
       for(unsigned i = 0; i < status.count; ++i) {
         radioCatalog::Entry entry;
-        if(!radioCatalog::read(status.generation, i, entry)) break;
+        if(!radioCatalog::read(status.generation, i, entry, radioCatalog::Surface::Web)) break;
         page += F("<form method=post>");
         hidden();
         page += F("<input type=hidden name=row value='");
         page += status.generation; page += ':'; page += i; page += F("'><b>");
         escape(entry.station.name); page += F("</b> ");
+        if(radioCatalog::category(status.filter)) {
+          page += entry.stationCount;
+          page += F(" <button name=action value=open>Open / Otevřít</button></form>");
+          continue;
+        }
         escape(entry.country); page += ' '; escape(entry.codec);
         if(entry.bitrate) { page += ' '; page += entry.bitrate; page += F(" kbps"); }
+        else page += F(" · bitrate unknown / neznámý");
 #ifdef ATS_LOCAL_FM_LAB
         page += F(" <button name=action value=play>Play / Přehrát</button>");
 #endif
@@ -1354,14 +1363,20 @@ void webInit()
       if(status.offset) page += F("<button name=action value=prev>Previous / Předchozí</button>");
       if(status.more) page += F("<button name=action value=next>Next / Další</button>");
       page += F("</form>");
-    } else {
+    }
+    if(status.state != radioCatalog::State::Ready) {
       const char *description = status.state == radioCatalog::State::Loading ? "Loading / Načítám" :
         status.state == radioCatalog::State::Clock ? "Clock needed for TLS / Nastavte čas" :
         status.state == radioCatalog::State::Offline ? "Wi-Fi offline" :
         status.state == radioCatalog::State::Limited ? "Try again later / Zkuste později" :
+        status.state == radioCatalog::State::AudioBusy ? "Waiting for audio buffer / Čekám na rezervu zvuku" :
         status.state == radioCatalog::State::Memory ? "Low memory. Stop playback / Málo paměti. Zastavte přehrávání." :
         status.state == radioCatalog::State::Idle ? "" : "Catalog unavailable / Katalog nedostupný";
       page += F("<p>"); page += description; page += F("</p>");
+      if(status.state != radioCatalog::State::Loading && status.state != radioCatalog::State::Idle) {
+        page += F("<form method=post>"); hidden();
+        page += F("<button name=action value=retry>Retry / Zkusit znovu</button></form>");
+      }
     }
     page += F("<h2>Recent / Naposledy hrané</h2>");
     for(unsigned i = 0; i < radioCatalog::recentCount(); ++i) {
@@ -1394,7 +1409,15 @@ void webInit()
     const auto *action = request->getParam("action", true);
     if(!token || token->value() != catalogToken() || !action) return request->send(403);
     const auto &op = action->value();
-    if(op == "cancel") radioCatalog::cancel();
+    constexpr auto surface = radioCatalog::Surface::Web;
+    if(op == "cancel") radioCatalog::cancel(surface);
+    else if(op == "retry") {
+      if(!radioCatalog::refresh(surface)) return request->send(409);
+    }
+    else if(op == "logo") {
+      if(!internetRadio::requestStationLogo()) return request->send(409, "text/plain", "Start a catalog station first / Nejprve spusťte katalogovou stanici");
+      return request->redirect("/internet-radio");
+    }
     else if(op == "stop") {
 #ifdef ATS_LOCAL_FM_LAB
       internetRadio::cancelCatalogPlayback();
@@ -1418,25 +1441,32 @@ void webInit()
     }
 #endif
     else if(op == "prev" || op == "next") {
-      if(!radioCatalog::page(op == "next")) return request->send(409);
+      if(!radioCatalog::page(op == "next", surface)) return request->send(409);
     } else if(op == "search") {
       const auto *filter = request->getParam("filter", true);
       const auto *value = request->getParam("value", true);
-      if(!filter || !value || filter->value().length() != 1 || filter->value()[0] < '0' || filter->value()[0] > '4')
+      if(!filter || !value || filter->value().length() != 1 || filter->value()[0] < '0' || filter->value()[0] > '8')
         return request->send(400);
       auto text = value->value();
       text.trim();
       const auto kind = static_cast<radioCatalog::Filter>(filter->value()[0] - '0');
       if(kind == radioCatalog::Filter::Country) text.toUpperCase();
-      if(!radioCatalog::search(kind, {text.c_str(), text.length()}, 0)) return request->send(400);
-    } else if(op == "play" || op == "save") {
+      if(!radioCatalog::search(kind, {text.c_str(), text.length()}, 0, surface)) return request->send(400);
+    } else if(op == "play" || op == "save" || op == "open") {
       const auto *row = request->getParam("row", true);
       unsigned generation, index;
       char extra;
       radioCatalog::Entry entry;
       if(!row || sscanf(row->value().c_str(), "%u:%u%c", &generation, &index, &extra) != 2 ||
-         !radioCatalog::read(generation, index, entry)) return request->send(409);
-      if(op == "save") {
+         !radioCatalog::read(generation, index, entry, surface)) return request->send(409);
+      if(op == "open") {
+        if(*entry.uuid) return request->send(400);
+        const auto category = radioCatalog::status(surface);
+        if(category.generation != generation || !radioCatalog::category(category.filter)) return request->send(409);
+        const auto kind = category.filter == radioCatalog::Filter::Countries ? radioCatalog::Filter::Country :
+                          category.filter == radioCatalog::Filter::Tags ? radioCatalog::Filter::Tag : radioCatalog::Filter::Language;
+        if(!radioCatalog::search(kind, entry.station.url, 0, surface)) return request->send(409);
+      } else if(op == "save") {
         if(internetRadio::saveCatalogStation(entry.station, entry.uuid) != internetRadio::Save::Ok)
           return request->send(409, "text/plain", "Preset storage full or busy / Predvolby jsou plne nebo obsazene");
       }
@@ -1448,7 +1478,7 @@ void webInit()
     } else return request->send(400);
     request->redirect("/internet-radio/catalog");
   });
-  server.on("/internet-radio", HTTP_GET, [](AsyncWebServerRequest *request) {
+  server.on("/internet-radio", HTTP_GET, [catalogToken](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
     static const char title[] = "Internet radio / Internetové rádio";
     static const char body[] PROGMEM = R"HTML(
@@ -1469,16 +1499,27 @@ void webInit()
   <DT>Bitrate / Datový tok</DT><DD>{{bitrate}}</DD>
   <DT>Peak PCM buffer / Nejvyšší zaplnění PCM fronty</DT><DD>{{buffer}} ms</DD>
   <DT>Reconnect attempts / Pokusy o obnovení spojení</DT><DD>{{reconnects}}</DD>
+  <DT>PCM buffer current / minimum / Aktuální fronta a minimum</DT><DD>{{pcm_now}} / {{pcm_min}} ms</DD>
+  <DT>Longest stream read / Nejdelší čtení streamu</DT><DD>{{read_max}} ms</DD>
+  <DT>PCM starvation / DMA underruns / Výpadky PCM a DMA</DT><DD>{{pcm_drop}} / {{dma_drop}}</DD>
+  <DT>Wi-Fi RSSI</DT><DD>{{wifi_rssi}} dBm</DD>
+  <DT>Internal RAM free / boot minimum / largest block</DT><DD>{{dram}} B</DD>
+  <DT>PSRAM free / boot minimum / largest block</DT><DD>{{psram}} B</DD>
   <DT>Station name / Název stanice</DT><DD>{{station}}</DD>
   <DT>Stream title / Název pořadu či skladby</DT><DD>{{stream_title}}</DD>
 </DL>
 {{{logo}}}
+<FORM METHOD="POST" ACTION="/internet-radio/catalog"><INPUT TYPE="hidden" NAME="token" VALUE="{{logo_token}}"><BUTTON NAME="action" VALUE="logo">Load station logo / Načíst logo stanice</BUTTON></FORM>
 <P><A HREF="/internet-radio/catalog">Online catalog / Online katalog</A> · <A HREF="/internet-radio">Refresh status / Obnovit stav</A></P>
 )HTML";
     char station[97], streamTitle[129];
     internetRadio::copyStationName(station, sizeof(station));
     internetRadio::copyStreamTitle(streamTitle, sizeof(streamTitle));
     const auto bitrate = internetRadio::bitrate();
+    const auto heap = [](uint32_t caps) {
+      return String(heap_caps_get_free_size(caps)) + " / " + String(heap_caps_get_minimum_free_size(caps)) +
+             " / " + String(heap_caps_get_largest_free_block(caps));
+    };
     String statusEn = internetRadio::description();
     String statusCs = internetRadio::description(true);
     if(const auto httpStatus = internetRadio::httpStatus(); httpStatus > 0) {
@@ -1495,6 +1536,15 @@ void webInit()
         {"bitrate", bitrate ? String(bitrate) + " kbps" : String("—")},
         {"buffer", String(internetRadio::peakBufferMs())},
         {"reconnects", String(internetRadio::reconnectAttempts())},
+        {"pcm_now", String(internetRadio::bufferMs())},
+        {"pcm_min", String(internetRadio::minimumBufferMs())},
+        {"read_max", String(internetRadio::maxReadMs())},
+        {"pcm_drop", String(internetRadio::starvationCount())},
+        {"dma_drop", String(internetRadio::dmaUnderrunCount())},
+        {"wifi_rssi", String(WiFi.RSSI())},
+        {"dram", heap(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)},
+        {"psram", heap(MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT)},
+        {"logo_token", catalogToken()},
         {"station", *station ? station : "—"},
         {"stream_title", *streamTitle ? streamTitle : "—"}
       }, {

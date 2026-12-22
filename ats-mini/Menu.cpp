@@ -1546,15 +1546,16 @@ static uint8_t internetStation;
 enum class CatalogView { Closed, Filters, Edit, Results, Recent, Actions };
 static CatalogView catalogView;
 static radioCatalog::Filter catalogFilter;
-static unsigned catalogItem, catalogPage;
+static unsigned catalogItem, categoryOffset, categoryItem;
 static char catalogText[513]{};
 static unsigned catalogLength, catalogCharacter;
 static const char catalogAlphabet[] = "/ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-:/._?=&%+~ ";
-static unsigned catalogGeneration;
 static internetRadio::Save catalogSaved = internetRadio::Save::Invalid;
-static bool catalogCustom, catalogRecent;
-static unsigned catalogSelected, catalogAction;
-static radioCatalog::Entry catalogRecentEntry;
+static bool catalogCustom, catalogRecent, resumeCatalog;
+static unsigned catalogAction, catalogPageGeneration;
+static int catalogPageDirection;
+static radioCatalog::Filter parentCategory = radioCatalog::Filter::Popular;
+static radioCatalog::Entry catalogEntry;
 
 static void catalogQuery()
 {
@@ -1566,7 +1567,19 @@ static void catalogQuery()
   }
   catalogView = CatalogView::Results;
   catalogItem = 0;
-  radioCatalog::search(catalogFilter, catalogText, catalogPage * radioCatalog::pageSize);
+  radioCatalog::search(catalogFilter, catalogText, 0);
+}
+
+static void catalogPageReady(const radioCatalog::Status &status)
+{
+  if(status.state == radioCatalog::State::Loading) return;
+  if(catalogPageGeneration != status.generation && status.state == radioCatalog::State::Ready) {
+    if(catalogPageDirection > 0) catalogItem = 0;
+    else if(catalogPageDirection < 0) catalogItem = status.count ? status.count - 1 : 0;
+  }
+  catalogPageGeneration = status.generation;
+  catalogPageDirection = 0;
+  catalogItem = std::min(catalogItem, status.count);
 }
 
 static void rotateCatalog(int delta)
@@ -1577,16 +1590,32 @@ static void rotateCatalog(int delta)
     catalogCharacter = wrap_range(catalogCharacter, delta % int(sizeof(catalogAlphabet) - 1), 0, sizeof(catalogAlphabet) - 2);
   else {
     const auto status = radioCatalog::status();
-    const unsigned last = catalogView == CatalogView::Results ? status.count + 2 :
-                          catalogView == CatalogView::Recent ? radioCatalog::recentCount() : 7;
-    catalogItem = wrap_range(catalogItem, delta % int(last + 1), 0, last);
+    if(catalogView == CatalogView::Results) {
+      if(status.state == radioCatalog::State::Loading) return;
+      catalogPageReady(status);
+      const bool ready = status.state == radioCatalog::State::Ready;
+      const auto item = int(catalogItem) + delta;
+      if(ready && ((item < 0 && status.offset) || (item >= int(status.count) && status.more))) {
+        if(radioCatalog::page(delta > 0)) catalogPageDirection = delta > 0 ? 1 : -1;
+      } else catalogItem = std::clamp(item, 0, ready && status.count ? int(status.count - 1) : int(status.count));
+    } else {
+      const unsigned last = catalogView == CatalogView::Recent ? radioCatalog::recentCount() : 8;
+      catalogItem = wrap_range(catalogItem, delta % int(last + 1), 0, last);
+    }
   }
 }
 
 static void clickCatalog(bool back)
 {
   if(back) {
-    if(catalogView == CatalogView::Actions) { catalogView = catalogRecent ? CatalogView::Recent : CatalogView::Results; catalogItem = 0; }
+    if(catalogView == CatalogView::Actions) catalogView = catalogRecent ? CatalogView::Recent : CatalogView::Results;
+    else if(catalogView == CatalogView::Results && radioCatalog::category(parentCategory)) {
+      catalogFilter = parentCategory;
+      parentCategory = radioCatalog::Filter::Popular;
+      catalogText[0] = 0;
+      catalogItem = categoryItem;
+      radioCatalog::search(catalogFilter, "", categoryOffset);
+    }
     else if(catalogView == CatalogView::Results) { radioCatalog::cancel(); catalogView = CatalogView::Filters; catalogItem = 0; }
     else if(catalogView == CatalogView::Recent) { catalogView = CatalogView::Filters; catalogItem = 0; }
     else if(catalogView == CatalogView::Edit && catalogLength) catalogText[--catalogLength] = 0;
@@ -1597,12 +1626,15 @@ static void clickCatalog(bool back)
     if(catalogItem == 5) { catalogView = CatalogView::Closed; return; }
     if(catalogItem == 6) { catalogView = CatalogView::Recent; catalogItem = 0; return; }
     catalogCustom = catalogItem == 7;
-    catalogFilter = catalogCustom ? radioCatalog::Filter::Name : static_cast<radioCatalog::Filter>(catalogItem);
-    catalogPage = 0;
+    static constexpr radioCatalog::Filter filters[] = {radioCatalog::Filter::Popular, radioCatalog::Filter::Name,
+      radioCatalog::Filter::Countries, radioCatalog::Filter::Tags, radioCatalog::Filter::Languages,
+      radioCatalog::Filter::Popular, radioCatalog::Filter::Popular, radioCatalog::Filter::Name, radioCatalog::Filter::All};
+    catalogFilter = filters[catalogItem];
+    parentCategory = radioCatalog::Filter::Popular;
     catalogLength = catalogCharacter = 0;
     catalogText[0] = 0;
     catalogSaved = internetRadio::Save::Invalid;
-    if(!catalogCustom && catalogFilter == radioCatalog::Filter::Popular) catalogQuery();
+    if(!catalogCustom && catalogFilter != radioCatalog::Filter::Name) catalogQuery();
     else catalogView = CatalogView::Edit;
   } else if(catalogView == CatalogView::Edit) {
     if(!catalogCharacter) {
@@ -1616,18 +1648,25 @@ static void clickCatalog(bool back)
     }
   } else if(catalogView == CatalogView::Results) {
     const auto status = radioCatalog::status();
-    if(catalogItem < status.count) {
-      catalogGeneration = status.generation;
+    if(status.state == radioCatalog::State::Loading) return;
+    if(catalogItem < status.count && radioCatalog::read(status.generation, catalogItem, catalogEntry)) {
+      if(radioCatalog::category(status.filter)) {
+        parentCategory = status.filter;
+        categoryItem = catalogItem;
+        categoryOffset = status.offset;
+        catalogFilter = status.filter == radioCatalog::Filter::Countries ? radioCatalog::Filter::Country :
+                        status.filter == radioCatalog::Filter::Tags ? radioCatalog::Filter::Tag : radioCatalog::Filter::Language;
+        strlcpy(catalogText, catalogEntry.station.url, sizeof(catalogText));
+        catalogQuery();
+        return;
+      }
       catalogRecent = false;
-      catalogPage = status.offset / radioCatalog::pageSize;
       catalogSaved = internetRadio::Save::Invalid;
       catalogView = CatalogView::Actions;
-    } else if(catalogItem == status.count) catalogQuery();
-    else if(catalogItem == status.count + 1 && radioCatalog::page(false)) catalogItem = 0;
-    else if(catalogItem == status.count + 2 && radioCatalog::page(true)) catalogItem = 0;
+    } else if(catalogItem == status.count) radioCatalog::refresh();
   } else if(catalogView == CatalogView::Recent) {
     if(catalogItem == radioCatalog::recentCount()) { radioCatalog::clearRecent(); catalogItem = 0; }
-    else if(radioCatalog::readRecent(catalogItem, catalogRecentEntry)) {
+    else if(radioCatalog::readRecent(catalogItem, catalogEntry)) {
       catalogRecent = true;
       catalogSaved = internetRadio::Save::Invalid;
       catalogAction = 0;
@@ -1740,10 +1779,12 @@ bool rotateInternetRadioHeld(int16_t enc)
   if(currentCmd == CMD_STREAM_DIAG)
   {
     if(catalogView == CatalogView::Edit) { if(catalogLength) catalogQuery(); return true; }
+    if(internetRadio::busy()) { doVolume(enc); return true; }
     if(catalogView != CatalogView::Closed) { rotateCatalog(enc); return true; }
     if(!internetRadio::busy() && !internetRadio::ownsRadio()) {
-      catalogView = CatalogView::Filters;
-      catalogItem = 0;
+      if(resumeCatalog) catalogView = catalogRecent ? CatalogView::Recent : CatalogView::Results;
+      else { catalogView = CatalogView::Filters; catalogItem = 0; }
+      resumeCatalog = false;
       return true;
     }
     doVolume(enc);
@@ -2004,19 +2045,18 @@ bool clickHandler(uint16_t cmd, bool shortPress)
     case CMD_STREAM_DIAG:
 #ifdef ATS_LOCAL_FM_LAB
       if(catalogView == CatalogView::Actions && !shortPress) {
-        radioCatalog::Entry entry;
-        if(catalogRecent || radioCatalog::read(catalogGeneration, catalogSelected, entry)) {
-          if(catalogRecent) entry = catalogRecentEntry;
-          if(catalogAction) catalogSaved = internetRadio::saveCatalogStation(entry.station, entry.uuid);
-          else if(internetRadio::queueCatalogPlayback(entry.station, entry.uuid)) catalogView = CatalogView::Closed;
-          else catalogSaved = internetRadio::Save::Busy;
-        }
+        if(catalogAction) catalogSaved = internetRadio::saveCatalogStation(catalogEntry.station, catalogEntry.uuid);
+        else if(internetRadio::queueCatalogPlayback(catalogEntry.station, catalogEntry.uuid)) {
+          resumeCatalog = true;
+          catalogView = CatalogView::Closed;
+        } else catalogSaved = internetRadio::Save::Busy;
       } else if(catalogView != CatalogView::Closed) {
-        if(catalogView == CatalogView::Results) { catalogSelected = catalogItem; catalogAction = 0; }
+        if(catalogView == CatalogView::Results) catalogAction = 0;
         clickCatalog(shortPress);
       } else if(shortPress && internetRadio::busy()) {
-        catalogView = CatalogView::Filters;
-        catalogItem = 0;
+        if(resumeCatalog) catalogView = catalogRecent ? CatalogView::Recent : CatalogView::Results;
+        else { catalogView = CatalogView::Filters; catalogItem = 0; }
+        resumeCatalog = false;
       } else if(internetRadio::labRestoreFailed()) internetRadio::retryLabRestore();
       else if(internetRadio::busy() || internetRadio::ownsRadio()) internetRadio::stop();
       else if(shortPress) currentCmd = CMD_MENU;
@@ -2258,10 +2298,10 @@ static void drawCatalog(bool czech)
   spr.setClipRect(12, 39, 296, 108);
   if(catalogView == CatalogView::Filters) {
     const char *names[] = {czech ? "Popularni" : "Popular", czech ? "Nazev" : "Name",
-                            czech ? "Zeme (ISO kod)" : "Country (ISO code)",
+                            czech ? "Země" : "Countries",
                             czech ? "Zanr" : "Genre", czech ? "Jazyk" : "Language",
                             czech ? "Predvolby" : "Presets", czech ? "Naposledy hrane" : "Recently played",
-                            czech ? "Vlastni URL" : "Custom URL"};
+                            czech ? "Vlastni URL" : "Custom URL", czech ? "Všechny stanice" : "All stations"};
     const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
     for(unsigned i = start; i < start + 5; ++i) draw(names[i], 40 + (i - start) * 18, FONT_SMALL, catalogItem == i);
   } else if(catalogView == CatalogView::Edit) {
@@ -2275,19 +2315,21 @@ static void drawCatalog(bool czech)
     if(catalogCustom && catalogSaved != internetRadio::Save::Invalid)
       draw(czech ? "Predvolby plne nebo obsazene" : "Presets full or busy", 108, FONT_DEFAULT);
   } else if(catalogView == CatalogView::Actions) {
-    radioCatalog::Entry entry;
-    if(catalogRecent || radioCatalog::read(catalogGeneration, catalogSelected, entry)) {
-      if(catalogRecent) entry = catalogRecentEntry;
+    auto entry = catalogEntry;
+    {
       radioFont::compose(entry.station.name);
       draw(entry.station.name, 42, FONT_SMALL);
       draw(czech ? "Prehrat" : "Play", 66, FONT_SMALL, catalogAction == 0);
       draw(czech ? "Ulozit do predvoleb" : "Save preset", 85, FONT_SMALL, catalogAction == 1);
-      if(catalogSaved == internetRadio::Save::Ok) draw(czech ? "Ulozeno" : "Saved", 111, FONT_DEFAULT);
+      if(entry.bitrate) snprintf(text, sizeof(text), "%s / %u kbps", *entry.codec ? entry.codec : "?", entry.bitrate);
+      else snprintf(text, sizeof(text), "%s / %s", *entry.codec ? entry.codec : "?", czech ? "neznamy tok" : "unknown bitrate");
+      draw(text, 105, FONT_DEFAULT);
+      if(catalogSaved == internetRadio::Save::Ok) draw(czech ? "Ulozeno" : "Saved", 124, FONT_DEFAULT);
       else if(catalogSaved == internetRadio::Save::Busy)
-        draw(czech ? "Nejdriv zastavte prehravani" : "Stop playback first", 111, FONT_DEFAULT);
+        draw(czech ? "Nejdriv zastavte prehravani" : "Stop playback first", 124, FONT_DEFAULT);
       else if(catalogSaved != internetRadio::Save::Invalid)
-        draw(czech ? "Predvolbu nelze ulozit" : "Could not save preset", 111, FONT_DEFAULT);
-    } else draw(czech ? "Stranka se zmenila" : "Page changed", 45, FONT_SMALL);
+        draw(czech ? "Predvolbu nelze ulozit" : "Could not save preset", 124, FONT_DEFAULT);
+    }
   } else if(catalogView == CatalogView::Recent) {
     const auto count = radioCatalog::recentCount();
     const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
@@ -2300,7 +2342,9 @@ static void drawCatalog(bool czech)
                                  catalogItem == i);
     }
   } else {
+    catalogPageReady(status);
     const char *state = status.state == radioCatalog::State::Loading ? (czech ? "Nacitam..." : "Loading...") :
+                        status.state == radioCatalog::State::AudioBusy ? (czech ? "Cekam na rezervu zvuku" : "Waiting for audio buffer") :
                         status.state == radioCatalog::State::Offline ? "Wi-Fi offline" :
                         status.state == radioCatalog::State::Clock ? (czech ? "Cekam na cas pro TLS" : "Set clock for TLS") :
                         status.state == radioCatalog::State::Memory ? (czech ? "Malo pameti. Zastavte prehravani." : "Low memory. Stop playback.") :
@@ -2309,18 +2353,19 @@ static void drawCatalog(bool czech)
                         (czech ? "Katalog nedostupny" : "Catalog unavailable");
     if(*state) draw(state, 40, FONT_DEFAULT);
     const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
-    for(unsigned item = start; item < start + 5 && item <= status.count + 2; ++item) {
+    const unsigned rows = status.count + (status.state != radioCatalog::State::Loading &&
+                                          (status.state != radioCatalog::State::Ready || !status.count));
+    for(unsigned item = start; item < start + 5 && item < rows; ++item) {
       const int y = (*state ? 58 : 40) + (item - start) * 17;
       radioCatalog::Entry entry;
       if(radioCatalog::read(status.generation, item, entry)) {
         radioFont::compose(entry.station.name);
-        draw(entry.station.name, y, FONT_SMALL, catalogItem == item);
+        if(radioCatalog::category(status.filter) && entry.stationCount) {
+          snprintf(text, sizeof(text), "%s (%u)", entry.station.name, entry.stationCount);
+          draw(text, y, FONT_SMALL, catalogItem == item);
+        } else draw(entry.station.name, y, FONT_SMALL, catalogItem == item);
       } else if(item >= status.count) {
-        const unsigned action = item - status.count;
-        const char *label = action == 0 ? (czech ? "Obnovit" : "Refresh") :
-                            action == 1 ? (czech ? "Predchozi strana" : "Previous page") :
-                            (czech ? "Dalsi strana" : "Next page");
-        draw(label, y, FONT_DEFAULT, catalogItem == item);
+        draw(czech ? "Zkusit znovu" : "Retry", y, FONT_DEFAULT, catalogItem == item);
       }
     }
   }

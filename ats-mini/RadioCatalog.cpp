@@ -2,7 +2,10 @@
 
 #ifdef ATS_UNIVERSAL
 #include "Common.h"
+#include "Storage.h"
 #include "Utils.h"
+#include <Preferences.h>
+#include <climits>
 #include <radio_text.h>
 #include <stream_headers.h>
 #include <catalog_json.h>
@@ -22,22 +25,30 @@ namespace {
 constexpr char pool[] = "all.api.radio-browser.info";
 constexpr unsigned responseLimit = 32768;
 std::mutex mutex;
-Status current;
-std::atomic<unsigned> generation{0};
-Entry *entries = nullptr;
 Entry *history = nullptr;
 unsigned historyCount = 0;
+struct SavedHistoryEntry { internetRadio::Station station; char uuid[37]; };
+constexpr char historyKey[] = "history1";
+bool historyLoaded = false, historyDirty = false;
+unsigned long historyDue = 0;
 struct Request {
   Filter filter;
   unsigned offset, generation;
   char value[65]{};
 };
-Request pending{};
-Request recent{};
+struct BrowseContext {
+  Status current;
+  std::atomic<unsigned> generation{0};
+  Entry *entries = nullptr;
+  Request pending{}, recent{}, shown{};
+};
+BrowseContext contexts[2];
+BrowseContext &browse(Surface surface) { return contexts[static_cast<unsigned>(surface)]; }
 bool workerActive = false;
-char clickUuid[37]{};
+char clickQueue[8][37]{};
+unsigned clickCount = 0;
 char logoUuid[37]{};
-unsigned logoGeneration = 0;
+std::atomic<unsigned> logoGeneration{0};
 Logo logo;
 LogoState logoState = LogoState::Idle;
 char preferred[64]{};
@@ -54,6 +65,14 @@ bool validUuid(const char *id)
     } else if(!isxdigit(static_cast<unsigned char>(id[i]))) return false;
   }
   return true;
+}
+
+bool allocateHistory()
+{
+  if(history) return true;
+  history = static_cast<Entry *>(heap_caps_malloc(pageSize * sizeof(Entry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if(history) for(unsigned i = 0; i < pageSize; ++i) new (history + i) Entry;
+  return history;
 }
 
 bool trustedHost(const char *name)
@@ -86,10 +105,27 @@ esp_err_t header(esp_http_client_event_t *event)
   return ESP_OK;
 }
 
-int download(const char *host, const char *path, unsigned id, char *body,
-             unsigned limit = responseLimit, unsigned *length = nullptr,
-             ats::localfm::StreamUrl *location = nullptr)
+bool audioWindow(bool starting)
 {
+  constexpr auto caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  if(heap_caps_get_largest_free_block(caps) < 24576 || heap_caps_get_free_size(caps) < 40000) return false;
+  return !internetRadio::busy() || internetRadio::bufferMs() >= (starting ? 1200u : 550u);
+}
+
+int download(const char *host, const char *path, const std::atomic<unsigned> *epoch, unsigned id, char *body,
+             unsigned limit = responseLimit, unsigned *length = nullptr,
+             ats::localfm::StreamUrl *location = nullptr, bool idleOnly = false)
+{
+  const auto current = [&] {
+    return (!epoch || id == epoch->load()) && (!idleOnly || !internetRadio::busy()) &&
+           (epoch != &logoGeneration || internetRadio::bufferMs() != 0);
+  };
+  const auto waitStart = millis();
+  while(current() && WiFi.status() == WL_CONNECTED && !audioWindow(true)) {
+    if(!internetRadio::busy() || millis() - waitStart >= 12000) return -1;
+    vTaskDelay(pdMS_TO_TICKS(50));
+  }
+  if(!current() || WiFi.status() != WL_CONNECTED) return 0;
   char url[ats::localfm::StreamHeaders::maxUrl + 32], tlsName[254], authority[256];
   if(host) {
     if(snprintf(url, sizeof(url), "https://%s%s", host, path) >= int(sizeof(url))) return 0;
@@ -113,18 +149,18 @@ int download(const char *host, const char *path, unsigned id, char *body,
     return 0;
   }
   int result = 0;
-  if(esp_http_client_open(client, 0) == ESP_OK && (!id || id == generation)) {
+  if(current() && audioWindow(false) && esp_http_client_open(client, 0) == ESP_OK && current()) {
     const auto declared = esp_http_client_fetch_headers(client);
     const int code = esp_http_client_get_status_code(client);
     if(code == 200 && declared <= limit) {
       unsigned used = 0;
-      while(used < limit && (!id || id == generation) && millis() - started < 9000 &&
+      while(used < limit && current() && audioWindow(false) && millis() - started < 9000 &&
             !esp_http_client_is_complete_data_received(client)) {
         const auto n = esp_http_client_read(client, body + used, std::min(1024u, limit - used));
         if(n <= 0 || (!length && memchr(body + used, 0, n))) break;
         used += n;
       }
-      if(used && (!id || id == generation) && esp_http_client_is_complete_data_received(client)) {
+      if(used && current() && esp_http_client_is_complete_data_received(client)) {
         body[used] = 0;
         if(length) *length = used;
         result = 200;
@@ -139,7 +175,7 @@ int download(const char *host, const char *path, unsigned id, char *body,
     }
   }
   esp_http_client_cleanup(client);
-  return result;
+  return !result && current() && !audioWindow(false) ? -1 : result;
 }
 
 const char *stringField(const cJSON *item, const char *name)
@@ -187,8 +223,30 @@ void addStation(Entry *result, unsigned &count, const cJSON *item)
   entry.hls = cJSON_IsNumber(hls) && hls->valueint == 1;
 }
 
+void addCategory(Entry *result, unsigned &count, const cJSON *item, Filter filter)
+{
+  const char *name = stringField(item, "name");
+  const bool country = filter == Filter::Countries;
+  const char *key = country ? stringField(item, "iso_3166_1") : name;
+  if(!*name || !*key || strlen(key) > 64 ||
+     (country && (strlen(key) != 2 || strspn(key, "ABCDEFGHIJKLMNOPQRSTUVWXYZ") != 2))) return;
+  auto &entry = result[count++];
+  strlcpy(entry.station.url, key, sizeof(entry.station.url));
+  ats::localfm::copyRadioText(entry.station.name, sizeof(entry.station.name), name);
+  const auto *total = cJSON_GetObjectItemCaseSensitive(item, "stationcount");
+  entry.stationCount = cJSON_IsNumber(total) && total->valueint > 0 ? total->valueint :
+                       strtoul(stringField(item, "stationcount"), nullptr, 10);
+  if(country) strlcpy(entry.country, key, sizeof(entry.country));
+}
+
 void query(const Request &request, char *path, size_t capacity)
 {
+  if(category(request.filter)) {
+    static constexpr const char *endpoints[] = {"countries", "tags", "languages"};
+    const auto index = static_cast<unsigned>(request.filter) - static_cast<unsigned>(Filter::Countries);
+    snprintf(path, capacity, "/json/%s?hidebroken=true&limit=%u&offset=%u&order=name", endpoints[index], pageSize, request.offset);
+    return;
+  }
   char encoded[193];
   unsigned length = 0;
   static constexpr char hex[] = "0123456789ABCDEF";
@@ -202,21 +260,24 @@ void query(const Request &request, char *path, size_t capacity)
     }
   }
   encoded[length] = 0;
-  static constexpr const char *keys[] = {"", "name", "countrycode", "tag", "language"};
+  static constexpr const char *keys[] = {"", "name", "countrycode", "tag", "language", ""};
   const auto *key = keys[static_cast<unsigned>(request.filter)];
-  snprintf(path, capacity, "/json/stations/search?hidebroken=true&limit=%u&offset=%u&order=clickcount&reverse=true%s%s%s%s",
-           pageSize, request.offset, *key ? "&" : "", key, *key ? "=" : "", encoded);
+  snprintf(path, capacity, "/json/stations/search?hidebroken=true&limit=%u&offset=%u&order=%s%s%s%s%s%s",
+           pageSize, request.offset, request.filter == Filter::Popular ? "clickcount&reverse=true" : "name",
+           *key ? "&" : "", key, *key ? "=" : "", encoded,
+           request.filter == Filter::Tag ? "&tagExact=true" : request.filter == Filter::Language ? "&languageExact=true" : "");
 }
 
-State fetch(const Request &request, char *body, Entry *result, unsigned &count, bool &more)
+State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *body, Entry *result, unsigned &count, bool &more)
 {
   if(WiFi.status() != WL_CONNECTED) return State::Offline;
   if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) return State::Clock;
-  if(internetRadio::busy() && heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24576)
-    return State::Memory;
   if(retryAt && static_cast<int32_t>(retryAt - millis()) > 0) return State::Limited;
-  if(!serverCount && download(pool, "/json/servers", request.generation, body) == 200) {
-    if(!parseList(body, 64, [](const cJSON *item) {
+  if(!serverCount) {
+    const auto discovery = download(pool, "/json/servers", &epoch, request.generation, body);
+    if(discovery < 0) return State::AudioBusy;
+    if(discovery == 429) return State::Limited;
+    if(discovery == 200 && !parseList(body, 64, [](const cJSON *item) {
       const auto *name = stringField(item, "name");
       if(serverCount < 5 && trustedHost(name)) strlcpy(servers[serverCount++], name, sizeof(servers[0]));
     })) serverCount = 0;
@@ -224,25 +285,33 @@ State fetch(const Request &request, char *body, Entry *result, unsigned &count, 
   char path[340];
   query(request, path, sizeof(path));
   const char *hosts[] = {*preferred ? preferred : serverCount ? servers[esp_random() % serverCount] : pool,
-                         serverCount > 1 ? servers[esp_random() % serverCount] : "de1.api.radio-browser.info",
-                         "fi1.api.radio-browser.info"};
+                         "de1.api.radio-browser.info", "fi1.api.radio-browser.info", pool};
+  const char *tried[3]{};
+  unsigned attempts = 0;
   for(const char *host : hosts) {
-    if(request.generation != generation) break;
-    const int status = download(host, path, request.generation, body);
+    if(request.generation != epoch || attempts == 3) break;
+    if(std::any_of(tried, tried + attempts, [host](const char *name) { return !strcmp(host, name); })) continue;
+    tried[attempts++] = host;
+    const int status = download(host, path, &epoch, request.generation, body);
+    if(status < 0) return State::AudioBusy;
     if(status == 429) return State::Limited;
     if(status != 200) continue;
     unsigned received = 0;
     count = 0;
-    if(!parseList(body, pageSize, [&](const cJSON *item) { ++received; addStation(result, count, item); }))
+    if(!parseList(body, pageSize, [&](const cJSON *item) {
+      ++received;
+      if(category(request.filter)) addCategory(result, count, item, request.filter);
+      else addStation(result, count, item);
+    }))
       return State::Invalid;
-    strlcpy(preferred, host, sizeof(preferred));
+    if(host != preferred) strlcpy(preferred, host, sizeof(preferred));
     more = received == pageSize;
     return State::Ready;
   }
   return State::Http;
 }
 
-LogoState fetchLogo(const char *uuid, char *body, unsigned &size, const char *&type)
+LogoState fetchLogo(const char *uuid, unsigned epoch, char *body, unsigned &size, const char *&type)
 {
   using namespace ats::localfm;
   if(!body || heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) < 24576)
@@ -252,7 +321,7 @@ LogoState fetchLogo(const char *uuid, char *body, unsigned &size, const char *&t
   char path[80];
   StreamUrl url{};
   snprintf(path, sizeof(path), "/json/stations/byuuid?uuids=%s", uuid);
-  if(download(*preferred ? preferred : pool, path, 0, body) != 200 ||
+  if(download(*preferred ? preferred : pool, path, &logoGeneration, epoch, body) != 200 ||
      !parseList(body, 1, [&](const cJSON *item) {
        if(strcasecmp(stringField(item, "stationuuid"), uuid)) return;
        const std::string_view favicon = stringField(item, "favicon");
@@ -264,7 +333,7 @@ LogoState fetchLogo(const char *uuid, char *body, unsigned &size, const char *&t
   if(!url.front()) return LogoState::Missing;
   for(unsigned hop = 0; hop <= 2; ++hop) {
     StreamUrl location{};
-    const auto code = download(nullptr, url.data(), 0, body, responseLimit, &size, &location);
+    const auto code = download(nullptr, url.data(), &logoGeneration, epoch, body, responseLimit, &size, &location);
     if(code == 200) {
       if(size >= 8 && !memcmp(body, "\x89PNG\r\n\x1a\n", 8)) type = "image/png";
       else if(size >= 3 && !memcmp(body, "\xff\xd8\xff", 3)) type = "image/jpeg";
@@ -278,16 +347,24 @@ LogoState fetchLogo(const char *uuid, char *body, unsigned &size, const char *&t
 
 void worker(void *)
 {
+  unsigned turn = 0;
   for(;;) {
-    Request request;
+    Request request{};
+    auto *context = &contexts[turn];
     char uuid[37]{};
     char image[37]{};
     unsigned imageGeneration = 0;
     {
       const std::lock_guard<std::mutex> guard(mutex);
-      request = pending;
-      pending.generation = 0;
-      std::swap(uuid, clickUuid);
+      if(!context->pending.generation) context = &contexts[1 - turn];
+      request = context->pending;
+      context->pending.generation = 0;
+      turn = context == &contexts[0] ? 1 : 0;
+      if(clickCount && !internetRadio::busy() && !request.generation && !*logoUuid) {
+        memcpy(uuid, clickQueue[0], sizeof(uuid));
+        --clickCount;
+        memmove(clickQueue, clickQueue + 1, clickCount * sizeof(clickQueue[0]));
+      }
       std::swap(image, logoUuid);
       imageGeneration = logoGeneration;
       if(!request.generation && !*uuid && !*image) { workerActive = false; break; }
@@ -298,26 +375,30 @@ void worker(void *)
       if(result) for(unsigned i = 0; i < pageSize; ++i) new (result + i) Entry;
       unsigned count = 0;
       bool more = false;
-      const auto state = body && result ? fetch(request, body, result, count, more) : State::Memory;
+      const auto state = body && result ? fetch(request, context->generation, body, result, count, more) : State::Memory;
       const std::lock_guard<std::mutex> guard(mutex);
-      if(request.generation == generation) {
-        heap_caps_free(entries);
-        entries = state == State::Ready ? result : nullptr;
-        current = {state, request.generation, state == State::Ready ? count : 0, request.offset, more};
-        if(entries) result = nullptr;
+      if(request.generation == context->generation) {
+        context->current.state = state;
+        if(state == State::Ready) {
+          heap_caps_free(context->entries);
+          context->entries = result;
+          context->shown = request;
+          context->current = {state, request.generation, count, request.offset, more, request.filter};
+          result = nullptr;
+        }
       }
       heap_caps_free(result);
     }
     if(body && *uuid && WiFi.status() == WL_CONNECTED && clockGetDate(nullptr, nullptr, nullptr, nullptr) &&
-       (!retryAt || static_cast<int32_t>(retryAt - millis()) <= 0)) {
+       !internetRadio::busy() && (!retryAt || static_cast<int32_t>(retryAt - millis()) <= 0)) {
       char path[48];
       snprintf(path, sizeof(path), "/json/url/%s", uuid);
-      download(*preferred ? preferred : pool, path, generation, body);
+      download(*preferred ? preferred : pool, path, nullptr, 0, body, responseLimit, nullptr, nullptr, true);
     }
     if(*image) {
       unsigned size = 0;
       const char *type = nullptr;
-      const auto state = fetchLogo(image, body, size, type);
+      const auto state = fetchLogo(image, imageGeneration, body, size, type);
       const std::lock_guard<std::mutex> guard(mutex);
       if(imageGeneration == logoGeneration) {
         logoState = state;
@@ -340,66 +421,83 @@ bool ensureWorker()
   workerActive = xTaskCreate(worker, "radioCatalog", 6144, nullptr, 0, nullptr) == pdPASS;
   return workerActive;
 }
+
+bool enqueue(BrowseContext &context, Request request)
+{
+  request.generation = ++context.generation;
+  context.recent = context.pending = request;
+  context.current.state = State::Loading;
+  if(ensureWorker()) return true;
+  context.pending.generation = 0;
+  context.current.state = State::Memory;
+  return false;
+}
 }
 
-bool search(Filter filter, std::string_view value, unsigned offset)
+bool search(Filter filter, std::string_view value, unsigned offset, Surface surface)
 {
-  if(value.size() >= sizeof(pending.value) || value.find('\0') != value.npos || offset > 20000 ||
-     static_cast<unsigned>(filter) > static_cast<unsigned>(Filter::Language) ||
+  Request request{filter, offset, 0};
+  if(value.size() >= sizeof(request.value) || value.find('\0') != value.npos || filter > Filter::Languages ||
      (filter == Filter::Country && (value.size() != 2 || value.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") != value.npos)))
     return false;
   const std::lock_guard<std::mutex> guard(mutex);
-  pending = {filter, offset, ++generation};
-  std::copy(value.begin(), value.end(), pending.value);
-  recent = pending;
-  heap_caps_free(entries);
-  entries = nullptr;
-  current = {State::Loading, generation, 0, offset};
-  if(ensureWorker()) return true;
-  pending.generation = 0;
-  current.state = State::Memory;
-  return false;
+  std::copy(value.begin(), value.end(), request.value);
+  return enqueue(browse(surface), request);
 }
 
-bool page(bool next)
-{
-  Request request;
-  {
-    const std::lock_guard<std::mutex> guard(mutex);
-    if(current.state != State::Ready || (next ? !current.more : !current.offset)) return false;
-    request = recent;
-  }
-  return search(request.filter, request.value, next ? request.offset + pageSize : request.offset - pageSize);
-}
-
-void cancel()
+bool page(bool next, Surface surface)
 {
   const std::lock_guard<std::mutex> guard(mutex);
-  current = {State::Idle, ++generation};
-  pending.generation = 0;
-  heap_caps_free(entries);
-  entries = nullptr;
+  auto &context = browse(surface);
+  const auto &current = context.current;
+  if(current.state == State::Loading || (next ? !current.more || current.offset > UINT_MAX - pageSize : !current.offset))
+    return false;
+  auto request = context.shown;
+  request.offset = next ? request.offset + pageSize : request.offset - pageSize;
+  return enqueue(context, request);
 }
 
-Status status() { const std::lock_guard<std::mutex> guard(mutex); return current; }
-
-bool read(unsigned id, unsigned index, Entry &entry)
+bool refresh(Surface surface)
 {
   const std::lock_guard<std::mutex> guard(mutex);
-  if(!entries || id != current.generation || index >= current.count) return false;
-  entry = entries[index];
+  auto &context = browse(surface);
+  return context.current.state != State::Loading && context.recent.generation && enqueue(context, context.recent);
+}
+
+void cancel(Surface surface)
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  auto &context = browse(surface);
+  ++context.generation;
+  context.current = {};
+  context.pending.generation = 0;
+  context.recent.generation = 0;
+  heap_caps_free(context.entries);
+  context.entries = nullptr;
+}
+
+Status status(Surface surface) { const std::lock_guard<std::mutex> guard(mutex); return browse(surface).current; }
+
+bool read(unsigned id, unsigned index, Entry &entry, Surface surface)
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  const auto &context = browse(surface);
+  if(!context.entries || id != context.current.generation || index >= context.current.count) return false;
+  entry = context.entries[index];
   return true;
+}
+
+void playbackEnded()
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  if(clickCount) ensureWorker();
 }
 
 void reportPlay(const internetRadio::Station &station, const char *uuid)
 {
   if(!validUuid(uuid)) return;
   const std::lock_guard<std::mutex> guard(mutex);
-  if(!history) {
-    history = static_cast<Entry *>(heap_caps_malloc(pageSize * sizeof(Entry), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if(history) for(unsigned i = 0; i < pageSize; ++i) new (history + i) Entry;
-  }
-  if(history) {
+  if(allocateHistory()) {
     unsigned at = 0;
     while(at < historyCount && strcasecmp(history[at].uuid, uuid)) ++at;
     if(at == historyCount && historyCount < pageSize) ++historyCount;
@@ -408,9 +506,9 @@ void reportPlay(const internetRadio::Station &station, const char *uuid)
     history[0] = {};
     history[0].station = station;
     strlcpy(history[0].uuid, uuid, sizeof(history[0].uuid));
+    historyDirty = true;
   }
-  strlcpy(clickUuid, uuid, sizeof(clickUuid));
-  ensureWorker();
+  if(clickCount < std::size(clickQueue)) strlcpy(clickQueue[clickCount++], uuid, sizeof(clickQueue[0]));
 }
 
 unsigned recentCount() { const std::lock_guard<std::mutex> guard(mutex); return historyCount; }
@@ -429,6 +527,58 @@ void clearRecent()
   heap_caps_free(history);
   history = nullptr;
   historyCount = 0;
+  historyLoaded = historyDirty = true;
+}
+
+void serviceHistory()
+{
+  // Only called by the receiver thread while audio and digital capture are idle.
+  const std::lock_guard<std::mutex> guard(mutex);
+  if((historyLoaded && !historyDirty) || static_cast<int32_t>(historyDue - millis()) > 0) return;
+#ifdef ATS_LOCAL_FM_LAB
+  internetRadio::FlashWriteGuard flash;
+  if(!flash) return;
+#endif
+  historyDue = millis() + 20000;
+  Preferences settings;
+  if(!settings.begin("internetRadio", false, STORAGE_PARTITION)) return;
+  if(!historyLoaded) {
+    if(historyDirty) { historyLoaded = true; return; }
+    const auto bytes = settings.getBytesLength(historyKey);
+    if(!bytes || bytes % sizeof(SavedHistoryEntry) || bytes > pageSize * sizeof(SavedHistoryEntry)) {
+      historyLoaded = true;
+      return;
+    }
+    auto *data = static_cast<SavedHistoryEntry *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if(!data) return;
+    if(allocateHistory() && settings.getBytes(historyKey, data, bytes) == bytes) {
+      historyCount = 0;
+      for(unsigned i = 0; i < bytes / sizeof(*data); ++i) {
+        const auto &item = data[i];
+        if(item.uuid[36] || !validUuid(item.uuid) || !memchr(item.station.name, 0, sizeof(item.station.name)) ||
+           !memchr(item.station.url, 0, sizeof(item.station.url)) || !ats::localfm::validStreamUrl(item.station.url)) continue;
+        auto &entry = history[historyCount++];
+        entry.station = item.station;
+        memcpy(entry.uuid, item.uuid, sizeof(entry.uuid));
+      }
+      historyLoaded = true;
+    }
+    heap_caps_free(data);
+    return;
+  }
+  if(!historyCount) {
+    historyDirty = settings.isKey(historyKey) && !settings.remove(historyKey);
+    return;
+  }
+  const auto bytes = historyCount * sizeof(SavedHistoryEntry);
+  auto *data = static_cast<SavedHistoryEntry *>(heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+  if(!data) return;
+  for(unsigned i = 0; i < historyCount; ++i) {
+    data[i].station = history[i].station;
+    memcpy(data[i].uuid, history[i].uuid, sizeof(data[i].uuid));
+  }
+  historyDirty = settings.putBytes(historyKey, data, bytes) != bytes;
+  heap_caps_free(data);
 }
 
 void clearLogo()

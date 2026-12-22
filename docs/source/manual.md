@@ -104,7 +104,7 @@ Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers an
 
 ## Internet radio catalog
 
-Open the **Internet radio** screen and hold the encoder while turning it to browse the Radio Browser catalog. During playback, use a short press. Browse popular stations or enter a name, country code, genre or language. Choose **Play** or **Save preset**. The authenticated web page also offers playlist preview, import and export. After sound starts, refresh the web radio page to see the station logo or its download status.
+Open the **Internet radio** screen and hold the encoder while turning it to browse the Radio Browser catalog. During playback, use a short press. Browse all stations or open a list by country, genre or language. Turn past the edge of a list to change pages. Choose **Play** or **Save preset**. The authenticated web page has separate catalog navigation, playlist import and export, playback diagnostics and a **Load station logo** button for the playing station.
 
 ## Wi-Fi
 

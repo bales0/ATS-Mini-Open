@@ -20,6 +20,7 @@ struct StreamHeaders {
     std::array<char, 97> station{};
     std::array<char, 81> mime{};
     std::uint32_t interval = 0;
+    std::uint32_t retryAfter = 0;
     std::size_t bytes = 0;
     bool hasInterval = false;
 };

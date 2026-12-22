@@ -1,5 +1,6 @@
 Play MP3 internet stations through Local FM in CCIR or OIRT from the main menu. The playback screen shows the station name reported by the stream when available.
 Find Radio Browser stations from the receiver or web interface and save them in the existing presets. The receiver highlights the selected catalog row. The web interface can preview and import M3U and PLS station lists and display the station logo or its download status after playback starts.
+Browse countries, genres and languages with the encoder and turn past the edge of a list to change pages. The web has separate catalog navigation, playback diagnostics and on-demand station logos.
 Add, edit and delete named internet stations and select the Local FM band in the web interface.
 Internet radio can resume after a connection loss or a Local FM underrun. It distinguishes certificate, connection and unsupported format errors.
 Internet radio buffers up to four seconds of audio and can refill after a short interruption while the stream stays connected.

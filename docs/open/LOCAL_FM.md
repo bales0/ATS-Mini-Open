@@ -67,13 +67,19 @@ Obrazovka internetového rádia ukazuje místní čas přijímače a datový tok
 
 ### Online katalog
 
-V obrazovce internetového rádia otevřete katalog přidržením a otočením enkodéru. Při přehrávání lze katalog otevřít krátkým stiskem. Nabízí populární stanice, hledání podle názvu, ISO kódu země, žánru a jazyka. V editoru vyberte znak otočením a vložte jej kliknutím. Volba **Hotovo** spustí hledání. Z výsledku lze stanici přehrát nebo uložit do stávajících předvoleb. Katalog vyžaduje Wi‑Fi a čas pro ověření TLS.
+V obrazovce internetového rádia otevřete katalog přidržením a otočením enkodéru. Při přehrávání lze katalog otevřít krátkým stiskem. Volby **Země**, **Žánry** a **Jazyky** otevřou seznam kategorií. Kliknutím na kategorii otevřete její stanice. **Všechny stanice** řadí podle názvu, **Populární** podle poslechů. Další nebo předchozí stránka se načte otočením přes okraj seznamu. Pro hledání názvu použijte editor a volbu **Hotovo**. Z výsledku lze stanici přehrát nebo uložit do stávajících předvoleb. Katalog vyžaduje Wi‑Fi a čas pro ověření TLS.
 
-Ve webu otevřete **Internetové rádio → Online katalog**. Stránka používá stejný výsledek jako přijímač. Import M3U/M3U8 a PLS má náhled před zápisem, stávající předvolby nepřepisuje a automaticky nepřehrává. Pole zdrojové URL umožní vyřešit relativní cesty. HLS manifest zadejte jako URL streamu. Export M3U je v UTF‑8. Historie katalogu drží až 20 položek do restartu.
+Ve webu otevřete **Internetové rádio → Online katalog**. Web a displej mají vlastní výběr a stránku. Při slabé rezervě zvuku katalog ponechá dosavadní výsledky a zobrazí možnost opakovat dotaz. Import M3U/M3U8 a PLS má náhled před zápisem. Pole zdrojové URL umožní vyřešit relativní cesty. HLS manifest zadejte jako URL streamu. Export M3U je v UTF‑8. Historie posledních 20 úspěšně spuštěných katalogových stanic se ukládá s odstupem po ukončení přehrávání.
 
-Logo katalogové stanice se načítá až po odeslání prvních audio vzorků. Stránka **Internetové rádio** ve webu po obnovení zobrazí logo nebo stav jeho stažení. Podporuje PNG a JPEG do 32 KiB na veřejných HTTPS adresách. Obrázky se při procházení katalogu nestahují. Vlastní LAN stream lze přidat ručně.
+Při poslechu katalogové stanice lze ve webu zvolit **Načíst logo stanice**. Po obnovení stránky se zobrazí obrázek nebo stav stažení. Podporovány jsou PNG a JPEG do 32 KiB na veřejných HTTPS adresách. Vlastní LAN stream lze přidat ručně.
 
 Katalog a identifikátory stanic poskytuje [Radio Browser](https://api.radio-browser.info/). Po uživatelském spuštění katalogové stanice rádio nahlásí výběr poskytovateli. Nedostupnost tohoto hlášení přehrávání nezastaví.
+
+### Ověření přerušovaného zvuku na přijímači
+
+1. Na každé paměťové variantě spusťte stejnou URL postupně z ruční předvolby, z uložené katalogové předvolby a přímo z katalogu. Zopakujte pro MP3, AAC a podporované HLS. Pro srovnání použijte stejný Wi‑Fi signál, pásmo Local FM a hlasitost.
+2. Na stabilním zdroji porovnejte 30 minut přehrávání s katalogem zavřeným a 30 minut s listováním na displeji i webu. Zkuste jedno logo až po rozběhnutí zvuku. Sledujte poslech ze SI4732 i stránku **Internetové rádio**. Zaznamenejte reconnecty, aktuální a minimální zaplnění PCM fronty, maximální dobu čtení, výpadky PCM versus DMA, RSSI a rezervu interní RAM a PSRAM.
+3. Na N8R2 zopakujte nejméně 100 průchodů katalogem a 50 cyklů přehrát, zastavit a změnit stanici. Simulujte přerušení Wi‑Fi a ověřte, že zastavení reaguje i při obnově spojení. Po zastavení ověřte návrat původní frekvence a po restartu předvolby a historii. Při každém slyšitelném výpadku zaznamenejte čas, stream, stav displeje a změnu čítačů.
 
 V **Settings → Local FM** přepnete pole krátkým podržením a otočením enkodéru. Samotné otočení mění vybranou hodnotu a kliknutí ji uloží. Pro CCIR i OIRT lze nastavit špičkový zdvih ±25, ±35 nebo ±45 kHz. Výchozí hodnota je ±25 kHz. Změna se použije při příštím spuštění Local FM.
 

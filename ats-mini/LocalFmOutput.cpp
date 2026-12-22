@@ -280,7 +280,7 @@ bool FmOutput::start(std::uint32_t hz, bool stream, unsigned deviation)
   deviation_ = deviation;
   stop_ = finished_ = permitted_ = false;
   played_ = 0;
-  peakBufferMs_ = 0;
+  peakBufferMs_ = bufferMs_ = 0;
   done_ = false;
   result_ = Result::Buffering;
   if(xTaskCreatePinnedToCore(task, "local-fm", 6144, this, 4, nullptr, 1) == pdPASS) return true;
@@ -307,6 +307,7 @@ void FmOutput::release()
   queue_ = nullptr;
   heap_caps_free(storage_);
   storage_ = nullptr;
+  bufferMs_ = 0;
 }
 
 void FmOutput::task(void* arg)
@@ -412,6 +413,7 @@ FmOutput::Result FmOutput::output()
         bytes += received;
         if(!received) break;
       } while(!stop_ && bytes < sizeof(pcm));
+      bufferMs_ = xStreamBufferBytesAvailable(queue_) * 1000 / pcmBytesPerSecond;
       if(stop_) break;
       if(bytes != sizeof(pcm)) {
         if(!finished_) {
