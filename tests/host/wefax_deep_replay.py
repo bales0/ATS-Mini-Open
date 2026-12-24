@@ -28,11 +28,11 @@ def pattern(x, y):
     return x
 
 
-def stimulus(lpm=120, offset=0, reverse=False, framed=False, snr=None, kind="fax", seconds=10, ppm=0):
-    rng = random.Random(7880)
+def stimulus(lpm=120, offset=0, reverse=False, framed=False, snr=None, kind="fax", seconds=10, ppm=0,
+             seed=7880, amplitude=10000, interference=0):
+    rng = random.Random(seed)
     samples = array.array("h")
     phase = 0.
-    amplitude = 10000
     sigma = 0 if snr is None else amplitude / math.sqrt(2) * 10 ** (-snr / 20)
     for i in range(RATE * seconds):
         time = i / RATE * (1 + ppm * 1e-6)
@@ -58,6 +58,8 @@ def stimulus(lpm=120, offset=0, reverse=False, framed=False, snr=None, kind="fax
             value = rng.gauss(0, amplitude / math.sqrt(2))
         if sigma:
             value += rng.gauss(0, sigma)
+        if interference:
+            value += interference * amplitude * math.sin(math.tau * 489 * time)
         samples.append(round(max(-32768, min(32767, value))))
     return samples.tobytes()
 
@@ -114,6 +116,7 @@ def main():
     parser.add_argument("--decoder", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--real", type=Path)
+    parser.add_argument("--stage2", action="store_true", help="compare seeded noise and long clock-offset cases")
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     results = {}
@@ -145,6 +148,23 @@ def main():
             for label, decoder in (("baseline", args.reference), ("new", args.decoder)):
                 name = f"framed-{label}-{offset:+}-{int(reverse)}"
                 results[name] = replay(decoder, pcm, args.out / (name + ".pgm"), "auto-deep", 120, True, reverse)
+    if args.stage2:
+        for snr in (25, 20, 15, 10, 5, 0, -5, -10):
+            for seed in (7880, 123, 51):
+                pcm = stimulus(snr=snr, seed=seed, reverse=seed != 7880)
+                for nickname, decoder in (("baseline", args.reference), ("new", args.decoder)):
+                    name = f"seeded-{nickname}-{snr:+}-{seed}"
+                    results[name] = replay(decoder, pcm, args.out / (name + ".pgm"), "auto-deep", 0, True, seed != 7880)
+        for ppm in (-2500, -1600, -500, 500, 1600, 2500):
+            pcm = stimulus(ppm=ppm, seconds=610)
+            for nickname, decoder in (("baseline", args.reference), ("new", args.decoder)):
+                name = f"long-{nickname}-{ppm:+}"
+                results[name] = replay(decoder, pcm, args.out / (name + ".pgm"), "auto-deep", 0, True, False)
+        for scale, interference in ((104, 0), (10000, .45)):
+            pcm = stimulus(snr=15, amplitude=scale, interference=interference)
+            for nickname, decoder in (("baseline", args.reference), ("new", args.decoder)):
+                name = f"level-{nickname}-{scale}-{interference}"
+                results[name] = replay(decoder, pcm, args.out / (name + ".pgm"), "auto-deep", 0, True, False)
     if args.real:
         pcm = real_analysis(args.real, args.out)
         for name, decoder, mode, lpm, auto in (

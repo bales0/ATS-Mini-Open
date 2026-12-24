@@ -10,6 +10,8 @@ py -3 -B tests/host/wefax_deep_replay.py --reference build/wefax-deep-reference/
 
 Výsledky obsahují rastry PGM, stav synchronizace, LPM, AFC a časy hostitelského přehrání. Syntetický šum je bílý a SNR je vztažen k RMS nemodulované amplitudy nosné před ořezem. Záznam bez předlohy se hodnotí podle důkazu synchronizace. Vzorek může při ručním startu vytvořit rastr i bez potvrzení vysílání WEFAX. Časování zkoušky 120 LPM vychází z dokumentovaného HF vysílání. [Technické parametry HF faxu](https://www.bom.gov.au/marine/radio-sat/tech-voice-fax.shtml)
 
+Druhá etapa přidává volbu `--stage2`. Předává identické PCM před a po třech nezávislých šumových seedech pro každé SNR a porovnává dlouhé obrazy s odchylkou hodin. Použijte vykopírovanou hostitelskou referenci před změnou. Stav `iq=1` znamená, že synchronizaci potvrdila nezávislá I/Q větev. Souhrn `line_us` je odhad délky na konci přijímaného obrazu. Posun hrany na výsledném rastru posuzujte zvlášť, protože koncová perioda nezachycuje celou počáteční konvergenci.
+
 Host checkout poskytuje `tests/host/audio_spectrum.py`. Vstup je 16bitový mono PCM WAV a výstup je CSV s audio frekvencí a amplitudou v dBFS vůči špičce plného rozsahu. Jeden rámec odečítá DC průměr, používá periodické Hannovo okno, jednosměrnou FFT a korekci činitele okna. Referenční test generuje tón 800 Hz ve vzorcích při 8192 Hz a ověřuje −6,021 dBFS, odstranění DC, validaci rozsahu, ticho a chybnou délku FFT.
 
 ```powershell

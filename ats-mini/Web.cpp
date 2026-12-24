@@ -1809,11 +1809,13 @@ void webInit()
     const int written = snprintf(json + size, sizeof(json) - size,
       "],\"wefax_tuning\":{\"state\":\"%s\",\"nominal_hz\":%lu,\"dial_hz\":%lu,\"grid_khz\":%u,"
       "\"bfo_hz\":%d,\"sideband\":%d,\"auto_offset\":%s,\"reverse\":%s},"
-      "\"wefax_decoder\":{\"lock\":\"%s\",\"lpm\":%u,\"afc_hz\":%d,\"confidence\":%u,\"mid_frame\":%s}}\n",
+      "\"wefax_decoder\":{\"lock\":\"%s\",\"lpm\":%u,\"afc_hz\":%d,\"confidence\":%u,\"mid_frame\":%s,"
+      "\"iq\":%s,\"line_us\":%u,\"integrated_pixels\":%u,\"refined_blocks\":%u}}\n",
       faxStates[unsigned(fax.state)], (unsigned long)fax.nominalHz, (unsigned long)fax.dial.hz, unsigned(fax.dial.gridKhz),
       fax.dial.bfoHz, fax.sideband, fax.automatic ? "true" : "false", fax.reverse ? "true" : "false",
       faxLocks[unsigned(faxDecoder.lock)], faxDecoder.lpm, faxDecoder.afcHz, faxDecoder.confidence,
-      faxDecoder.midFrame ? "true" : "false");
+      faxDecoder.midFrame ? "true" : "false", faxDecoder.iq ? "true" : "false", faxDecoder.lineUs,
+      faxDecoder.integratedPixels, faxDecoder.repairedBlocks);
     if(written < 0 || written >= int(sizeof(json)) - size) return request->send(503);
     auto *response = request->beginResponse(200, "application/json", json);
     if(!response) return request->send(503);

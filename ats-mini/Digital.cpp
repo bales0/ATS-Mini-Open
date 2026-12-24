@@ -712,7 +712,8 @@ void drawImage(const digital::Snapshot &data) {
       static constexpr const char *locks[] = {"SEARCH", "CANDIDATE", "LOCK", "HOLDOVER", "END"};
       if(settings.faxRepair && !image.fax.deepAvailable && settings.faxAutoPhase)
         snprintf(line, sizeof(line), "NORMAL (PSRAM)");
-      else snprintf(line, sizeof(line), "%s %+d Hz %u%%", locks[unsigned(image.fax.lock)], image.fax.afcHz, image.fax.confidence);
+      else snprintf(line, sizeof(line), "%s%s %+d Hz %u%%", locks[unsigned(image.fax.lock)], image.fax.iq ? " IQ" : "",
+                    image.fax.afcHz, image.fax.confidence);
       drawText(line, InfoX, ImageY + 55, FONT_DEFAULT);
       if(image.fax.midFrame) drawText(tr("Phase uncertain", "Faze nejista"), InfoX, ImageY + 73, FONT_DEFAULT);
     }

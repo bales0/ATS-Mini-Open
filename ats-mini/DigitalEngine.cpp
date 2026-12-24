@@ -510,6 +510,12 @@ void publishWefax(void *context, ats::WefaxEvent event, unsigned row, const uint
     --info.missing;
     ++info.repaired;
     info.partial = wefax.startedPartial || info.missing != 0;
+  } else if(event == ats::WefaxEvent::RefinedBlock) {
+    constexpr unsigned width = ats::WefaxRepairBlock, blocks = ats::WefaxWidth / width;
+    const unsigned line = row / blocks;
+    if(line >= info.rows || faxMissingRows.test(line)) return;
+    auto *pixels = wefax.image->gray.get() + line * ats::WefaxWidth + (row % blocks) * width;
+    for(unsigned i = 0; i < width; ++i) if(gray[width + i]) pixels[i] = gray[i];
   }
 }
 

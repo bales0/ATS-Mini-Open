@@ -1648,12 +1648,35 @@ struct FaxAcquisition {
 
     unsigned tone(unsigned age) const { return tones[(tick - age + Steps - 1) % Steps]; }
 
+    double at(double time) const {
+        const auto index = static_cast<int64_t>(std::floor(time * PerSecond));
+        if (index < int64_t(tick - count) || index >= tick) return 0;
+        return tones[unsigned(index) % Steps];
+    }
+
+    double trackPeriod(double line) const {
+        if (count < 450 || !paired) return line;
+        const double current = line * PerSecond;
+        const auto scoreAt = [&](double lag) { return std::min(similarity(lag), similarity(2 * lag)); };
+        double best = scoreAt(current) + .002, target = current;
+        for (int step = -4; step <= 4; ++step) {
+            if (!step) continue;
+            const double lag = current * (1 + step * .001);
+            const double score = scoreAt(lag);
+            if (score > .94 && score > best) { best = score; target = lag; }
+        }
+        return line + std::clamp((target / PerSecond - line) * .2, -.00025 * line, .00025 * line);
+    }
+
+    void append(double hz) {
+        tones[tick++ % Steps] = hz >= 900 && hz <= 2910 ? std::lround(hz) : 0;
+        count = std::min(count + 1, Steps);
+    }
+
     void sample(const FmTrace &trace, double time) {
         const auto limit = unsigned(time * PerSecond);
         while (tick < limit) {
-            const double hz = trace.hz((tick + .5) / PerSecond);
-            tones[tick++ % Steps] = hz >= 900 && hz <= 2910 ? std::lround(hz) : 0;
-            count = std::min(count + 1, Steps);
+            append(trace.hz((tick + .5) / PerSecond));
         }
     }
 
@@ -1753,6 +1776,125 @@ struct FaxAcquisition {
     }
 };
 
+// Analytic baseband, 12 kHz in / 3 kHz discriminator. The symmetric FIR
+// delay is 12 input samples; the lag-four product is centered two samples later.
+struct FaxIq {
+    using Complex = std::complex<float>;
+    static constexpr unsigned Taps = 25, Block = 120;
+    static constexpr float Tau = 6.28318530718f;
+    static const std::array<float, Taps>& filter() {
+        static const auto taps = [] {
+            std::array<float, Taps> result{};
+            float sum = 0;
+            for (int i = 0; i < int(Taps); ++i) {
+                const int lag = i - 12;
+                constexpr float cutoff = 1220.f / 12000;
+                const float ideal = lag ? std::sin(Tau * cutoff * lag) / (Tau * .5f * lag) : 2 * cutoff;
+                result[i] = ideal * (.54f - .46f * std::cos(Tau * i / (Taps - 1)));
+                sum += result[i];
+            }
+            for (auto &tap : result) tap /= sum;
+            return result;
+        }();
+        return taps;
+    }
+
+    std::array<Complex, Taps> delay{};
+    Complex oscillator{1, 0}, previous{}, cross{};
+    Complex rotation;
+    float center, power = 0, rawPower = 0;
+    unsigned index = 0, samples = 0, products = 0, clipped = 0;
+
+    explicit FaxIq(float hz = 1900) : rotation(std::polar(1.f, -Tau * hz / 12000)), center(hz) {}
+
+    void push(int16_t input) {
+        const auto mixed = oscillator * float(input);
+        delay[index] = mixed;
+        index = (index + 1 == Taps) ? 0 : index + 1;
+        oscillator *= rotation;
+        rawPower += float(input) * input;
+        clipped += std::abs(int(input)) >= 32765;
+        if (++samples % 4) return;
+        Complex filtered{};
+        const auto &coefficients = filter();
+        for (unsigned tap = 0; tap < Taps; ++tap) {
+            const auto at = index + tap;
+            filtered += delay[at < Taps ? at : at - Taps] * coefficients[tap];
+        }
+        if (previous != Complex{}) {
+            cross += filtered * std::conj(previous);
+            power += (std::norm(filtered) + std::norm(previous)) * .5f;
+            ++products;
+        }
+        previous = filtered;
+    }
+
+    struct Estimate { float hz, coherence; };
+    Estimate estimate() const {
+        if (products < 3 || !samples || clipped * 8 > samples || power < 4 * products ||
+            power * samples < rawPower * products * .12f) return {};
+        const float coherence = std::abs(cross) / power;
+        return {center + std::arg(cross) * (3000.f / Tau), coherence};
+    }
+    void clearWindow() {
+        oscillator /= std::abs(oscillator);
+        cross = {};
+        power = rawPower = 0;
+        samples = products = clipped = 0;
+    }
+};
+
+struct FaxIqSearch {
+    FaxIq detector{1900};
+    FaxAcquisition tones;
+    unsigned position = 0;
+
+    static FaxIqSearch* create() {
+#ifdef ARDUINO_ARCH_ESP32
+        auto *memory = heap_caps_malloc(sizeof(FaxIqSearch), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+        auto *memory = std::malloc(sizeof(FaxIqSearch));
+#endif
+        return memory ? new(memory) FaxIqSearch : nullptr;
+    }
+
+    static void release(FaxIqSearch *search) {
+        if (!search) return;
+        search->~FaxIqSearch();
+        std::free(search);
+    }
+
+    void centerOn(float hz) {
+        if (std::abs(detector.center - hz) < 70) return;
+        const auto phase = detector.oscillator;
+        detector = FaxIq(hz);
+        detector.oscillator = phase;
+    }
+
+    void resetAt(unsigned sample) {
+        *this = FaxIqSearch{};
+        position = sample;
+        tones.tick = sample / FaxIq::Block;
+    }
+
+    void push(const int16_t *pcm, unsigned count) {
+        for (unsigned i = 0; i < count; ++i) {
+            detector.push(pcm[i]);
+            // The first complete window starts 14 samples after the PCM origin.
+            if (++position % FaxIq::Block != 14) continue;
+            const auto estimate = detector.estimate();
+            if (position > FaxIq::Block) {
+                const auto tick = position / FaxIq::Block - 1;
+                if (tones.tick <= tick) {
+                    while (tones.tick < tick) tones.append(0);
+                    tones.append(estimate.coherence >= .82f ? estimate.hz : 0);
+                }
+            }
+            detector.clearWindow();
+        }
+    }
+};
+
 struct WefaxStream::Impl {
     // Even a 60 LPM line and a 125 ms service interval fit at the maximum crossing rate.
     static constexpr std::size_t ToneCapacity = 8192;
@@ -1767,16 +1909,25 @@ struct WefaxStream::Impl {
     std::array<std::uint8_t, WefaxWidth> pixels{};
     FaxPhase phasing;
     std::unique_ptr<FaxAcquisition> deep;
+    std::unique_ptr<FaxIqSearch, decltype(&FaxIqSearch::release)> iq;
     const unsigned selectedLpm;
     unsigned detectedLpm = 0, batches = 0, weakRows = 0;
-    bool midFrame = false;
+    unsigned integratedPixels = 0, refinedBlocks = 0;
+    bool midFrame = false, iqLock = false;
     double phaseAfc = 0;
     double next = 0, gapStart = 0, gapEnd = 0;
     unsigned rows = 0, videoRows = 0, aptFirstRow = 0;
     double aptSeconds = 0, blackSeconds = 0;
     unsigned aptProfile = 0, aptMatches = 0;
     bool receiving = false, finished = false, seenVideo = false;
-    struct Repair { unsigned row; double start, line, offset; };
+    static constexpr unsigned BlockWidth = WefaxRepairBlock, Blocks = WefaxWidth / BlockWidth;
+    struct Repair {
+        unsigned row;
+        double start, line, offset;
+        std::array<uint16_t, Blocks> weak{};
+        bool partial = false;
+        unsigned attempts = 0;
+    };
     std::array<Repair, 4> repairs{};
     unsigned queued = 0;
     std::optional<WefaxEvent> ending;
@@ -1788,7 +1939,10 @@ struct WefaxStream::Impl {
           repairEnabled(repair && rate == 12000),
           sink(callback), context(user), serviceInterval(rate / 8), samplesUntilService(serviceInterval),
           phasing{60.0 / (lpm ? lpm : 120)},
-          deep(repairEnabled && phased ? new(std::nothrow) FaxAcquisition : nullptr), selectedLpm(lpm) {}
+          deep(repairEnabled && phased ? new(std::nothrow) FaxAcquisition : nullptr),
+          iq(deep ? FaxIqSearch::create() : nullptr, FaxIqSearch::release), selectedLpm(lpm) {}
+
+    const FaxAcquisition &lockedEvidence() const { return iqLock ? iq->tones : *deep; }
 
     void startEvidence(double duration) {
         constexpr double span = .075;
@@ -1809,7 +1963,7 @@ struct WefaxStream::Impl {
     }
 
     double calibration() const {
-        if (deep && midFrame) return deep->offset;
+        if (deep && midFrame) return lockedEvidence().offset;
         if (deep && phasing.matched) return phaseAfc + phasing.offset;
         return std::abs(phasing.offset) >= 30 ? phasing.offset : 0;
     }
@@ -1852,12 +2006,51 @@ struct WefaxStream::Impl {
     void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,
                    bool (*cancel)(void*), void* user) {
         if (!queued) return;
-        const auto job = repairs[0];
+        auto job = repairs[0];
         std::move(repairs.begin() + 1, repairs.begin() + queued, repairs.begin());
         --queued;
         const auto attempt = [&] {
             if (!scratch || !read || (ending && job.row >= finalRows) || (cancel && cancel(user))) return;
             constexpr double rate = 12000;
+            if (job.partial) {
+                const auto weak = std::find_if(job.weak.begin(), job.weak.end(), [](unsigned mask) { return mask != 0; });
+                if (weak == job.weak.end()) return;
+                const unsigned block = weak - job.weak.begin();
+                const auto mask = std::exchange(*weak, uint16_t(0));
+                if (++job.attempts < 4 && std::any_of(job.weak.begin(), job.weak.end(), [](unsigned m) { return m != 0; }))
+                    repairs[queued++] = job;
+                const auto timeAt = [&](unsigned pixel) {
+                    return faxColumn(job.start, job.line, (block * BlockWidth + pixel + horizontal) % WefaxWidth,
+                                     WefaxWidth, job.row, slant);
+                };
+                const auto start = int64_t(std::floor(timeAt(0) * rate)) - 28;
+                const auto end = int64_t(std::ceil(timeAt(BlockWidth - 1) * rate)) + 16;
+                if (start < 0 || end <= start || size_t(end - start) > capacity ||
+                    !read(user, start, end - start, scratch)) return;
+                FaxIq check(1900 + job.offset);
+                for (int64_t i = 0; i < end - start; ++i) {
+                    check.push(scratch[i]);
+                    if (i == 27) check.clearWindow();
+                }
+                const auto estimate = check.estimate();
+                if (estimate.coherence < .96f || estimate.hz - job.offset < 1480 || estimate.hz - job.offset > 2320)
+                    return;
+                const PhaseTrace phase(scratch, end - start, start / rate);
+                std::array<uint8_t, 2 * BlockWidth> update{};
+                unsigned accepted = 0;
+                for (unsigned x = 0; x < BlockWidth; ++x) {
+                    const double hz = phase.hz(timeAt(x));
+                    if (!(mask & (1u << x)) || !near(hz, estimate.hz, 65)) continue;
+                    update[x] = faxGray(hz - job.offset, reversed);
+                    update[BlockWidth + x] = true;
+                    ++accepted;
+                }
+                if (accepted && (!cancel || !cancel(user))) {
+                    sink(context, WefaxEvent::RefinedBlock, job.row * Blocks + block, update.data());
+                    ++refinedBlocks;
+                }
+                return;
+            }
             const auto start = static_cast<std::int64_t>(std::floor(job.start * rate)) - 12;
             const auto end = static_cast<std::int64_t>(std::ceil((job.start + job.line) * rate)) + 12;
             if (start < 0 || end <= start || std::size_t(end - start) > capacity ||
@@ -1887,6 +2080,12 @@ struct WefaxStream::Impl {
         const bool analyse = deep && (++batches % 4 == 0);
         if (deep && (!receiving || midFrame)) deep->sample(trace, duration);
         if (analyse && (!receiving || midFrame)) deep->findOffset();
+        if (analyse && iq && (!receiving || iqLock) && iq->tones.findOffset() && iqLock)
+            iq->centerOn(1900 + iq->tones.offset);
+        if (analyse && midFrame && !weakRows && rows >= 6) {
+            const double nominal = 60.0 / detectedLpm;
+            phasing.line = std::clamp(lockedEvidence().trackPeriod(phasing.line), nominal * .994, nominal * 1.006);
+        }
         if (!receiving) {
             if (autoPhase) {
                 if (deep && !phasing.matched) phaseAfc = deep->offset;
@@ -1910,9 +2109,13 @@ struct WefaxStream::Impl {
                 if (!phased) {
                     if (!analyse || phasing.matched >= 3 || aptMatches == 5) return;
                     detectedLpm = deep->acquire(selectedLpm);
+                    if (!detectedLpm && iq) {
+                        detectedLpm = iq->tones.acquire(selectedLpm);
+                        iqLock = detectedLpm != 0;
+                    }
                     if (!detectedLpm) return;
                     phasing.line = 60.0 / detectedLpm;
-                    phasing.start = deep->boundary(phasing.line);
+                    phasing.start = lockedEvidence().boundary(phasing.line);
                     midFrame = true;
                 }
             }
@@ -1939,7 +2142,8 @@ struct WefaxStream::Impl {
             unsigned observed = 0, usable = 0;
             double low = 2400, high = 1400;
             for (int probe = 1; probe <= 8; ++probe) {
-                const double hz = trace.hz(next + probe * line / 9) - offset;
+                const double at = next + probe * line / 9;
+                const double hz = (iqLock ? iq->tones.at(at) : trace.hz(at)) - offset;
                 usable += hz >= 1150 && hz <= 2720;
                 if (hz < 1400 || hz > 2400) continue;
                 ++observed;
@@ -1961,10 +2165,25 @@ struct WefaxStream::Impl {
                 if (repairEnabled && queued < repairs.size()) repairs[queued++] = {rows, next, line, offset};
             } else {
                 weakRows = 0;
-                for (unsigned x = 0; x < WefaxWidth; ++x)
-                    pixels[x] = faxGray(trace.hz(faxColumn(next, line, (x + horizontal) % WefaxWidth,
-                                                          WefaxWidth, rows, slant)) - offset, reversed);
+                Repair partial{rows, next, line, offset};
+                partial.partial = true;
+                for (unsigned x = 0; x < WefaxWidth; ++x) {
+                    const double at = faxColumn(next, line, (x + horizontal) % WefaxWidth, WefaxWidth, rows, slant);
+                    double hz = trace.hz(at) - offset;
+                    if (iqLock) {
+                        const double bandLimited = iq->tones.at(at) - offset;
+                        if (bandLimited >= 1430 && bandLimited <= 2370 && !near(hz, bandLimited, 65)) {
+                            hz = bandLimited;
+                            ++integratedPixels;
+                        }
+                    }
+                    if (deep && (hz < 1400 || hz > 2400)) partial.weak[x / BlockWidth] |= 1u << (x % BlockWidth);
+                    pixels[x] = faxGray(hz, reversed);
+                }
                 sink(context, WefaxEvent::Row, rows, pixels.data());
+                if (deep && queued < repairs.size() &&
+                    std::any_of(partial.weak.begin(), partial.weak.end(), [](unsigned m) { return m != 0; }))
+                    repairs[queued++] = partial;
             }
             next += line;
             if (++rows == WefaxMaxRows) {
@@ -1987,9 +2206,11 @@ WefaxStream::~WefaxStream() = default;
 WefaxStatus WefaxStream::status() const {
     const auto &d = *impl_;
     const auto lock = d.finished ? WefaxLock::End : d.receiving ? (d.weakRows ? WefaxLock::Holdover : WefaxLock::Lock) :
-                      (d.deep && d.deep->candidate) || d.phasing.matched ? WefaxLock::Candidate : WefaxLock::Search;
-    return {lock, d.detectedLpm, int(std::lround(d.calibration())), d.deep ? d.deep->confidence : 0,
-            d.midFrame, bool(d.deep)};
+                      (d.deep && d.deep->candidate) || (d.iq && d.iq->tones.candidate) || d.phasing.matched ?
+                      WefaxLock::Candidate : WefaxLock::Search;
+    return {lock, d.detectedLpm, int(std::lround(d.calibration())), d.deep ? d.lockedEvidence().confidence : 0,
+            d.midFrame, bool(d.deep), d.iqLock, d.detectedLpm ? unsigned(std::lround(d.phasing.line * 1000000)) : 0,
+            d.integratedPixels, d.refinedBlocks};
 }
 
 void WefaxStream::push(const std::int16_t* samples, std::size_t count) {
@@ -1997,6 +2218,7 @@ void WefaxStream::push(const std::int16_t* samples, std::size_t count) {
     while (count && !decoder.finished) {
         const unsigned block = std::min<std::size_t>(count, decoder.samplesUntilService);
         decoder.trace.push(samples, block);
+        if (decoder.iq && (!decoder.receiving || decoder.iqLock)) decoder.iq->push(samples, block);
         decoder.samplesUntilService -= block;
         if (!decoder.samplesUntilService) {
             decoder.service();
@@ -2014,9 +2236,12 @@ void WefaxStream::reset() {
     decoder.samplesUntilService = decoder.serviceInterval;
     decoder.phasing = FaxPhase{60.0 / (decoder.selectedLpm ? decoder.selectedLpm : 120)};
     if (decoder.deep) *decoder.deep = {};
+    if (decoder.iq) decoder.iq->resetAt(0);
     decoder.detectedLpm = decoder.batches = decoder.weakRows = 0;
     decoder.phaseAfc = 0;
     decoder.midFrame = false;
+    decoder.iqLock = false;
+    decoder.integratedPixels = decoder.refinedBlocks = 0;
     decoder.next = 0;
     decoder.rows = decoder.videoRows = 0;
     decoder.aptSeconds = decoder.blackSeconds = 0;
@@ -2031,6 +2256,11 @@ void WefaxStream::skip(std::size_t samples) {
     const auto now = decoder.trace.duration();
     if (decoder.gapEnd == 0 || now - decoder.gapEnd > decoder.phasing.line) decoder.gapStart = now;
     decoder.trace.skip(samples);
+    if (decoder.iq) {
+        const double lastOffset = decoder.iq->tones.offset;
+        decoder.iq->resetAt(unsigned(std::lround(decoder.trace.duration() * 12000)));
+        decoder.iq->tones.offset = lastOffset;
+    }
     if (decoder.deep) {
         const auto limit = unsigned(decoder.trace.duration() * FaxAcquisition::PerSecond);
         if (limit - decoder.deep->tick >= FaxAcquisition::Steps) decoder.deep->tones.fill(0);

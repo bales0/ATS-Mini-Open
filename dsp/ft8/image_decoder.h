@@ -93,7 +93,8 @@ private:
 constexpr unsigned WefaxWidth = 576;
 constexpr unsigned WefaxMaxRows = 1200;
 constexpr std::size_t WefaxRepairSamples = 12288;
-enum class WefaxEvent { AptStart, Started, Row, MissingRow, RepairedRow, Finished, Cropped, Phasing, Video };
+constexpr unsigned WefaxRepairBlock = 16;
+enum class WefaxEvent { AptStart, Started, Row, MissingRow, RepairedRow, Finished, Cropped, Phasing, Video, RefinedBlock };
 enum class WefaxLock : uint8_t { Search, Candidate, Lock, Holdover, End };
 struct WefaxStatus {
     WefaxLock lock = WefaxLock::Search;
@@ -102,8 +103,13 @@ struct WefaxStatus {
     unsigned confidence = 0;
     bool midFrame = false;
     bool deepAvailable = false;
+    bool iq = false;
+    unsigned lineUs = 0;
+    unsigned integratedPixels = 0;
+    unsigned repairedBlocks = 0;
 };
 // Row events borrow WefaxWidth grayscale pixels until the callback returns.
+// RefinedBlock uses row * blocksPerRow + block, followed by 16 pixels and 16 validity bytes.
 using WefaxSink = void (*)(void* context, WefaxEvent event, unsigned row, const std::uint8_t* pixels);
 
 class WefaxStream {

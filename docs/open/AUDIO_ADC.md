@@ -82,6 +82,8 @@ Po kliknutí se příjem spustí. Panel může zobrazit start APT ještě před 
 
 Panel a `/digital.json` ukazují odhad rychlosti, stav synchronizace a korekci AFC. Korekce v AUTO DEEP vyžaduje důkaz dvojice obrazových tónů. Pokud signál zůstává ve stavu SEARCH, zkontrolujte SSB režim a šířku audio filtru. Náhled sleduje nejnovější část snímku a AUTO DEEP může z PCM historie doplnit dostupné dřívější nebo chybějící řádky.
 
+Označení **IQ** ukazuje, že slabý signál zachytil druhý demodulátor. V tomto režimu může část řádku využít širší časovou integraci a výsledný BMP má stále 576 pixelů na řádek. AUTO DEEP může z dostupné PCM historie opravit část již zobrazeného řádku. `/digital.json` uvádí délku řádku a počty integrovaných pixelů a opravovaných bloků.
+
 Druhým kliknutím příjem ukončíte a BMP stáhnete na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Automatický příjem ukončí potvrzená koncová sekvence APT 450 Hz. Ruční začátek, ruční ukončení a přerušení se exportují jako `partial`. Při dosažení 1 200 řádků panel zobrazí limit řádků a BMP se označí jako oříznuté a částečné. [Referenční tóny a rychlosti WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
 
 ## Samostatný měřicí firmware

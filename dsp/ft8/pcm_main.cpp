@@ -399,6 +399,12 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                 std::copy_n(pixels, out.raster.width, out.raster.pixels.data() + row * out.raster.width);
                 --out.missing;
                 ++out.repaired;
+            } else if (event == ats::WefaxEvent::RefinedBlock && !out.ended) {
+                constexpr unsigned width = ats::WefaxRepairBlock, blocks = ats::WefaxWidth / width;
+                if (row / blocks < out.raster.height) {
+                    auto *target = out.raster.pixels.data() + row / blocks * out.raster.width + row % blocks * width;
+                    for (unsigned i = 0; i < width; ++i) if (pixels[width + i]) target[i] = pixels[i];
+                }
             } else if (event == ats::WefaxEvent::Finished || event == ats::WefaxEvent::Cropped) {
                 out.raster.height = std::min(out.raster.height, row);
                 out.raster.pixels.resize(out.raster.width * out.raster.height);
@@ -421,7 +427,9 @@ void replayImage(int argc, char** argv, const Replay& replay) {
         if (replay.autoDeep) {
             const auto fax = stream.status();
             std::cerr << "fax_lock=" << int(fax.lock) << " lpm=" << fax.lpm << " afc_hz=" << fax.afcHz
-                      << " confidence=" << fax.confidence << " mid_frame=" << fax.midFrame << '\n';
+                      << " confidence=" << fax.confidence << " mid_frame=" << fax.midFrame
+                      << " iq=" << fax.iq << " line_us=" << fax.lineUs << " integrated=" << fax.integratedPixels
+                      << " refined_blocks=" << fax.repairedBlocks << '\n';
         }
     }
     if (!image.raster.height) throw std::runtime_error("live replay produced no image rows");
