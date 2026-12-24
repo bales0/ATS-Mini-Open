@@ -8,11 +8,25 @@
 
 #include <stdint.h>
 #include <WString.h>
+#include "WefaxTuning.h"
 
 bool digitalRunning();
 bool digitalCzech();
 bool digitalTick();
 void digitalStop();
+enum class WefaxTuneState : uint8_t { Idle, Active, NeedsSsb, OutOfBand, TuneFailed, RestoreFailed };
+struct WefaxTuneStatus {
+  WefaxTuneState state = WefaxTuneState::Idle;
+  uint32_t nominalHz = 0;
+  wefaxTuning::Dial dial;
+  int sideband = 0;
+  bool automatic = true;
+  bool reverse = false;
+};
+WefaxTuneStatus digitalWefaxTuneStatus();
+bool digitalBeforeTune();
+void digitalTuneRecovered();
+bool applyWefaxDial(const wefaxTuning::Dial &dial, bool retune);
 void digitalDiscontinuity();
 void digitalSetRfBusy(bool busy);
 struct DigitalRfChange {

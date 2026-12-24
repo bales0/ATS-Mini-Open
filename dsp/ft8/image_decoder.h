@@ -94,14 +94,24 @@ constexpr unsigned WefaxWidth = 576;
 constexpr unsigned WefaxMaxRows = 1200;
 constexpr std::size_t WefaxRepairSamples = 12288;
 enum class WefaxEvent { AptStart, Started, Row, MissingRow, RepairedRow, Finished, Cropped, Phasing, Video };
+enum class WefaxLock : uint8_t { Search, Candidate, Lock, Holdover, End };
+struct WefaxStatus {
+    WefaxLock lock = WefaxLock::Search;
+    unsigned lpm = 0;
+    int afcHz = 0;
+    unsigned confidence = 0;
+    bool midFrame = false;
+    bool deepAvailable = false;
+};
 // Row events borrow WefaxWidth grayscale pixels until the callback returns.
 using WefaxSink = void (*)(void* context, WefaxEvent event, unsigned row, const std::uint8_t* pixels);
 
 class WefaxStream {
 public:
     WefaxStream(int rate, unsigned lpm, double slant, bool reversed, bool autoPhase,
-                WefaxSink sink, void* context, bool repair = false);
+                WefaxSink sink, void* context, bool repair = false, int horizontal = 0);
     ~WefaxStream();
+    WefaxStatus status() const;
     void push(const std::int16_t* samples, std::size_t count);
     void skip(std::size_t samples);
     void runRepair(std::int16_t* scratch, std::size_t capacity, ImageReadPcm read,

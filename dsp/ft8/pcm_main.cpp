@@ -391,7 +391,8 @@ void replayImage(int argc, char** argv, const Replay& replay) {
                                 std::string_view(argv[6]) == "1", !manual,
                                 [](void* context, ats::WefaxEvent event, unsigned row, const std::uint8_t* pixels) {
             auto& out = *static_cast<ReplayImage*>(context);
-            if (event == ats::WefaxEvent::Row || event == ats::WefaxEvent::MissingRow) {
+            if (event == ats::WefaxEvent::Started) out.partial |= row != 0;
+            else if (event == ats::WefaxEvent::Row || event == ats::WefaxEvent::MissingRow) {
                 out.row(row, pixels, false);
                 if (out.limit < ats::WefaxMaxRows && out.raster.height == out.limit) out.cropped = out.ended = true;
             } else if (event == ats::WefaxEvent::RepairedRow && !out.ended && row < out.raster.height) {
@@ -417,6 +418,11 @@ void replayImage(int argc, char** argv, const Replay& replay) {
         });
         for (unsigned i = 0; repair && !image.ended && i < 4; ++i)
             stream.runRepair(input.scratch.data(), input.scratch.size(), ImageReplayPcm::read, nullptr, &input);
+        if (replay.autoDeep) {
+            const auto fax = stream.status();
+            std::cerr << "fax_lock=" << int(fax.lock) << " lpm=" << fax.lpm << " afc_hz=" << fax.afcHz
+                      << " confidence=" << fax.confidence << " mid_frame=" << fax.midFrame << '\n';
+        }
     }
     if (!image.raster.height) throw std::runtime_error("live replay produced no image rows");
     std::cerr << "vis=" << image.vis << " rows=" << image.raster.height << " missing=" << image.missing

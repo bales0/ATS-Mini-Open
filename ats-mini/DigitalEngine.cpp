@@ -482,7 +482,7 @@ void publishWefax(void *context, ats::WefaxEvent event, unsigned row, const uint
     return;
   }
   if(event == ats::WefaxEvent::Started) {
-    state.accepted = beginImage(Mode::Wefax, generation, 0, ats::WefaxWidth, ats::WefaxMaxRows, !session.config.faxAutoPhase);
+    state.accepted = beginImage(Mode::Wefax, generation, 0, ats::WefaxWidth, ats::WefaxMaxRows, row || !session.config.faxAutoPhase);
     return;
   }
   const std::lock_guard<std::mutex> guard(imageMutex);
@@ -1899,7 +1899,7 @@ void decoderTask(void *) {
         }
       } else
         faxDecoder = std::make_unique<ats::WefaxStream>(Rate, cfg.faxLpm, cfg.faxSlant * 0.1, cfg.faxReverse,
-                                                       cfg.faxAutoPhase, publishWefax, &imageContext, bool(imageScratch));
+                                                       cfg.faxAutoPhase, publishWefax, &imageContext, bool(imageScratch), cfg.faxHorizontal);
     }
   } catch(const std::exception &) {
     session.requested = false;
@@ -2113,7 +2113,12 @@ void decoderTask(void *) {
             sstvDecoder->push(session.buffers[window.index], window.size);
             sstvAfcHz = sstvDecoder->afcHz();
           }
-          else faxDecoder->push(session.buffers[window.index], window.size);
+          else {
+            faxDecoder->push(session.buffers[window.index], window.size);
+            const auto status = faxDecoder->status();
+            const std::lock_guard<std::mutex> guard(imageMutex);
+            if(window.generation == session.generation) wefax.info.fax = status;
+          }
         } else {
           if(!continuous) navtex = {};
           decodeWindow(window, navtex);

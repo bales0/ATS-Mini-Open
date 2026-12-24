@@ -144,7 +144,9 @@ static void webStartRecording(AsyncWebServerRequest *request) {
       if(value[i] < '0' || value[i] > '9') return request->send(400, "text/plain", "Invalid duration.");
     seconds = value.toInt();
   }
-  switch(digital::startRecording(seconds, currentFrequency, currentMode)) {
+  const auto fax = digitalWefaxTuneStatus();
+  const auto dial = fax.state == WefaxTuneState::Active ? fax.dial.hz : currentFrequency;
+  switch(digital::startRecording(seconds, dial, currentMode)) {
     case digital::RecordStart::Started: return request->send(202, "text/html", webRecordingPage(true));
     case digital::RecordStart::Busy: return request->send(409, "text/plain", "Recording or download already active.");
     case digital::RecordStart::Inactive: return request->send(409, "text/plain", "Start Digital audio on the radio.");
@@ -1748,7 +1750,7 @@ void webInit()
     char rate[24] = "null", spread[24] = "null";
     if(data->adcRateIntervals) snprintf(rate, sizeof(rate), "%.3f", data->adcRateHz);
     if(data->adcRateIntervals > 1) snprintf(spread, sizeof(spread), "%.3f", data->adcRateSpreadHz);
-    char json[2560];
+    char json[2816];
     int size = snprintf(json, sizeof(json),
              "{\"adc_input_discontinuities\":%lu,\"rf_discontinuities\":%lu,\"decoder_dropped_blocks\":%lu,"
              "\"decoder_overlap_losses\":%lu,\"decoder_queue_high_water\":%lu,\"capture_max_us\":%lu,"
@@ -1799,8 +1801,20 @@ void webInit()
       if(written < 0 || written >= int(sizeof(json)) - size) return request->send(503);
       size += written;
     }
-    if(size < 0 || size + 4 > int(sizeof(json))) return request->send(503);
-    memcpy(json + size, "]}\n", 4);
+    if(size < 0 || size >= int(sizeof(json))) return request->send(503);
+    const auto fax = digitalWefaxTuneStatus();
+    const auto faxDecoder = digital::imageInfo(digital::Mode::Wefax).fax;
+    static constexpr const char *faxStates[] = {"idle", "active", "needs_ssb", "out_of_band", "tune_failed", "restore_failed"};
+    static constexpr const char *faxLocks[] = {"search", "candidate", "lock", "holdover", "end"};
+    const int written = snprintf(json + size, sizeof(json) - size,
+      "],\"wefax_tuning\":{\"state\":\"%s\",\"nominal_hz\":%lu,\"dial_hz\":%lu,\"grid_khz\":%u,"
+      "\"bfo_hz\":%d,\"sideband\":%d,\"auto_offset\":%s,\"reverse\":%s},"
+      "\"wefax_decoder\":{\"lock\":\"%s\",\"lpm\":%u,\"afc_hz\":%d,\"confidence\":%u,\"mid_frame\":%s}}\n",
+      faxStates[unsigned(fax.state)], (unsigned long)fax.nominalHz, (unsigned long)fax.dial.hz, unsigned(fax.dial.gridKhz),
+      fax.dial.bfoHz, fax.sideband, fax.automatic ? "true" : "false", fax.reverse ? "true" : "false",
+      faxLocks[unsigned(faxDecoder.lock)], faxDecoder.lpm, faxDecoder.afcHz, faxDecoder.confidence,
+      faxDecoder.midFrame ? "true" : "false");
+    if(written < 0 || written >= int(sizeof(json)) - size) return request->send(503);
     auto *response = request->beginResponse(200, "application/json", json);
     if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");

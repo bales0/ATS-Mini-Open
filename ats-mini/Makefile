@@ -24,7 +24,7 @@ HEADERS = \
 	Utils.h RdsText.h RadioFont.h RadioFontGlyphs.inc RadioCatalog.h FmReception.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
 	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxWorldBorders.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxIonosonde.h DxPropagation.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
-	$(wildcard Page*.h)
+	WefaxTuning.h $(wildcard Page*.h)
 
 SRC = \
 	Parser.cpp ParserAdhoc.cpp ParserKenwood.cpp ParserFmDx.cpp \

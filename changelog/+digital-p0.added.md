@@ -15,6 +15,8 @@ U slabého SSTV pomáhá AUTO DEEP zachovat obrysy. Pokud u Robot nebo PD nelze 
 SSTV AUTO DEEP se při slabém signálu bez hlavičky může zachytit podle několika po sobě jdoucích řádků a obnovit část obrazu už uloženou v historii.
 
 Digitální panel ukazuje rozpoznanou synchronizaci a obrazový signál během příjmu. SSTV dekóduje také Robot 72 a PD120/180/290. WEFAX ukazuje start APT a fázování, umožňuje obnovit dostupné chybějící řádky v AUTO DEEP a při stažení přerušeného faxu označuje částečný nebo oříznutý obraz.
+WEFAX lze spustit přímo z nominální frekvence vysílače. Přijímač po skončení obnoví původní ladění a při příjmu v LSB automaticky obrátí polaritu obrazu.
+WEFAX AUTO DEEP umí najít opakující se obrazové řádky i bez začátku vysílání a automaticky vybrat rychlost. Panel ukazuje stav synchronizace a korekci audio frekvence.
 
 RTTY a PSK zobrazují text dřív. RTTY DWD umožňuje zvolit zdvih 85 nebo 450 Hz a NAVTEX umí potlačit příjem nedávno dokončené zprávy. Export textových dekodérů přidává čas analyzovaného bloku a odhad kvality.
 

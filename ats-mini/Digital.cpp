@@ -3,7 +3,9 @@
 #include <Arduino.h>
 #include <AtsOpenDsp.h>
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <mutex>
 #include <new>
 #include "Common.h"
 #include "Digital.h"
@@ -49,22 +51,96 @@ StationView stationView = StationView::Waterfall;
 int visibleHistoryCount;
 dx::MapView stationMap;
 
-constexpr int TimeSyncField = 20;
-constexpr int DepthField = 21;
-constexpr int SstvFormatField = 22;
-constexpr int SstvAfcField = 23;
-constexpr int SstvRepairField = 24;
-constexpr int FaxRepairField = 25;
-constexpr int DwdShiftField = 26;
-constexpr int HellToneField = 27;
-constexpr int FramedToneField = 28;
-constexpr int Js8RateField = 29;
-constexpr int KeyboardPolarityField = 30;
-constexpr int Js8CompressionField = 31;
-constexpr int CwRepairField = 32;
-constexpr int LastField = CwRepairField;
+std::atomic<bool> faxAutoOffset{true};
+auto faxPolarity = wefaxTuning::Polarity::Auto;
+std::mutex faxTuneMutex;
+WefaxTuneStatus faxTune;
+wefaxTuning::Dial faxOriginal;
+
+void loadFaxTuning()
+{
+  static bool loaded = false;
+  if(loaded) return;
+  loaded = true;
+  Preferences settings;
+  if(!settings.begin("wefax", true, STORAGE_PARTITION)) return;
+  faxAutoOffset = settings.getBool("autoOffset", true);
+  const auto polarity = settings.getUChar("polarity", 0);
+  if(polarity <= uint8_t(wefaxTuning::Polarity::Reverse)) faxPolarity = wefaxTuning::Polarity(polarity);
+}
+
+void publishFaxTune(const WefaxTuneStatus &status)
+{
+  const std::lock_guard<std::mutex> lock(faxTuneMutex);
+  faxTune = status;
+}
+
+bool restoreFaxTune()
+{
+  // The receiver thread is the sole writer; web diagnostics take a locked copy.
+  auto tune = faxTune;
+  if(tune.state != WefaxTuneState::Active) return tune.state != WefaxTuneState::RestoreFailed;
+  const auto original = faxOriginal;
+  faxOriginal = {};
+  if(original.hz && !applyWefaxDial(original, original.gridKhz != tune.dial.gridKhz)) {
+    tune.state = WefaxTuneState::RestoreFailed;
+    tune.dial = {};
+    publishFaxTune(tune);
+    return false;
+  }
+  publishFaxTune({});
+  return true;
+}
+
+bool prepareFaxTune(digital::Config &active)
+{
+  loadFaxTuning();
+  const int sideband = currentMode == USB ? 1 : currentMode == LSB ? -1 : 0;
+  active.faxReverse = wefaxTuning::reverse(faxPolarity, sideband);
+  WefaxTuneStatus tune{WefaxTuneState::Active, currentFrequency, {}, sideband, faxAutoOffset, active.faxReverse};
+  if(!faxAutoOffset) {
+    tune.dial.hz = currentFrequency;
+  } else if(!sideband) {
+    tune.state = WefaxTuneState::NeedsSsb;
+  } else {
+    const auto *band = getCurrentBand();
+    const int calibration = sideband > 0 ? band->usbCal : band->lsbCal;
+    const auto original = wefaxTuning::plan(currentFrequency, band->minimumFreq, band->maximumFreq, calibration, sideband, false);
+    const auto target = wefaxTuning::plan(currentFrequency, band->minimumFreq, band->maximumFreq, calibration, sideband, true);
+    if(!original.hz || !target.hz) tune.state = WefaxTuneState::OutOfBand;
+    else if(!applyWefaxDial(target, target.gridKhz != original.gridKhz)) {
+      const bool restored = applyWefaxDial(original, true);
+      tune.state = restored ? WefaxTuneState::TuneFailed : WefaxTuneState::RestoreFailed;
+      if(restored) tune.dial = original;
+    } else {
+      faxOriginal = original;
+      tune.dial = target;
+    }
+  }
+  publishFaxTune(tune);
+  if(tune.state != WefaxTuneState::Active) return false;
+  digital::setDial(tune.dial.hz, sideband);
+  return true;
+}
+
+constexpr int FaxOffsetField = 20;
+constexpr int TimeSyncField = 21;
+constexpr int DepthField = 22;
+constexpr int SstvFormatField = 23;
+constexpr int SstvAfcField = 24;
+constexpr int SstvRepairField = 25;
+constexpr int FaxRepairField = 26;
+constexpr int DwdShiftField = 27;
+constexpr int HellToneField = 28;
+constexpr int FramedToneField = 29;
+constexpr int Js8RateField = 30;
+constexpr int KeyboardPolarityField = 31;
+constexpr int Js8CompressionField = 32;
+constexpr int CwRepairField = 33;
+constexpr int FaxHorizontalField = 34;
+constexpr int LastField = FaxHorizontalField;
 constexpr const char *js8Rates[] = {"Normal", "Slow", "Fast", "JS8 40"};
-constexpr unsigned faxRates[] = {60, 90, 100, 120, 180, 240};
+constexpr unsigned faxRates[] = {0, 60, 90, 100, 120, 180, 240};
 constexpr int sstvFormats[] = {ats::SstvNoMidFrame, ats::SstvAutoMidFrame, 8, 12, 44, 40, 60, 56, 95, 96, 94};
 constexpr int ChartX = 8;
 constexpr int ChartY = 37;
@@ -184,6 +260,8 @@ const char *fieldName(int index) {
     case SstvAfcField: return "SSTV AFC";
     case SstvRepairField: return tr("SSTV row repair", "SSTV oprava radku");
     case FaxRepairField: return tr("WEFAX row repair", "WEFAX oprava radku");
+    case FaxOffsetField: return tr("WEFAX Auto offset", "WEFAX auto posun");
+    case FaxHorizontalField: return tr("WEFAX horizontal", "WEFAX posun obrazu");
     case DwdShiftField: return tr("DWD shift", "DWD zdvih");
     case HellToneField: return tr("Feld Hell tone", "Ton Feld Hell");
     case FramedToneField: return tr("Receive audio center", "Audio stred prijmu");
@@ -228,9 +306,15 @@ void fieldValue(int index, char *out, size_t size) {
       else snprintf(out, size, "%s", tr("All", "Vse"));
       break;
     }
-    case 16: snprintf(out, size, "%u LPM", settings.faxLpm); break;
+    case 16:
+      if(settings.faxLpm) snprintf(out, size, "%u LPM", settings.faxLpm);
+      else snprintf(out, size, "%s", settings.faxRepair && settings.faxAutoPhase ? "AUTO" : "120 (NORMAL)");
+      break;
     case 17: snprintf(out, size, "%s", settings.faxAutoPhase ? tr("Phasing", "Fazovani") : tr("Manual", "Rucne")); break;
-    case 18: snprintf(out, size, "%s", settings.faxReverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
+    case 18: snprintf(out, size, "%s", faxPolarity == wefaxTuning::Polarity::Auto ? "Auto" :
+      faxPolarity == wefaxTuning::Polarity::Reverse ? tr("Reverse", "Obracena") : tr("Normal", "Normalni")); break;
+    case FaxOffsetField: snprintf(out, size, "%s", faxAutoOffset ? "ON" : "OFF"); break;
+    case FaxHorizontalField: snprintf(out, size, "%+d px", settings.faxHorizontal); break;
     case 19: snprintf(out, size, "%+.1f px", settings.faxSlant * 0.1); break;
     case TimeSyncField: snprintf(out, size, "%s", syncModes[unsigned(settings.timeSync)]); break;
     case DepthField: snprintf(out, size, "%s", depths[unsigned(settings.depth)]); break;
@@ -304,12 +388,25 @@ void adjust(int amount) {
       break;
     }
     case 16: {
-      const auto index = std::find(faxRates, faxRates + 6, settings.faxLpm) - faxRates;
-      settings.faxLpm = faxRates[std::clamp(int(index) + amount, 0, 5)];
+      const auto index = std::find(std::begin(faxRates), std::end(faxRates), settings.faxLpm) - faxRates;
+      settings.faxLpm = faxRates[std::clamp(int(index) + amount, 0, int(std::size(faxRates)) - 1)];
       break;
     }
     case 17: settings.faxAutoPhase = !settings.faxAutoPhase; break;
-    case 18: settings.faxReverse = !settings.faxReverse; break;
+    case 18: {
+      faxPolarity = wefaxTuning::Polarity(std::clamp(int(faxPolarity) + amount, 0, 2));
+      Preferences preferences;
+      if(preferences.begin("wefax", false, STORAGE_PARTITION)) preferences.putUChar("polarity", uint8_t(faxPolarity));
+      break;
+    }
+    case FaxOffsetField: {
+      const bool next = amount > 0;
+      if(faxAutoOffset == next) break;
+      faxAutoOffset = next;
+      Preferences preferences;
+      if(preferences.begin("wefax", false, STORAGE_PARTITION)) preferences.putBool("autoOffset", faxAutoOffset);
+      break;
+    }
     case 19: settings.faxSlant = std::clamp(settings.faxSlant + amount, -40, 40); break;
     case TimeSyncField: settings.timeSync = digital::TimeSync(std::clamp(int(settings.timeSync) + amount, 0, 2)); break;
     case DepthField: {
@@ -329,6 +426,7 @@ void adjust(int amount) {
     case SstvRepairField: settings.sstvRepair = !settings.sstvRepair; break;
     case CwRepairField: settings.cwRepair = amount > 0; break;
     case FaxRepairField: settings.faxRepair = !settings.faxRepair; break;
+    case FaxHorizontalField: settings.faxHorizontal = std::clamp(int(settings.faxHorizontal) + amount * 4, -288, 288); break;
     case DwdShiftField: settings.dwdShift = settings.dwdShift == 450 ? 85 : 450; break;
     case HellToneField: settings.hellTone = std::clamp(settings.hellTone + 10 * amount, 300, 2900); break;
     case FramedToneField:
@@ -555,7 +653,7 @@ void drawImage(const digital::Snapshot &data) {
       for(unsigned x = 0; x < digital::ImagePreviewWidth; ++x) pixels[x] = colors[x];
       spr.pushImage(ChartX, ImageY + y, digital::ImagePreviewWidth, 1, pixels);
     }
-    if(fax) snprintf(line, sizeof(line), "WEFAX  %u LPM", settings.faxLpm);
+    if(fax) snprintf(line, sizeof(line), "WEFAX  %u LPM", image.fax.lpm ? image.fax.lpm : settings.faxLpm);
     else snprintf(line, sizeof(line), "%s  VIS %u", ats::sstvName(image.vis), image.vis);
     drawText(line, InfoX, ImageY);
     snprintf(line, sizeof(line), "%u / %u", image.rows, image.limit);
@@ -609,6 +707,34 @@ void drawImage(const digital::Snapshot &data) {
   } else {
     drawText(tr("Click: start   Hold: settings", "Klik: start   Drzet: nastaveni"), ChartX, 160, FONT_DEFAULT);
   }
+  if(fax) {
+    if(active) {
+      static constexpr const char *locks[] = {"SEARCH", "CANDIDATE", "LOCK", "HOLDOVER", "END"};
+      if(settings.faxRepair && !image.fax.deepAvailable && settings.faxAutoPhase)
+        snprintf(line, sizeof(line), "NORMAL (PSRAM)");
+      else snprintf(line, sizeof(line), "%s %+d Hz %u%%", locks[unsigned(image.fax.lock)], image.fax.afcHz, image.fax.confidence);
+      drawText(line, InfoX, ImageY + 55, FONT_DEFAULT);
+      if(image.fax.midFrame) drawText(tr("Phase uncertain", "Faze nejista"), InfoX, ImageY + 73, FONT_DEFAULT);
+    }
+    const auto tune = digitalWefaxTuneStatus();
+    const uint32_t nominal = tune.nominalHz ? tune.nominalHz : currentFrequency;
+    snprintf(line, sizeof(line), "RF %lu.%03lu kHz", (unsigned long)(nominal / 1000), (unsigned long)(nominal % 1000));
+    drawText(line, InfoX, ImageY + 81, FONT_DEFAULT);
+    if(tune.state == WefaxTuneState::Active) {
+      snprintf(line, sizeof(line), "%s %lu.%03lu kHz", tune.sideband > 0 ? "USB" : tune.sideband < 0 ? "LSB" : "Dial",
+               (unsigned long)(tune.dial.hz / 1000), (unsigned long)(tune.dial.hz % 1000));
+      drawText(line, InfoX, ImageY + 93, FONT_DEFAULT);
+      drawText(tune.reverse ? tr("Reverse polarity", "Obracena polarita") : tr("Normal polarity", "Normalni polarita"),
+               InfoX, ImageY + 105, FONT_DEFAULT);
+    } else {
+      const char *status = tune.state == WefaxTuneState::RestoreFailed ? tr("Restore failed", "Navrat selhal") :
+                           tune.state == WefaxTuneState::TuneFailed ? tr("Tuning failed", "Ladeni selhalo") :
+                           tune.state == WefaxTuneState::OutOfBand ? tr("Offset outside band", "Posun mimo pasmo") :
+                           faxAutoOffset && !isSSB() ? tr("Select USB or LSB", "Zvolte USB nebo LSB") :
+                           faxAutoOffset ? "Auto offset ON" : "Auto offset OFF";
+      drawText(status, InfoX, ImageY + 93, FONT_DEFAULT);
+    }
+  }
 }
 
 void drawHell(const digital::Snapshot &data) {
@@ -659,18 +785,32 @@ void drawSetup() {
 }
 
 void openSetup() {
+  loadFaxTuning();
   setupMenu = true;
   editing = false;
   option = digital::usesTimeSync(settings.mode) ? TimeSyncField :
            settings.mode == Mode::Cw ? CwRepairField :
            settings.mode == Mode::Js8 ? Js8RateField : digital::isTunedDecoder(settings.mode) ? FramedToneField :
            settings.mode == Mode::FeldHell ? HellToneField :
-           settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? 16 : 0;
+           settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? FaxOffsetField : 0;
 }
 
 } // namespace
 
 bool digitalRunning() { return digital::running(); }
+WefaxTuneStatus digitalWefaxTuneStatus() {
+  const std::lock_guard<std::mutex> lock(faxTuneMutex);
+  auto status = faxTune;
+  if(status.state == WefaxTuneState::Idle) status.automatic = faxAutoOffset;
+  return status;
+}
+bool digitalBeforeTune() {
+  if(faxTune.state == WefaxTuneState::Active) digitalStop();
+  return faxTune.state != WefaxTuneState::RestoreFailed;
+}
+void digitalTuneRecovered() {
+  if(faxTune.state != WefaxTuneState::Idle) publishFaxTune({});
+}
 bool digitalCzech() { return czech; }
 void digitalDiscontinuity() { digital::invalidate(); }
 void digitalSetRfBusy(bool busy) {
@@ -688,12 +828,14 @@ void digitalSetRfBusy(bool busy) {
 void digitalStop() {
   digital::stop();
   receiverCaptureAudio(false);
+  restoreFaxTune();
 }
 
 bool digitalWatchStart(uint8_t decoder, uint32_t hz)
 {
   if(decoder < 1 || decoder > 3 || !usesAdc1Audio() || rfDepth || !digital::idle() ||
      !clockGetDate(nullptr, nullptr, nullptr, nullptr)) return false;
+  if(!restoreFaxTune()) return false;
   const auto configMode = decoder == 1 ? Mode::Ft8 : decoder == 2 ? Mode::Ft4 : Mode::Wspr;
   auto config = settings;
   config.mode = configMode;
@@ -719,9 +861,13 @@ bool digitalWatchIdle() { return digital::idle(); }
 
 bool digitalTick() {
   if(!usesAdc1Audio()) return false;
+  loadFaxTuning();
   if(currentCmd != CMD_DIGITAL && watchMode == Mode::Back && digitalRunning()) digitalStop();
   digital::poll(clockAvailable());
-  if(!digitalRunning()) receiverCaptureAudio(false);
+  if(!digitalRunning()) {
+    receiverCaptureAudio(false);
+    restoreFaxTune();
+  }
   static uint32_t logAt, logSequence, logOptInSequence;
   static bool autoWasEnabled = false;
   const bool autoEnabled = dx::autoLog();
@@ -802,6 +948,8 @@ bool digitalClick(bool shortPress) {
   } else if(shortPress) openSetup();
   else if(settings.mode == Mode::Back) currentCmd = CMD_NONE;
   else if(!rfDepth && !dx::conditionsBusy() && !etmActive()) {
+    // APT can end on the decoder task between two receiver-loop ticks.
+    if(!restoreFaxTune()) return true;
     row = 0;
     cwBrowse = false;
     visibleHistoryCount = 0;
@@ -810,12 +958,15 @@ bool digitalClick(bool shortPress) {
     if(digital::hasStationFields(settings.mode)) dxHome = dx::home();
     digital::setDial(currentFrequency, currentMode == USB ? 1 : currentMode == LSB ? -1 : 0);
     auto active = settings;
+    if(active.mode == Mode::Wefax && !active.faxLpm && (!active.faxRepair || !active.faxAutoPhase)) active.faxLpm = 120;
+    if(active.mode == Mode::Wefax && !prepareFaxTune(active)) return true;
     if(active.mode == Mode::Cw) {
       if(active.cwRepair && active.cwDeepTone != UINT16_MAX) active.cwTone = active.cwDeepTone;
       if(isSSB()) active.cwAcquireUpper = std::min(unsigned(getCurrentBandwidth()->hz), unsigned(ats::CwAcquisition::maxTone));
       if(active.cwTone > active.cwAcquireUpper) active.cwTone = 0;
     }
     if(digital::start(active)) receiverCaptureAudio(true);
+    else restoreFaxTune();
   }
   return true;
 }

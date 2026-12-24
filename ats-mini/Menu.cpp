@@ -1038,6 +1038,7 @@ static void doDspPatches(int16_t enc)
 void doCal(int16_t enc)
 {
 #ifdef ATS_ADC1_MOD
+  digitalBeforeTune();
   DigitalRfChange audioChange;
 #endif
   if (currentMode == USB)
@@ -1283,7 +1284,13 @@ bool setVfoFrequency(uint8_t index, uint32_t freq, int8_t preferredMode)
   vfo.freq = freq / resolution * resolution;
   if(!validVfo(vfo)) return false;
   if(vfo.freq == previous.freq && vfo.band == previous.band && vfo.mode == previous.mode &&
-     vfo.stepIdx == previous.stepIdx && vfo.bandwidthIdx == previous.bandwidthIdx) return true;
+     vfo.stepIdx == previous.stepIdx && vfo.bandwidthIdx == previous.bandwidthIdx) {
+#ifdef ATS_ADC1_MOD
+    if(index == vfoIdx && digitalWefaxTuneStatus().state == WefaxTuneState::RestoreFailed)
+      return applyFrequency(vfo.freq);
+#endif
+    return true;
+  }
 
   if(index != vfoIdx)
   {
@@ -2123,6 +2130,9 @@ bool clickHandler(uint16_t cmd, bool shortPress)
 
 void selectBand(uint8_t idx, bool drawLoadingPatch)
 {
+#ifdef ATS_ADC1_MOD
+  digitalBeforeTune();
+#endif
   // Silence clicks during reconfiguration using the configured hardware mute method.
   // https://github.com/esp32-si4732/ats-mini/discussions/103
   muteOn(MUTE_TEMP, true);

@@ -5,6 +5,7 @@
 #include <Arduino.h>
 #include "Common.h"
 #include "Digital.h"
+#include "WefaxTuning.h"
 #include "InternetRadio.h"
 #include <Wire.h>
 #include "Rotary.h"
@@ -394,25 +395,42 @@ uint16_t getReceiverFrequency(uint32_t freq)
   if(isSSB())
   {
     const Band *band = getCurrentBand();
-    const uint32_t spacing = 2 * MAX_BFO;
-    freq = ((freq + MAX_BFO) / spacing) * spacing;
-    freq = constrain(freq, band->minimumFreq, band->maximumFreq);
+    static_assert(MAX_BFO == wefaxTuning::gridHalfHz);
+    freq = wefaxTuning::nearestGrid(freq, band->minimumFreq, band->maximumFreq);
   }
   return freqFromHz(freq, currentMode);
 }
 
 int getCurrentBFO()
 {
+#ifdef ATS_ADC1_MOD
+  const auto fax = digitalWefaxTuneStatus();
+  if(fax.state == WefaxTuneState::Active && fax.dial.gridKhz)
+    return int32_t(fax.dial.hz) - int32_t(fax.dial.gridKhz) * 1000;
+#endif
   return isSSB()? (int32_t)currentFrequency - (int32_t)freqToHz(getReceiverFrequency(currentFrequency), currentMode) : 0;
 }
+
+static void setDialBFOValue(int hz) { rx.setSSBBfo(hz); }
 
 void setDialBFO(uint32_t hz)
 {
   const Band *band = getCurrentBand();
   int calibration = currentMode == USB? band->usbCal : currentMode == LSB? band->lsbCal : 0;
   const int offset = int32_t(hz) - int32_t(freqToHz(getReceiverFrequency(hz), currentMode));
-  rx.setSSBBfo(-(offset + calibration));
+  setDialBFOValue(-(offset + calibration));
 }
+
+#ifdef ATS_ADC1_MOD
+bool applyWefaxDial(const wefaxTuning::Dial &dial, bool retune)
+{
+  DigitalRfChange audioChange;
+  if(retune && !rx.setFrequencyConfirmed(dial.gridKhz)) return false;
+  if(retune) doAgc(0);
+  setDialBFOValue(dial.bfoHz);
+  return rx.getProperty(SSB_BFO) == uint16_t(dial.bfoHz);
+}
+#endif
 
 //
 // Switch radio to given band
@@ -420,6 +438,7 @@ void setDialBFO(uint32_t hz)
 bool useBand(Band *band, bool confirmFm, bool localFm)
 {
 #ifdef ATS_ADC1_MOD
+  digitalBeforeTune();
   DigitalRfChange audioChange;
 #endif
   // Convert the saved Hz frequency to receiver units and restore SSB fine tuning.
@@ -511,6 +530,9 @@ bool useBand(Band *band, bool confirmFm, bool localFm)
   // Clear signal strength readings
   rssi = 0;
   snr  = 0;
+#ifdef ATS_ADC1_MOD
+  digitalTuneRecovered();
+#endif
   return true;
 }
 
@@ -541,9 +563,12 @@ bool updateFrequency(int64_t newFreq, bool wrap)
 
   uint16_t receiverFreq = getReceiverFrequency(newFreq);
 #ifdef ATS_ADC1_MOD
+  const bool forceTune = !digitalBeforeTune();
   DigitalRfChange audioChange;
+#else
+  constexpr bool forceTune = false;
 #endif
-  if(!isSSB() || receiverFreq != getReceiverFrequency(currentFrequency))
+  if(forceTune || !isSSB() || receiverFreq != getReceiverFrequency(currentFrequency))
   {
     if(!rx.setFrequencyConfirmed(receiverFreq)) return false;
     if(isSSB()) doAgc(0);
@@ -557,6 +582,9 @@ bool updateFrequency(int64_t newFreq, bool wrap)
   currentFrequency = isSSB()? newFreq : freqToHz(receiverFreq, currentMode);
   if(isSSB()) setDialBFO(currentFrequency);
   band->currentFreq = currentFrequency;
+#ifdef ATS_ADC1_MOD
+  digitalTuneRecovered();
+#endif
   return true;
 }
 

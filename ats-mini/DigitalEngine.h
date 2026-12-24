@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdlib>
 #include <memory>
+#include <AtsOpenDsp.h>
 
 class String;
 namespace ats { enum class CwSync : uint8_t; }
@@ -71,6 +72,7 @@ struct Config {
   uint8_t afc = 30;
   unsigned faxLpm = 120;
   int8_t faxSlant = 0; // Tenths of a pixel per line.
+  int16_t faxHorizontal = 0;
   bool faxReverse = false;
   bool faxAutoPhase = true;
   bool faxRepair = false;
@@ -192,6 +194,7 @@ struct ImageInfo {
   int afcHz = 0;
   bool deepActive = false;
   bool grayscale = false;
+  ats::WefaxStatus fax{};
 };
 
 struct ReceivedImage {

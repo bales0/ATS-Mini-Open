@@ -644,24 +644,24 @@ struct SstvRows {
     }
 };
 
-double faxLeading(const FmTrace& trace, double t) {
-    const double before = trace.hz(t - 0.004), after = trace.hz(t + 0.004);
+double faxLeading(const FmTrace& trace, double t, double offset = 0) {
+    const double before = trace.hz(t - 0.004) - offset, after = trace.hz(t + 0.004) - offset;
     if (near(before, 1500, 170) && after >= 1810 && after <= 2750) return 2300;
     if (near(before, 2300, 240) && after >= 1120 && after <= 1790) return 1500;
     return 0;
 }
 
-bool faxPulse(const FmTrace& trace, double at, double line, double pulse, bool tracking = false) {
-    if (!tracking && faxLeading(trace, at) != pulse) return false;
-    if (tracking && !near(trace.hz(at - .035 * line), 3800 - pulse, pulse == 2300 ? 190 : 255))
+bool faxPulse(const FmTrace& trace, double at, double line, double pulse, bool tracking = false, double afc = 0) {
+    if (!tracking && faxLeading(trace, at, afc) != pulse) return false;
+    if (tracking && !near(trace.hz(at - .035 * line) - afc, 3800 - pulse, pulse == 2300 ? 190 : 255))
         return false;
     unsigned foreground = 0, background = 0;
     for (double offset : {.010, .020, .030, .040, .046}) {
-        const double hz = trace.hz(at + offset * line);
+        const double hz = trace.hz(at + offset * line) - afc;
         foreground += pulse == 2300 ? hz >= 1810 && hz <= 2750 : hz >= 1120 && hz <= 1790;
     }
     for (double offset : {.085, .20, .34, .48, .62, .76, .9})
-        background += near(trace.hz(at + offset * line), 3800 - pulse, pulse == 2300 ? 175 : 235);
+        background += near(trace.hz(at + offset * line) - afc, 3800 - pulse, pulse == 2300 ? 175 : 235);
     return foreground >= 3 && background >= (tracking ? 5 : 6);
 }
 
@@ -708,14 +708,14 @@ struct FaxPhase {
     double search = .003, first = 0, last = 0, pulse = 0, offset = 0;
     unsigned matched = 0, intervals = 0, misses = 0;
 
-    bool find(const FmTrace& trace, double duration, WefaxSink sink = nullptr, void* context = nullptr) {
+    bool find(const FmTrace& trace, double duration, WefaxSink sink = nullptr, void* context = nullptr, double afc = 0) {
         while (true) {
             if (!matched) {
                 if (search + .90 * nominal >= duration) return false;
                 const double candidate = search;
                 search += .001;
-                pulse = faxLeading(trace, candidate);
-                if (pulse && faxPulse(trace, candidate, nominal, pulse)) {
+                pulse = faxLeading(trace, candidate, afc);
+                if (pulse && faxPulse(trace, candidate, nominal, pulse, false, afc)) {
                     matched = 1;
                     intervals = misses = 0;
                     first = last = candidate;
@@ -729,7 +729,7 @@ struct FaxPhase {
             for (int step = 0; step <= 20 && !edge; ++step) {
                 for (int direction : {-1, 1}) {
                     const double candidate = expected + direction * step * .001;
-                    if (faxPulse(trace, candidate, nominal, pulse, true)) { edge = candidate; break; }
+                    if (faxPulse(trace, candidate, nominal, pulse, true, afc)) { edge = candidate; break; }
                 }
             }
             if (edge) {
@@ -737,8 +737,8 @@ struct FaxPhase {
                 intervals += misses + 1;
                 misses = 0;
                 line = std::clamp((last - first) / intervals, nominal * .994, nominal * 1.006);
-                const double foreground = trace.hz(edge + .026 * line) - pulse;
-                const double background = trace.hz(edge + .52 * line) - (3800 - pulse);
+                const double foreground = trace.hz(edge + .026 * line) - pulse - afc;
+                const double background = trace.hz(edge + .52 * line) - (3800 - pulse) - afc;
                 if (near(foreground, background, 65) && std::abs(foreground) < 200)
                     offset += .20 * ((foreground + background) * .5 - offset);
                 ++matched;
@@ -1636,11 +1636,129 @@ Raster decodeSstv(AudioView input) {
     return result;
 }
 
+struct FaxAcquisition {
+    static constexpr unsigned Steps = 480;
+    static constexpr unsigned PerSecond = 100;
+    static constexpr std::array<unsigned, 6> Rates{60, 90, 100, 120, 180, 240};
+    std::array<uint16_t, Steps> tones{};
+    std::array<FaxPhase, Rates.size()> phases{{{1.}, {60. / 90}, {.6}, {.5}, {60. / 180}, {.25}}};
+    unsigned tick = 0, count = 0, candidate = 0, repeats = 0, confidence = 0;
+    double offset = 0;
+    bool paired = false;
+
+    unsigned tone(unsigned age) const { return tones[(tick - age + Steps - 1) % Steps]; }
+
+    void sample(const FmTrace &trace, double time) {
+        const auto limit = unsigned(time * PerSecond);
+        while (tick < limit) {
+            const double hz = trace.hz((tick + .5) / PerSecond);
+            tones[tick++ % Steps] = hz >= 900 && hz <= 2910 ? std::lround(hz) : 0;
+            count = std::min(count + 1, Steps);
+        }
+    }
+
+    bool findOffset() {
+        constexpr unsigned bins = 81;
+        std::array<unsigned, bins> histogram{};
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned hz = tone(i);
+            if (hz >= 900 && hz < 2925) ++histogram[(hz - 900) / 25];
+        }
+        const auto support = [&](unsigned bin) {
+            return histogram[bin - 1] + histogram[bin] + histogram[bin + 1];
+        };
+        unsigned best = 0, pick = 0;
+        for (unsigned i = 4; i <= 44; ++i) {
+            const unsigned weight = std::min(support(i), support(i + 32));
+            if (weight > best) { best = weight; pick = i; }
+        }
+        if (best < std::max(5u, count / 28)) return false;
+        double sum[2]{};
+        unsigned hits[2]{};
+        for (unsigned i = 0; i < count; ++i) {
+            const unsigned hz = tone(i);
+            for (int end = 0; end < 2; ++end) {
+                const double center = 912.5 + 25 * pick + 800 * end;
+                if (std::abs(hz - center) < 38) { sum[end] += hz; ++hits[end]; }
+            }
+        }
+        if (!hits[0] || !hits[1]) return false;
+        const double low = sum[0] / hits[0], high = sum[1] / hits[1];
+        if (std::abs(high - low - 800) > 38) return false;
+        const double estimate = std::clamp((high + low) / 2 - 1900, -500.0, 500.0);
+        offset = paired ? offset + std::clamp((estimate - offset) * .2, -8.0, 8.0) : estimate;
+        paired = true;
+        return true;
+    }
+
+    double similarity(double lag) const {
+        const auto whole = unsigned(lag);
+        const double fraction = lag - whole;
+        unsigned overlap = 0, middle = 0, edges = 0;
+        std::array<unsigned, 7> levels{};
+        double error = 0, energy = 0;
+        for (unsigned i = 1; i + whole + 1 < count; ++i) {
+            const auto one = tone(i), two = tone(i + whole), three = tone(i + whole + 1), prior = tone(i - 1);
+            if (!two || (fraction && !three)) continue;
+            const double a = one - offset, b = two + fraction * (int(three) - int(two)) - offset;
+            if (a < 1430 || a > 2370 || b < 1430 || b > 2370) continue;
+            ++overlap;
+            if (a >= 1620 && a < 2180) {
+                ++middle;
+                ++levels[unsigned(a - 1620) / 80];
+            }
+            edges += prior && std::abs(int(one) - int(prior)) >= 90;
+            error += (a - b) * (a - b);
+            energy += (a - 1900) * (a - 1900) + (b - 1900) * (b - 1900);
+        }
+        const auto contrastLevels = std::count_if(levels.begin(), levels.end(), [overlap](unsigned samples) {
+            return samples >= std::max(3u, overlap / 60);
+        });
+        if (overlap < (count - lag) * .80 || middle < overlap / 10 || contrastLevels < 4 ||
+            edges < 6 || energy < overlap * 15000.) return 0;
+        return std::max(0.0, 1 - error / energy);
+    }
+
+    unsigned acquire(unsigned fixedLpm) {
+        if (count < 450 || !paired) return 0;
+        constexpr double minimum = .89;
+        double best = minimum;
+        unsigned rate = 0;
+        for (unsigned lpm : Rates) {
+            if (fixedLpm && fixedLpm != lpm) continue;
+            const double lag = 6000.0 / lpm;
+            const double score = std::min(similarity(lag), similarity(2 * lag));
+            const bool harmonic = rate && lpm % rate == 0;
+            if (score >= minimum && score >= best - (harmonic ? .055 : .015)) { best = score; rate = lpm; }
+        }
+        confidence = rate ? unsigned(best * 100) : 0;
+        repeats = rate && rate == candidate ? repeats + 1 : unsigned(rate != 0);
+        candidate = rate;
+        return repeats >= 3 ? rate : 0;
+    }
+
+    double boundary(double line) const {
+        const unsigned lag = std::lround(line * PerSecond);
+        double best = 0;
+        unsigned phase = 0;
+        for (unsigned i = 0; i < lag; ++i) {
+            double edge = 0;
+            for (unsigned age = i; age + 1 < count; age += lag) {
+                const auto a = tone(age), b = tone(age + 1);
+                if (a && b) edge += int(a) - int(b);
+            }
+            if (std::abs(edge) > best) { best = std::abs(edge); phase = i; }
+        }
+        return (tick - phase - 1.) / PerSecond;
+    }
+};
+
 struct WefaxStream::Impl {
     // Even a 60 LPM line and a 125 ms service interval fit at the maximum crossing rate.
     static constexpr std::size_t ToneCapacity = 8192;
     FmTrace trace;
     const double slant;
+    const unsigned horizontal;
     const bool reversed, autoPhase, repairEnabled;
     WefaxSink sink;
     void* context;
@@ -1648,29 +1766,36 @@ struct WefaxStream::Impl {
     unsigned samplesUntilService;
     std::array<std::uint8_t, WefaxWidth> pixels{};
     FaxPhase phasing;
+    std::unique_ptr<FaxAcquisition> deep;
+    const unsigned selectedLpm;
+    unsigned detectedLpm = 0, batches = 0, weakRows = 0;
+    bool midFrame = false;
+    double phaseAfc = 0;
     double next = 0, gapStart = 0, gapEnd = 0;
     unsigned rows = 0, videoRows = 0, aptFirstRow = 0;
     double aptSeconds = 0, blackSeconds = 0;
     unsigned aptProfile = 0, aptMatches = 0;
     bool receiving = false, finished = false, seenVideo = false;
-    struct Repair { unsigned row; double start; };
+    struct Repair { unsigned row; double start, line, offset; };
     std::array<Repair, 4> repairs{};
     unsigned queued = 0;
     std::optional<WefaxEvent> ending;
     unsigned finalRows = 0;
 
-    Impl(int rate, unsigned lpm, double drift, bool reverse, bool phased, WefaxSink callback, void* user, bool repair)
-        : trace(rate, lpm == 60 ? 12288 : ToneCapacity), slant(drift), reversed(reverse), autoPhase(phased),
+    Impl(int rate, unsigned lpm, double drift, bool reverse, bool phased, WefaxSink callback, void* user, bool repair, int shift)
+        : trace(rate, lpm == 60 ? 12288 : ToneCapacity), slant(drift),
+          horizontal((shift % int(WefaxWidth) + int(WefaxWidth)) % int(WefaxWidth)), reversed(reverse), autoPhase(phased),
           repairEnabled(repair && rate == 12000),
           sink(callback), context(user), serviceInterval(rate / 8), samplesUntilService(serviceInterval),
-          phasing{60.0 / lpm} {}
+          phasing{60.0 / (lpm ? lpm : 120)},
+          deep(repairEnabled && phased ? new(std::nothrow) FaxAcquisition : nullptr), selectedLpm(lpm) {}
 
     void startEvidence(double duration) {
         constexpr double span = .075;
         if (duration < span || phasing.matched || aptMatches == 5) return;
         unsigned profile = 0;
-        if (faxAptPattern(trace, duration - span, span, 300)) profile = 576;
-        else if (faxAptPattern(trace, duration - span, span, 675)) profile = 288;
+        if (faxAptPattern(trace, duration - span, span, 300, phaseAfc)) profile = 576;
+        else if (faxAptPattern(trace, duration - span, span, 675, phaseAfc)) profile = 288;
         aptMatches = profile && profile == aptProfile ? aptMatches + 1 : unsigned(profile != 0);
         aptProfile = profile;
         if (aptMatches == 5) sink(context, WefaxEvent::AptStart, profile, nullptr);
@@ -1684,6 +1809,8 @@ struct WefaxStream::Impl {
     }
 
     double calibration() const {
+        if (deep && midFrame) return deep->offset;
+        if (deep && phasing.matched) return phaseAfc + phasing.offset;
         return std::abs(phasing.offset) >= 30 ? phasing.offset : 0;
     }
 
@@ -1732,14 +1859,15 @@ struct WefaxStream::Impl {
             if (!scratch || !read || (ending && job.row >= finalRows) || (cancel && cancel(user))) return;
             constexpr double rate = 12000;
             const auto start = static_cast<std::int64_t>(std::floor(job.start * rate)) - 12;
-            const auto end = static_cast<std::int64_t>(std::ceil((job.start + phasing.line) * rate)) + 12;
+            const auto end = static_cast<std::int64_t>(std::ceil((job.start + job.line) * rate)) + 12;
             if (start < 0 || end <= start || std::size_t(end - start) > capacity ||
                 !read(user, start, end - start, scratch)) return;
             const PhaseTrace audio(scratch, end - start, start / rate);
             unsigned observed = 0;
             for (unsigned x = 0; x < WefaxWidth; ++x) {
                 if (cancel && x % 16 == 0 && cancel(user)) return;
-                const double hz = audio.hz(faxColumn(job.start, phasing.line, x, WefaxWidth, job.row, slant)) - calibration();
+                const double hz = audio.hz(faxColumn(job.start, job.line, (x + horizontal) % WefaxWidth,
+                                                      WefaxWidth, job.row, slant)) - job.offset;
                 observed += hz >= 1300 && hz <= 2500;
                 pixels[x] = faxGray(hz, reversed);
             }
@@ -1756,14 +1884,53 @@ struct WefaxStream::Impl {
     void service() {
         if (finished) return;
         const double duration = trace.duration();
+        const bool analyse = deep && (++batches % 4 == 0);
+        if (deep && (!receiving || midFrame)) deep->sample(trace, duration);
+        if (analyse && (!receiving || midFrame)) deep->findOffset();
         if (!receiving) {
             if (autoPhase) {
+                if (deep && !phasing.matched) phaseAfc = deep->offset;
                 startEvidence(duration);
-                if (!phasing.find(trace, duration, sink, context)) return;
+                bool phased = false;
+                if (deep && !selectedLpm) {
+                    unsigned best = 0, supported = 0;
+                    for (unsigned i = 0; i < deep->phases.size(); ++i) {
+                        auto &candidate = deep->phases[i];
+                        if (candidate.find(trace, duration, nullptr, nullptr, phaseAfc) && candidate.matched > best) {
+                            best = candidate.matched;
+                            detectedLpm = FaxAcquisition::Rates[i];
+                            phasing = candidate;
+                            phased = true;
+                        }
+                        supported = std::max(supported, candidate.matched);
+                    }
+                    if (!phased) phasing.matched = supported;
+                    else sink(context, WefaxEvent::Phasing, best, nullptr);
+                } else phased = phasing.find(trace, duration, sink, context, phaseAfc);
+                if (!phased) {
+                    if (!analyse || phasing.matched >= 3 || aptMatches == 5) return;
+                    detectedLpm = deep->acquire(selectedLpm);
+                    if (!detectedLpm) return;
+                    phasing.line = 60.0 / detectedLpm;
+                    phasing.start = deep->boundary(phasing.line);
+                    midFrame = true;
+                }
             }
+            if (!detectedLpm) detectedLpm = selectedLpm ? selectedLpm : 120;
             next = phasing.start;
             receiving = true;
-            sink(context, WefaxEvent::Started, 0, nullptr);
+            sink(context, WefaxEvent::Started, unsigned(midFrame), nullptr);
+            if (midFrame) {
+                const double line = phasing.line;
+                while (next < duration - .015) next += line;
+                for (unsigned i = 3; i; --i) {
+                    const double at = next - (i + 1) * line;
+                    if (at < .01) continue;
+                    sink(context, WefaxEvent::MissingRow, rows, nullptr);
+                    repairs[queued++] = {rows++, at, line, calibration()};
+                }
+                next -= line;
+            }
         }
         const double line = phasing.line;
         while (duration >= next + line + .003) {
@@ -1789,11 +1956,14 @@ struct WefaxStream::Impl {
                 sink(context, WefaxEvent::Video, rows, nullptr);
             }
             if (gap || usable < 4) {
+                ++weakRows;
                 sink(context, WefaxEvent::MissingRow, rows, nullptr);
-                if (repairEnabled && queued < repairs.size()) repairs[queued++] = {rows, next};
+                if (repairEnabled && queued < repairs.size()) repairs[queued++] = {rows, next, line, offset};
             } else {
+                weakRows = 0;
                 for (unsigned x = 0; x < WefaxWidth; ++x)
-                    pixels[x] = faxGray(trace.hz(faxColumn(next, line, x, WefaxWidth, rows, slant)) - offset, reversed);
+                    pixels[x] = faxGray(trace.hz(faxColumn(next, line, (x + horizontal) % WefaxWidth,
+                                                          WefaxWidth, rows, slant)) - offset, reversed);
                 sink(context, WefaxEvent::Row, rows, pixels.data());
             }
             next += line;
@@ -1806,13 +1976,21 @@ struct WefaxStream::Impl {
 };
 
 WefaxStream::WefaxStream(int rate, unsigned lpm, double slant, bool reversed, bool autoPhase,
-                         WefaxSink sink, void* context, bool repair) {
-    if (!sink || lpm < 60 || lpm > 240 || !std::isfinite(slant) || std::abs(slant) > 4)
+                         WefaxSink sink, void* context, bool repair, int horizontal) {
+    if (!sink || (lpm != 0 && lpm < 60) || lpm > 240 || !std::isfinite(slant) || std::abs(slant) > 4)
         throw std::invalid_argument("invalid streaming WEFAX settings");
-    impl_ = std::make_unique<Impl>(rate, lpm, slant, reversed, autoPhase, sink, context, repair);
+    impl_ = std::make_unique<Impl>(rate, lpm, slant, reversed, autoPhase, sink, context, repair, horizontal);
 }
 
 WefaxStream::~WefaxStream() = default;
+
+WefaxStatus WefaxStream::status() const {
+    const auto &d = *impl_;
+    const auto lock = d.finished ? WefaxLock::End : d.receiving ? (d.weakRows ? WefaxLock::Holdover : WefaxLock::Lock) :
+                      (d.deep && d.deep->candidate) || d.phasing.matched ? WefaxLock::Candidate : WefaxLock::Search;
+    return {lock, d.detectedLpm, int(std::lround(d.calibration())), d.deep ? d.deep->confidence : 0,
+            d.midFrame, bool(d.deep)};
+}
 
 void WefaxStream::push(const std::int16_t* samples, std::size_t count) {
     auto& decoder = *impl_;
@@ -1834,7 +2012,11 @@ void WefaxStream::reset() {
     decoder.trace.reset();
     decoder.receiving = false;
     decoder.samplesUntilService = decoder.serviceInterval;
-    decoder.phasing = FaxPhase{decoder.phasing.nominal};
+    decoder.phasing = FaxPhase{60.0 / (decoder.selectedLpm ? decoder.selectedLpm : 120)};
+    if (decoder.deep) *decoder.deep = {};
+    decoder.detectedLpm = decoder.batches = decoder.weakRows = 0;
+    decoder.phaseAfc = 0;
+    decoder.midFrame = false;
     decoder.next = 0;
     decoder.rows = decoder.videoRows = 0;
     decoder.aptSeconds = decoder.blackSeconds = 0;
@@ -1849,6 +2031,13 @@ void WefaxStream::skip(std::size_t samples) {
     const auto now = decoder.trace.duration();
     if (decoder.gapEnd == 0 || now - decoder.gapEnd > decoder.phasing.line) decoder.gapStart = now;
     decoder.trace.skip(samples);
+    if (decoder.deep) {
+        const auto limit = unsigned(decoder.trace.duration() * FaxAcquisition::PerSecond);
+        if (limit - decoder.deep->tick >= FaxAcquisition::Steps) decoder.deep->tones.fill(0);
+        else while (decoder.deep->tick < limit) decoder.deep->tones[decoder.deep->tick++ % FaxAcquisition::Steps] = 0;
+        decoder.deep->tick = limit;
+        decoder.deep->count = decoder.deep->candidate = decoder.deep->repeats = 0;
+    }
     decoder.gapEnd = decoder.trace.duration();
 }
 

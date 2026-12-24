@@ -74,9 +74,13 @@ Hotový nebo přerušený snímek lze stáhnout na `/sstv.bmp` po přihlášení
 
 ### WEFAX
 
-Nalaďte fax v USB tak, aby střed obrazového pásma ležel okolo 1 900 Hz, a otevřete **Digital audio → WEFAX**. Výchozí režim je 120 řádků za minutu a automatický začátek podle fázovacích impulsů. V nastavení panelu lze vybrat 60, 90, 100, 120, 180 nebo 240 LPM, ruční začátek, obrácenou polaritu i korekci sklonu v desetinách pixelu na řádek. Výstupní rastr 576 pixelů na řádek je velikost uloženého vzorkování obrazu.
+Nalaďte nominální střed vysílače WEFAX podle značky a otevřete **Digital audio → WEFAX**. Výchozí **WEFAX Auto offset → ON** posune při spuštění SSB dial o −1 900 Hz v USB nebo +1 900 Hz v LSB. Panel zobrazuje nominální RF i skutečný dial. Pro ručně předladěný příjem se středem zvuku kolem 1 900 Hz zvolte **OFF**. Automatický offset v AM/FM vyžaduje ruční volbu USB nebo LSB. Po skončení příjmu se obnoví nominální ladění. Značky, pásmo a předvolby ukládají nominální RF.
 
-Po kliknutí se příjem spustí. Panel může zobrazit start APT ještě před potvrzením fázování. Pro vysílání zachycené uprostřed zvolte ruční začátek. Náhled sleduje nejnovější část snímku. Volba **Oprava řádků WEFAX → AUTO DEEP** může obnovit chybějící řádek, pokud jeho zvuk ještě zůstal v historii.
+**WEFAX polarita → Auto** použije v LSB obrácenou polaritu. **Normální** a **Obrácená** ji nastaví ručně. Výchozí režim je 120 řádků za minutu a automatický začátek podle fázovacích impulsů. V nastavení panelu lze vybrat jinou rychlost, ruční začátek a korekci sklonu v desetinách pixelu na řádek. Diagnostika `/digital.json` uvádí efektivní dial, mřížku a BFO. Nulový dial při chybě obnovy znamená nepotvrzený stav tuneru. Výstupní rastr má 576 pixelů na řádek.
+
+Po kliknutí se příjem spustí. Panel může zobrazit start APT ještě před potvrzením fázování. **Oprava řádků WEFAX → AUTO DEEP** může zahájit příjem i uprostřed vysílání, pokud se opakuje struktura obrazových řádků. **LPM → AUTO** v tomto režimu vybírá mezi 60, 90, 100, 120, 180 a 240 řádky za minutu. Výsledek bez fázování se označí jako částečný a jeho vodorovná poloha je nejistá. V nastavení ji lze korigovat volbou **WEFAX posun obrazu**. Ruční začátek je dostupný i při slabém signálu bez potvrzené synchronizace.
+
+Panel a `/digital.json` ukazují odhad rychlosti, stav synchronizace a korekci AFC. Korekce v AUTO DEEP vyžaduje důkaz dvojice obrazových tónů. Pokud signál zůstává ve stavu SEARCH, zkontrolujte SSB režim a šířku audio filtru. Náhled sleduje nejnovější část snímku a AUTO DEEP může z PCM historie doplnit dostupné dřívější nebo chybějící řádky.
 
 Druhým kliknutím příjem ukončíte a BMP stáhnete na `/wefax.bmp` přes stejné přihlášení jako u nastavení rádia. Automatický příjem ukončí potvrzená koncová sekvence APT 450 Hz. Ruční začátek, ruční ukončení a přerušení se exportují jako `partial`. Při dosažení 1 200 řádků panel zobrazí limit řádků a BMP se označí jako oříznuté a částečné. [Referenční tóny a rychlosti WEFAX](https://www.weather.gov/media/marine/WMO_386_Vol_I_2009_en.pdf#page=289)
 

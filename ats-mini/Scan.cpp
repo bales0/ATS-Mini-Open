@@ -125,6 +125,9 @@ static bool scanStore(uint32_t freq, uint8_t rssi, uint8_t snr, void *context)
 void scanRun(uint32_t centerFreq, uint32_t step)
 {
   if(!step) return;
+#ifdef ATS_ADC1_MOD
+  if(!digitalBeforeTune()) return;
+#endif
   if(!scanData)
   {
     scanData = static_cast<ScanPoint *>(ps_malloc(SCAN_POINTS * sizeof(*scanData)));

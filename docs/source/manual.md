@@ -102,6 +102,10 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 
 Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. Set **SSTV without VIS** to **AUTO** to start receiving a partial image after several consistent lines. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
 
+## WEFAX tuning
+
+Tune to the transmitter’s nominal frequency and open **Digital audio → WEFAX**. **WEFAX Auto offset** moves the dial down 1,900 Hz in USB or up 1,900 Hz in LSB during reception and restores the original tuning afterward. Use **OFF** if you have already tuned for a 1,900 Hz audio center. **Auto** polarity reverses the image tones in LSB. You can also select the polarity manually.
+
 ## Internet radio catalog
 
 Open the **Internet radio** screen and hold the encoder while turning it to browse the Radio Browser catalog. During playback, use a short press. Browse all stations or open a list by country, genre or language. Turn past the edge of a list to change pages. Choose **Play** or **Save preset**. The authenticated web page has separate catalog navigation, playlist import and export, playback diagnostics and a **Load station logo** button for the playing station.
