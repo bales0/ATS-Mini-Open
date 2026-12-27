@@ -5,21 +5,33 @@
 #include <cstdint>
 #include <string_view>
 
+namespace ats::localfm { struct PlaylistStation; }
+
 namespace internetRadio {
 
-constexpr unsigned stationCount = 16;
+constexpr unsigned stationCount = 250;
+constexpr unsigned stationGroupCount = 8;
 struct Station {
   char name[65]{};
   char url[513]{};
 };
-enum class Save { Ok, Busy, Invalid, Full, StorageError };
+enum class Save { Ok, Busy, Invalid, Full, StorageError, Changed };
+struct StationList {
+  std::uint8_t ids[stationCount]{};
+  std::uint8_t groups[stationCount]{};
+  unsigned count = 0;
+  unsigned revision = 0;
+};
 bool readStation(unsigned slot, Station& station);
-std::uint32_t stationMask();
+StationList stationList();
+unsigned snapshotStations(Station (&stations)[stationCount]);
 unsigned stationRevision();
-Save saveStation(unsigned slot, std::string_view name, std::string_view url);
+Save saveStation(unsigned slot, std::string_view name, std::string_view url, unsigned expected = UINT32_MAX);
+Save renameStation(unsigned slot, std::string_view name, unsigned expected = UINT32_MAX);
+Save arrangeStation(unsigned slot, unsigned group, int move = 0, unsigned expected = UINT32_MAX);
 Save saveCatalogStation(const Station &station, const char *uuid);
-Save savePlaylistStation(const Station &station);
-Save deleteStation(unsigned slot);
+Save savePlaylistStations(const ats::localfm::PlaylistStation *stations, unsigned count);
+Save deleteStation(unsigned slot, unsigned expected = UINT32_MAX);
 void start(unsigned slot, unsigned seconds);
 void stop();
 bool busy();
@@ -30,9 +42,17 @@ unsigned peakBufferMs();
 unsigned bufferMs();
 unsigned minimumBufferMs();
 unsigned maxReadMs();
+struct Timing {
+  unsigned dnsUs, connectUs, headersUs, decodeUs, feedUs, stopMs, restoreMs, stackFree;
+  int httpStatus;
+  const char *phase, *kind, *retryReasonEn, *retryReasonCs;
+};
+Timing timing();
 unsigned starvationCount();
 unsigned dmaUnderrunCount();
 bool requestStationLogo();
+unsigned hlsQuality();
+Save setHlsQuality(unsigned quality);
 unsigned reconnectAttempts();
 int httpStatus();
 void copyStationName(char* name, unsigned size);
@@ -46,6 +66,7 @@ std::uint32_t playbackChoice(unsigned index);
 std::uint32_t playbackChannel();
 void setPlaybackScreenVisible(bool visible);
 void startPlayback(unsigned slot);
+bool refreshPresetUrl(unsigned slot, unsigned expected = UINT32_MAX);
 bool queueCatalogPlayback(const Station &station, const char *uuid);
 void cancelCatalogPlayback();
 struct LabAudioStatus {

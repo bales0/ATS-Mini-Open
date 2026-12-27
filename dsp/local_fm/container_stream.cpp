@@ -3,6 +3,7 @@
 #ifdef ATS_INET_AAC
 #include "../../third_party/espressif-aac/esp_aac_dec.h"
 #include "../../third_party/espressif-aac/esp_audio_simple_dec.h"
+#include "../../third_party/espressif-aac/esp_audio_dec_reg.h"
 #include "../../third_party/espressif-aac/esp_flac_dec.h"
 #include "../../third_party/espressif-aac/esp_ogg_dec.h"
 #include "../../third_party/espressif-aac/esp_opus_dec.h"
@@ -12,6 +13,7 @@
 #include <algorithm>
 #include <cstring>
 #include <esp_heap_caps.h>
+#include <new>
 
 namespace ats::localfm {
 namespace {
@@ -23,18 +25,66 @@ bool registered(esp_audio_err_t status) {
     return status == ESP_AUDIO_ERR_OK || status == ESP_AUDIO_ERR_ALREADY_EXIST;
 }
 
+const esp_audio_dec_ops_t tsMp3Ops{
+    [](void*, uint32_t, void** handle) {
+        if (!handle) return ESP_AUDIO_ERR_INVALID_PARAMETER;
+        auto* memory = heap_caps_malloc(sizeof(mp3dec_t), memoryCaps);
+        if (!memory) return ESP_AUDIO_ERR_MEM_LACK;
+        *handle = new(memory) mp3dec_t{};
+        return ESP_AUDIO_ERR_OK;
+    },
+    [](void* handle, esp_audio_dec_in_raw_t* raw, esp_audio_dec_out_frame_t* frame, esp_audio_dec_info_t* info) {
+        if (!handle || !raw || !raw->buffer || !frame || !frame->buffer || !info)
+            return ESP_AUDIO_ERR_INVALID_PARAMETER;
+        raw->consumed = frame->decoded_size = frame->needed_size = 0;
+        if (raw->len < 4) return ESP_AUDIO_ERR_DATA_LACK;
+        const auto bytes = mp3FrameSize(raw->buffer);
+        if (!bytes) return ESP_AUDIO_ERR_FAIL;
+        if (raw->len < bytes) return ESP_AUDIO_ERR_DATA_LACK;
+        constexpr unsigned maximum = MINIMP3_MAX_SAMPLES_PER_FRAME * sizeof(mp3d_sample_t);
+        if (frame->len < maximum) {
+            frame->needed_size = maximum;
+            return ESP_AUDIO_ERR_BUFF_NOT_ENOUGH;
+        }
+        mp3dec_frame_info_t decoded{};
+        const int frames = mp3dec_decode_frame(static_cast<mp3dec_t*>(handle), raw->buffer, bytes,
+                                               reinterpret_cast<mp3d_sample_t*>(frame->buffer), &decoded);
+        if (decoded.frame_bytes != int(bytes)) return ESP_AUDIO_ERR_FAIL;
+        raw->consumed = bytes;
+        if (!frames) return ESP_AUDIO_ERR_CONTINUE;
+        info->sample_rate = decoded.hz;
+        info->channel = decoded.channels;
+        info->bits_per_sample = 16;
+        info->bitrate = decoded.bitrate_kbps * 1000;
+        frame->decoded_size = frames * decoded.channels * sizeof(mp3d_sample_t);
+        return ESP_AUDIO_ERR_OK;
+    },
+    [](void* handle) {
+        if (!handle) return ESP_AUDIO_ERR_INVALID_PARAMETER;
+        mp3dec_init(static_cast<mp3dec_t*>(handle));
+        return ESP_AUDIO_ERR_OK;
+    },
+    [](void* handle) {
+        heap_caps_free(handle);
+        return ESP_AUDIO_ERR_OK;
+    }
+};
+
 } // namespace
 
-bool ContainerStream::start(StreamHeaders::Content kind) {
+bool ContainerStream::start(StreamHeaders::Content kind, FrameAudioConfig frameConfig) {
     stop();
     framedFlac_ = kind == StreamHeaders::Content::FlacFrames;
+    framedOpus_ = kind == StreamHeaders::Content::OpusFrames;
+    skip_ = frameConfig.skip;
     static bool flacRegistered = false, oggRegistered = false, tsRegistered = false;
     const bool ogg = kind == StreamHeaders::Content::Ogg;
     const bool ts = kind == StreamHeaders::Content::Ts;
     if (ts) {
-        if (!tsRegistered) tsRegistered = registered(esp_aac_dec_register()) && registered(esp_ts_dec_register());
+        if (!tsRegistered) tsRegistered = registered(esp_aac_dec_register()) &&
+            registered(esp_audio_dec_register(ESP_AUDIO_TYPE_MP3, &tsMp3Ops)) && registered(esp_ts_dec_register());
         if (!tsRegistered) return false;
-    } else if (!framedFlac_) {
+    } else if (!framedFlac_ && !framedOpus_) {
         if (!flacRegistered) flacRegistered = registered(esp_flac_dec_register());
         if (ogg && !oggRegistered)
             oggRegistered = registered(esp_opus_dec_register()) && registered(esp_vorbis_dec_register()) &&
@@ -53,8 +103,13 @@ bool ContainerStream::start(StreamHeaders::Content kind) {
     input_ = static_cast<std::uint8_t*>(heap_caps_malloc(inputCapacity, memoryCaps));
     output_ = static_cast<std::uint8_t*>(heap_caps_malloc(capacity_, memoryCaps));
     if (input_ && output_) {
-        const auto opened = framedFlac_ ? esp_flac_dec_open(nullptr, 0, &decoder_) :
-                                         esp_audio_simple_dec_open(&config, &decoder_);
+        esp_opus_dec_cfg_t opus = ESP_OPUS_DEC_CONFIG_DEFAULT();
+        opus.sample_rate = 48000;
+        opus.channel = frameConfig.channels;
+        opus.enable_plc = false;
+        const auto opened = framedOpus_ ? esp_opus_dec_open(&opus, sizeof(opus), &decoder_) :
+                            framedFlac_ ? esp_flac_dec_open(nullptr, 0, &decoder_) :
+                            esp_audio_simple_dec_open(&config, &decoder_);
         if (opened == ESP_AUDIO_ERR_OK && decoder_) return true;
     }
     stop();
@@ -63,7 +118,8 @@ bool ContainerStream::start(StreamHeaders::Content kind) {
 
 void ContainerStream::stop() {
     if (decoder_) {
-        if (framedFlac_) esp_flac_dec_close(decoder_);
+        if (framedOpus_) esp_opus_dec_close(decoder_);
+        else if (framedFlac_) esp_flac_dec_close(decoder_);
         else esp_audio_simple_dec_close(decoder_);
     }
     decoder_ = nullptr;
@@ -73,7 +129,8 @@ void ContainerStream::stop() {
     begin_ = end_ = capacity_ = pending_ = cursor_ = 0;
     rate_ = channels_ = bits_ = bitrate_ = 0;
     rateBytes_ = rateFrames_ = 0;
-    eof_ = produced_ = framedFlac_ = false;
+    eof_ = produced_ = framedFlac_ = framedOpus_ = false;
+    skip_ = 0;
 }
 
 std::size_t ContainerStream::push(const std::uint8_t* input, std::size_t size) {
@@ -104,12 +161,13 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
     esp_audio_err_t result;
     std::size_t consumed = 0, needed = 0, decoded = 0;
     unsigned rate = 0, channels = 0, bits = 0, bitrate = 0;
-    if (framedFlac_) {
+    const bool framed = framedFlac_ || framedOpus_;
+    if (framed) {
         if (bytes < 2) return Step::Invalid;
         const unsigned length = unsigned(input[0]) * 256 + input[1];
-        if (length < 6 || length > inputCapacity - 2) return Step::Invalid;
+        if (length < (framedFlac_ ? 6u : 1u) || length > inputCapacity - 2) return Step::Invalid;
         if (bytes < length + 2) return eof_ ? Step::Invalid : Step::Input;
-        if (input[2] != 0xff || (input[3] & 0xfe) != 0xf8) return Step::Invalid;
+        if (framedFlac_ && (input[2] != 0xff || (input[3] & 0xfe) != 0xf8)) return Step::Invalid;
         esp_audio_dec_in_raw_t raw{};
         raw.buffer = input + 2;
         raw.len = length;
@@ -117,7 +175,8 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
         frame.buffer = output_;
         frame.len = capacity_;
         esp_audio_dec_info_t info{};
-        result = esp_flac_dec_decode(decoder_, &raw, &frame, &info);
+        result = framedOpus_ ? esp_opus_dec_decode(decoder_, &raw, &frame, &info) :
+                               esp_flac_dec_decode(decoder_, &raw, &frame, &info);
         if (result == ESP_AUDIO_ERR_OK && (raw.consumed > length || !frame.decoded_size)) return Step::Invalid;
         consumed = length + 2;
         needed = frame.needed_size;
@@ -158,9 +217,9 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
         return Step::Progress;
     }
     if (decoded > capacity_ || (result != ESP_AUDIO_ERR_OK &&
-        (framedFlac_ || (result != ESP_AUDIO_ERR_CONTINUE && result != ESP_AUDIO_ERR_DATA_LACK)))) return Step::Invalid;
+        (framed || (result != ESP_AUDIO_ERR_CONTINUE && result != ESP_AUDIO_ERR_DATA_LACK)))) return Step::Invalid;
     begin_ += consumed;
-    rateBytes_ += consumed - (framedFlac_ ? 2 : 0);
+    rateBytes_ += consumed - (framed ? 2 : 0);
     if (!decoded) {
         if (consumed) return Step::Progress;
         return eof_ || bytes == inputCapacity ? Step::Invalid : Step::Input;
@@ -177,7 +236,7 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
         }
     }
     if (rate_ && rate_ != rate) {
-        rateBytes_ = consumed - (framedFlac_ ? 2 : 0);
+        rateBytes_ = consumed - (framed ? 2 : 0);
         rateFrames_ = 0;
     }
     rate_ = rate;
@@ -190,7 +249,8 @@ Mp3Stream::Step ContainerStream::step(Mp3Stream::Sink sink, void* context) {
         if (!bitrate) bitrate_ = (std::uint64_t(rateBytes_) * 8 * rate_ / rateFrames_ + 500) / 1000;
         rateBytes_ = rateFrames_ = 0;
     }
-    cursor_ = 0;
+    cursor_ = std::min<std::size_t>(skip_, pending_);
+    skip_ -= cursor_;
     produced_ = true;
     return Step::Progress;
 }

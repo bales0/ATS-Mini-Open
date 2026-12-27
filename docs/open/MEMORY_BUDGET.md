@@ -15,13 +15,23 @@ Autonomní HF odhad přidává 4 048 B v PSRAM pro poslední sadu až 144 měře
 
 ## Internetové rádio a stahování tras HF
 
+Časová maxima internetového rádia a katalogové čítače používají pevně velké hodnoty. Diagnostika síťových fází neukládá URL. Špičky TLS, hodnotu volného zásobníku a souběh katalogu s přehráváním je nutné změřit na přijímači.
+
+Přednačtení drží nejvýše jednu další sadu 20 výsledků v PSRAM pro displej a jednu pro web. Export PLS nebo M3U potřebuje po dobu odesílání přibližně 142 KiB PSRAM na jeden požadavek. Plný import může současně držet až 160 000 B souboru, 144 500 B výsledků parseru a při potvrzení 282 750 B pracovních záznamů v PSRAM. Při potvrzení importu je přehrávač zastavený. Náhled loga přidává 3 872 B pixelů RGB565 plus režii sprite a dekodéru. Špičky heapu, doba importu a dekódování obrázku jsou `NOT RUN`.
+
+Index předvoleb je kompaktní. Plná generace má v LittleFS 282 766 B před režií souborového systému. Při ověřování zápisu mohou dočasně existovat tři generace o celkové velikosti až 848 298 B. Plný LittleFS a přerušení zápisu je potřeba ověřit na rádiu.
+
 HLS ve fMP4 používá přibližně 16 KiB navíc v PSRAM pro inicializaci a tabulku vzorků právě čteného fragmentu. Cesta zpracovává zvuk průběžně. Celé segmenty, například FLAC segmenty Groove Salad o velikosti přibližně 0,8 MB, se do paměti nekopírují. Špička interní paměti, PSRAM a zásobníku při přehrávání na přijímači jsou `NOT RUN`.
 
 Pro AAC přibude po dobu dekódování 16 384 B v PSRAM na vstupní rámce a PCM. Další paměť alokuje dekodér Espressif. Jeho skutečný heap, minimum zásobníku a rychlost při 80 MHz jsou `NOT RUN`.
 
 Ogg a FLAC používají vstupní blok 16 KiB a výstupní blok od 24 KiB do 128 KiB v PSRAM. Interní alokace parseru a dekodérů se do těchto hodnot nepočítají. Špička při síti a Local FM čeká na zkoušku na zařízení.
 
-HLS používá v PSRAM přibližně 18 KiB pro playlist a odkazy. Síťová úloha čte segmenty po částech. MPEG‑TS využívá stejnou pracovní paměť jako Ogg a FLAC. Běhová špička s parserem MPEG‑TS a TLS se zatím na přijímači neměřila.
+HLS používá PSRAM pro playlist 16 KiB a pevné tabulky až 64 segmentů, 16 inicializačních sekcí a 16 klíčových položek. AES‑128 přidává 256 B pro síťové čtení, čtyři 16B pracovní bloky a kontext mbedTLS. Segmenty se čtou po částech. MPEG‑TS a fMP4 Opus používají stejný pracovní rozpočet dekódování jako Ogg a FLAC. Špičky paměti, zásobníku a CPU při těchto kombinacích s TLS jsou `NOT RUN`.
+
+Adaptivní výběr drží až osm variant. Při prověřování přechodu může v PSRAM dočasně přibýt druhý playlist se stejnými tabulkami, HE‑AAC používá stávající pracovní paměť AAC. MP3 v MPEG‑TS přidává stav minimp3 v PSRAM. Čas přechodu a špičky při souběhu TLS, demuxu a PCM jsou `NOT RUN`.
+
+Síťové WAV a L16 přidávají k úloze přehrávače 1 KiB vstupních dat v PSRAM, pevný stav parseru a 256 B pro převod vzorků na zásobníku. Maximální rozpočet přeskočených WAV chunků včetně hlaviček je 64 KiB. Výstup používá společnou PCM frontu.
 
 | Profil PlatformIO | App [B] | Volno v app oddílu [B] | Statická RAM [B] |
 | --- | ---: | ---: | ---: |

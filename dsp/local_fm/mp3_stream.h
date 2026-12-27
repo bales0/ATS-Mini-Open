@@ -8,6 +8,8 @@
 
 namespace ats::localfm {
 
+std::size_t mp3FrameSize(const std::uint8_t* header);
+
 class Mp3Stream {
 public:
     using Sink = std::size_t (*)(void*, const std::int16_t*, std::size_t frames, unsigned rate, unsigned channels);

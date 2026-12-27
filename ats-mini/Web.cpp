@@ -54,6 +54,23 @@
 
 static bool webIsAuthenticated(AsyncWebServerRequest *request);
 
+#ifdef ATS_UNIVERSAL
+namespace {
+using ats::localfm::PlaylistStation;
+constexpr unsigned pastedPlaylistLimit = 10240;
+using PlaylistPreview = std::unique_ptr<PlaylistStation, decltype(&heap_caps_free)>;
+std::mutex playlistPreviewMutex;
+PlaylistPreview playlistPreview(nullptr, heap_caps_free);
+uint32_t playlistPreviewId = 0, playlistPreviewAt = 0;
+unsigned playlistPreviewCount = 0;
+struct PlaylistUpload {
+  size_t used = 0;
+  bool final = false;
+  char text[ats::localfm::stationPlaylistLimit];
+};
+}
+#endif
+
 #ifdef ATS_ADC1_MOD
 static const String webRecordingPage(bool started = false);
 
@@ -341,6 +358,12 @@ void webScreenshotTick()
 // in the loop so these potentially blocking operations cannot delay it.
 bool webTick()
 {
+#ifdef ATS_UNIVERSAL
+  {
+    const std::unique_lock<std::mutex> lock(playlistPreviewMutex, std::try_to_lock);
+    if(lock && playlistPreview && millis() - playlistPreviewAt >= 120000) playlistPreview.reset();
+  }
+#endif
   bool redraw = patchesTick();
   std::unique_lock<std::mutex> lock(configSettings.mutex);
   if(configSettings.pending)
@@ -1248,72 +1271,136 @@ void webInit()
     response->addHeader("X-Content-Type-Options", "nosniff");
     request->send(response);
   });
-  server.on("/internet-radio/export.m3u", HTTP_GET, [](AsyncWebServerRequest *request) {
+  const auto exportStations = [](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    auto *response = request->beginResponseStream("audio/x-mpegurl; charset=utf-8");
+    struct Export {
+      internetRadio::Station stations[internetRadio::stationCount];
+      unsigned count = 0, record = 0;
+      size_t position = 0, length = 0;
+      char line[640];
+    };
+    auto *memory = heap_caps_malloc(sizeof(Export), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if(!memory) return request->send(503);
+    auto state = std::shared_ptr<Export>(new (memory) Export, heap_caps_free);
+    state->count = internetRadio::snapshotStations(state->stations);
+    if(state->count > internetRadio::stationCount) return request->send(503);
+    const bool pls = request->url().endsWith(".pls");
+    auto *response = request->beginChunkedResponse(pls ? "audio/x-scpls; charset=utf-8" : "audio/x-mpegurl; charset=utf-8",
+      [state, pls](uint8_t *out, size_t capacity, size_t) -> size_t {
+        size_t used = 0;
+        while(used < capacity) {
+          if(state->position == state->length) {
+            if(state->record == 0) {
+              const char *header = pls ? ats::localfm::plsHeader : "#EXTM3U\r\n";
+              state->length = strlen(header);
+              memcpy(state->line, header, state->length);
+            } else if(state->record <= state->count) {
+              const auto &station = state->stations[state->record - 1];
+              state->length = pls ? ats::localfm::formatPlsEntry(state->line, state->record, station.name, station.url) :
+                                    ats::localfm::formatM3uEntry(state->line, station.name, station.url);
+            } else if(pls && state->record == state->count + 1)
+              state->length = ats::localfm::formatPlsFooter(state->line, state->count);
+            else break;
+            ++state->record;
+            state->position = 0;
+          }
+          const auto size = std::min(capacity - used, state->length - state->position);
+          memcpy(out + used, state->line + state->position, size);
+          state->position += size;
+          used += size;
+        }
+        return used;
+      });
+    if(!response) return request->send(503);
     response->addHeader("Cache-Control", "no-store");
-    response->addHeader("Content-Disposition", "attachment; filename=ats-stations.m3u");
-    response->println("#EXTM3U");
-    for(unsigned i = 0; i < internetRadio::stationCount; ++i) {
-      internetRadio::Station station;
-      if(internetRadio::readStation(i, station)) {
-        response->print("#EXTINF:-1,");
-        for(const unsigned char c : std::string_view(station.name)) if(c >= 32 && c != 127) response->write(c);
-        response->println();
-        response->println(station.url);
-      }
-    }
+    response->addHeader("Content-Disposition", pls ? "attachment; filename=ats-stations.pls" :
+                                                    "attachment; filename=ats-stations.m3u");
     request->send(response);
-  });
+  };
+  server.on("/internet-radio/export.m3u", HTTP_GET, exportStations);
+  server.on("/internet-radio/export.pls", HTTP_GET, exportStations);
   server.on("/internet-radio/import", HTTP_POST, [catalogToken, escapeCatalog](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
-    if(request->contentLength() > 26000) return request->send(413);
     const auto *token = request->getParam("token", true);
+    if(!token || token->value() != catalogToken()) return request->send(403);
+    if(const auto *confirm = request->getParam("confirm", true)) {
+      const std::lock_guard<std::mutex> lock(playlistPreviewMutex);
+      if(!playlistPreview || confirm->value() != String(playlistPreviewId) ||
+         millis() - playlistPreviewAt >= 120000) return request->send(409, "text/plain", "Import preview expired.");
+      const auto result = internetRadio::savePlaylistStations(playlistPreview.get(), playlistPreviewCount);
+      if(result == internetRadio::Save::Ok) {
+        playlistPreview.reset();
+        return request->redirect("/internet-radio");
+      }
+      if(result == internetRadio::Save::Full) return request->send(409, "text/plain", "Playlist exceeds free preset slots.");
+      if(result == internetRadio::Save::Busy) return request->send(409, "text/plain", "Stop playback before importing.");
+      return request->send(503, "text/plain", "Could not save the playlist.");
+    }
+
     const auto *text = request->getParam("playlist", true);
     const auto *origin = request->getParam("origin", true);
-    if(!token || token->value() != catalogToken() || !text || !origin) return request->send(403);
-    if(origin->value().length() > 512) return request->send(400);
-    auto *storage = heap_caps_malloc(internetRadio::stationCount * sizeof(ats::localfm::PlaylistStation),
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    const auto *upload = static_cast<PlaylistUpload *>(request->_tempObject);
+    if(!origin || origin->value().length() > 512) return request->send(400);
+    if(!upload && request->contentLength() > 3 * (pastedPlaylistLimit + 512) + 128) return request->send(413);
+    if(upload && (!upload->final || !request->hasParam("file", true, true))) return request->send(400);
+    if(!upload && (!text || text->value().length() > pastedPlaylistLimit)) return request->send(400);
+    const auto input = upload && upload->used ? std::string_view(upload->text, upload->used) :
+                       text ? std::string_view(text->value().c_str(), text->value().length()) : std::string_view{};
+    const unsigned limit = upload ? internetRadio::stationCount : 16;
+    auto *storage = heap_caps_malloc(limit * sizeof(PlaylistStation), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if(!storage) return request->send(503);
-    auto *entries = static_cast<ats::localfm::PlaylistStation *>(storage);
-    for(unsigned i = 0; i < internetRadio::stationCount; ++i) new (entries + i) ats::localfm::PlaylistStation;
+    PlaylistPreview entries(static_cast<PlaylistStation *>(storage), heap_caps_free);
+    for(unsigned i = 0; i < limit; ++i) new (entries.get() + i) PlaylistStation;
     unsigned count;
-    const auto result = ats::localfm::parseStationPlaylist({text->value().c_str(), text->value().length()},
-        {origin->value().c_str(), origin->value().length()}, entries, internetRadio::stationCount, count);
+    const auto result = ats::localfm::parseStationPlaylist(input,
+        {origin->value().c_str(), origin->value().length()}, entries.get(), limit, count);
     if(result != ats::localfm::PlaylistResult::Ok) {
-      heap_caps_free(entries);
       return request->send(400, "text/plain", result == ats::localfm::PlaylistResult::Hls ?
         "HLS belongs in the stream URL field / HLS patri do pole URL streamu" :
         "Invalid, empty or oversized playlist / Neplatny, prazdny nebo prilis velky seznam");
     }
-    if(request->hasParam("confirm", true)) {
-      unsigned completed = 0;
-      for(; completed < count; ++completed) {
-        internetRadio::Station station;
-        strlcpy(station.name, entries[completed].name, sizeof(station.name));
-        strlcpy(station.url, entries[completed].url.data(), sizeof(station.url));
-        if(internetRadio::savePlaylistStation(station) != internetRadio::Save::Ok) break;
-      }
-      heap_caps_free(entries);
-      if(completed == count) return request->redirect("/internet-radio");
-      String message = "Accepted / Prijato: ";
-      message += completed; message += '/'; message += count;
-      message += ". Presets full or busy / Predvolby plne nebo obsazene.";
-      return request->send(409, "text/plain", message);
+    String page = F("<!doctype html><meta charset=utf-8><h1>Import preview / Náhled importu</h1><p>");
+    page += count;
+    page += F(" stations / stanic</p><ol>");
+    for(unsigned i = 0; i < std::min(count, 12u); ++i) {
+      page += F("<li>"); escapeCatalog(page, entries.get()[i].name); page += F("</li>");
     }
-    String page = F("<!doctype html><meta charset=utf-8><h1>Import preview / Náhled importu</h1><ol>");
-    for(unsigned i = 0; i < count; ++i) {
-      page += F("<li>"); escapeCatalog(page, entries[i].name);
-      page += F(" · "); escapeCatalog(page, entries[i].url.data()); page += F("</li>");
+    if(count > 12) page += F("<li>…</li>");
+    const auto id = esp_random();
+    {
+      const std::lock_guard<std::mutex> lock(playlistPreviewMutex);
+      playlistPreview = std::move(entries);
+      playlistPreviewId = id;
+      playlistPreviewAt = millis();
+      playlistPreviewCount = count;
     }
-    heap_caps_free(entries);
     page += F("</ol><form method=post><input type=hidden name=token value='"); page += catalogToken();
-    page += F("'><input type=hidden name=origin value='"); escapeCatalog(page, origin->value().c_str());
-    page += F("'><textarea hidden name=playlist>"); escapeCatalog(page, text->value().c_str());
-    page += F("</textarea><button name=confirm value=1>Confirm / Potvrdit</button></form>"
+    page += F("'><button name=confirm value="); page += id;
+    page += F(">Confirm / Potvrdit</button></form>"
               "<a href='/internet-radio/catalog'>Cancel / Zrušit</a>");
-    request->send(200, "text/html; charset=utf-8", page);
+    auto *response = request->beginResponse(200, "text/html; charset=utf-8", page);
+    if(!response) return request->send(503);
+    response->addHeader("Cache-Control", "no-store");
+    request->send(response);
+  }, [catalogToken](AsyncWebServerRequest *request, const String &, size_t index,
+                    uint8_t *bytes, size_t size, bool final) {
+    if(!webIsAuthenticated(request)) return;
+    const auto *token = request->getParam("token", true);
+    if(!token || token->value() != catalogToken()) return;
+    if(request->contentLength() > ats::localfm::stationPlaylistLimit + 4096 ||
+       index > ats::localfm::stationPlaylistLimit || size > ats::localfm::stationPlaylistLimit - index)
+      return request->send(413);
+    if(!index) {
+      if(request->_tempObject) return request->send(400);
+      auto *memory = heap_caps_malloc(sizeof(PlaylistUpload), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+      if(!memory) return request->send(503);
+      request->_tempObject = new (memory) PlaylistUpload;
+    }
+    auto *upload = static_cast<PlaylistUpload *>(request->_tempObject);
+    if(!upload || upload->final || upload->used != index) return request->send(400);
+    memcpy(upload->text + index, bytes, size);
+    upload->used += size;
+    upload->final = final;
   });
   server.on("/internet-radio/catalog", HTTP_GET, [catalogToken, escapeCatalog](AsyncWebServerRequest *request) {
     if(!webIsAuthenticated(request)) return request->requestAuthentication();
@@ -1337,6 +1424,13 @@ void webInit()
               "<input name=value maxlength=64><button name=action value=search>Search / Hledat</button>"
               "<button name=action value=cancel>Cancel / Zrušit</button>"
               "<button name=action value=stop>Stop</button></form>");
+    if(status.state == radioCatalog::State::Ready && radioCatalog::canRefine(status.filter)) {
+      page += F("<form method=post>");
+      hidden();
+      page += F("<input type=hidden name=generation value='"); page += status.generation;
+      page += F("'><label>Search in category / Hledat v kategorii <input name=value maxlength=64></label>"
+                "<button name=action value=refine>Search / Hledat</button></form>");
+    }
     if(status.state == radioCatalog::State::Ready || status.count) {
       if(!status.count) page += F("<p>No results / Bez výsledků</p>");
       for(unsigned i = 0; i < status.count; ++i) {
@@ -1394,11 +1488,18 @@ void webInit()
     }
     page += F("<form method=post>"); hidden();
     page += F("<button name=action value=clear>Clear history / Smazat historii</button></form>"
-              "<h2>M3U / PLS</h2><p><a href='/internet-radio/export.m3u'>Export M3U</a></p>"
+              "<h2>M3U / PLS</h2><p><a href='/internet-radio/export.m3u'>Export M3U</a> · "
+              "<a href='/internet-radio/export.pls'>Export PLS</a></p>"
               "<form method=post action='/internet-radio/import'>"); hidden();
     page += F("<label>Base URL / Zdrojová URL <input name=origin maxlength=512></label><br>"
-              "<textarea name=playlist maxlength=8192 rows=6 cols=48 required></textarea><br>"
+              "<textarea name=playlist maxlength=");
+    page += pastedPlaylistLimit;
+    page += F(" rows=6 cols=48 required></textarea><br>"
               "<button>Preview / Náhled</button></form>");
+    page += F("<form method=post enctype='multipart/form-data' action='/internet-radio/import'>"); hidden();
+    page += F("<label>Base URL / Zdrojová URL <input name=origin maxlength=512></label><br>"
+              "<label>Playlist file / Soubor seznamu <input name=file type=file accept='.m3u,.m3u8,.pls' required></label>"
+              "<button>Preview file / Náhled souboru</button></form>");
     auto *response = request->beginResponse(200, "text/html; charset=utf-8", page);
     response->addHeader("Cache-Control", "no-store");
     response->addHeader("Content-Security-Policy", "default-src 'none'; form-action 'self'; frame-ancestors 'none'");
@@ -1418,6 +1519,10 @@ void webInit()
     }
     else if(op == "logo") {
       if(!internetRadio::requestStationLogo()) return request->send(409, "text/plain", "Start a catalog station first / Nejprve spusťte katalogovou stanici");
+      return request->redirect("/internet-radio");
+    }
+    else if(op == "hide-logo") {
+      radioCatalog::clearLogo();
       return request->redirect("/internet-radio");
     }
     else if(op == "stop") {
@@ -1444,6 +1549,16 @@ void webInit()
 #endif
     else if(op == "prev" || op == "next") {
       if(!radioCatalog::page(op == "next", surface)) return request->send(409);
+    } else if(op == "refine") {
+      const auto *version = request->getParam("generation", true);
+      const auto *value = request->getParam("value", true);
+      unsigned generation;
+      char extra;
+      if(!version || !value || sscanf(version->value().c_str(), "%u%c", &generation, &extra) != 1)
+        return request->send(400);
+      auto name = value->value();
+      name.trim();
+      if(!radioCatalog::searchWithin(generation, {name.c_str(), name.length()}, surface)) return request->send(409);
     } else if(op == "search") {
       const auto *filter = request->getParam("filter", true);
       const auto *value = request->getParam("value", true);
@@ -1487,6 +1602,7 @@ void webInit()
 {{{navigation}}}
 <H1>{{title}}</H1>
 {{{fm_output}}}
+{{{hls_quality}}}
 <H2>Stations / Stanice</H2>
 {{{stations}}}
 <FORM METHOD="POST" ACTION="/internet-radio">
@@ -1503,6 +1619,13 @@ void webInit()
   <DT>Reconnect attempts / Pokusy o obnovení spojení</DT><DD>{{reconnects}}</DD>
   <DT>PCM buffer current / minimum / Aktuální fronta a minimum</DT><DD>{{pcm_now}} / {{pcm_min}} ms</DD>
   <DT>Longest stream read / Nejdelší čtení streamu</DT><DD>{{read_max}} ms</DD>
+  <DT>Stream phase, format and HTTP status / Fáze, formát a stav HTTP</DT><DD>{{source_phase}} / {{source_kind}} / {{source_http}}</DD>
+  <DT>Max. public address lookup / connection incl. TLS / response headers</DT><DD>{{net_times}} µs</DD>
+  <DT>Max. decode step / PCM queue write — dekódování / zápis PCM</DT><DD>{{audio_times}} µs</DD>
+  <DT>Last reconnect reason / Důvod posledního obnovení</DT><DD>{{retry_en}} / {{retry_cs}}</DD>
+  <DT>Stop to worker exit / tuner restored — Stop do ukončení úlohy / obnovy tuneru</DT><DD>{{worker_stop}} ms</DD>
+  <DT>Catalog during playback / deferred requests / max. connect since boot</DT><DD>{{catalog_stats}}</DD>
+  <DT>Minimum free worker stack / Minimum volného zásobníku</DT><DD>{{worker_stack}} B</DD>
   <DT>PCM starvation / DMA underruns / Výpadky PCM a DMA</DT><DD>{{pcm_drop}} / {{dma_drop}}</DD>
   <DT>Wi-Fi RSSI</DT><DD>{{wifi_rssi}} dBm</DD>
   <DT>Internal RAM free / boot minimum / largest block</DT><DD>{{dram}} B</DD>
@@ -1511,13 +1634,15 @@ void webInit()
   <DT>Stream title / Název pořadu či skladby</DT><DD>{{stream_title}}</DD>
 </DL>
 {{{logo}}}
-<FORM METHOD="POST" ACTION="/internet-radio/catalog"><INPUT TYPE="hidden" NAME="token" VALUE="{{logo_token}}"><BUTTON NAME="action" VALUE="logo">Load station logo / Načíst logo stanice</BUTTON></FORM>
+<FORM METHOD="POST" ACTION="/internet-radio/catalog"><INPUT TYPE="hidden" NAME="token" VALUE="{{logo_token}}"><BUTTON NAME="action" VALUE="logo">Load station logo / Načíst logo stanice</BUTTON> <BUTTON NAME="action" VALUE="hide-logo">Hide logo / Skrýt logo</BUTTON></FORM>
 <P><A HREF="/internet-radio/catalog">Online catalog / Online katalog</A> · <A HREF="/internet-radio">Refresh status / Obnovit stav</A></P>
 )HTML";
     char station[97], streamTitle[129];
     internetRadio::copyStationName(station, sizeof(station));
     internetRadio::copyStreamTitle(streamTitle, sizeof(streamTitle));
     const auto bitrate = internetRadio::bitrate();
+    const auto timing = internetRadio::timing();
+    const auto catalog = radioCatalog::networkStats();
     const auto heap = [](uint32_t caps) {
       return String(heap_caps_get_free_size(caps)) + " / " + String(heap_caps_get_minimum_free_size(caps)) +
              " / " + String(heap_caps_get_largest_free_block(caps));
@@ -1541,6 +1666,13 @@ void webInit()
         {"pcm_now", String(internetRadio::bufferMs())},
         {"pcm_min", String(internetRadio::minimumBufferMs())},
         {"read_max", String(internetRadio::maxReadMs())},
+        {"source_phase", timing.phase}, {"source_kind", timing.kind},
+        {"source_http", timing.httpStatus ? String(timing.httpStatus) : String("—")},
+        {"net_times", (timing.dnsUs ? String(timing.dnsUs) : String("—")) + " / " + String(timing.connectUs) + " / " + String(timing.headersUs)},
+        {"audio_times", String(timing.decodeUs) + " / " + String(timing.feedUs)},
+        {"retry_en", timing.retryReasonEn}, {"retry_cs", timing.retryReasonCs},
+        {"worker_stop", String(timing.stopMs) + " / " + String(timing.restoreMs)}, {"worker_stack", String(timing.stackFree)},
+        {"catalog_stats", String(catalog.duringPlayback) + " / " + String(catalog.deferred) + " / " + String(catalog.maxConnectMs) + " ms"},
         {"pcm_drop", String(internetRadio::starvationCount())},
         {"dma_drop", String(internetRadio::dmaUnderrunCount())},
         {"wifi_rssi", String(WiFi.RSSI())},
@@ -1567,20 +1699,64 @@ void webInit()
           }
           pageAppend(out, "<P>Station logo / Logo stanice — {{status}}</P>", {{"status", status}});
         }},
-        {"stations", [](String &out) {
+        {"stations", [request](String &out) {
           static const char item[] PROGMEM = R"HTML(
 <FORM METHOD="POST" ACTION="/internet-radio">
   <INPUT TYPE="hidden" NAME="slot" VALUE="{{slot}}">
+  <INPUT TYPE="hidden" NAME="revision" VALUE="{{revision}}">
+  <INPUT TYPE="hidden" NAME="page" VALUE="{{page}}">
   <LABEL>Name / Název <INPUT NAME="name" VALUE="{{name}}" MAXLENGTH="64" REQUIRED></LABEL>
   <LABEL>MP3 / AAC / Ogg / FLAC / HLS URL <INPUT NAME="url" VALUE="{{url}}" TYPE="url" MAXLENGTH="512" REQUIRED></LABEL>
+  <LABEL>Group / Skupina <INPUT NAME="group" TYPE="number" MIN="0" MAX="{{max_group}}" VALUE="{{group}}" REQUIRED></LABEL>
   <BUTTON NAME="action" VALUE="edit">Save / Uložit</BUTTON>
+  <BUTTON NAME="action" VALUE="group">Set group / Nastavit skupinu</BUTTON>
+  <BUTTON NAME="action" VALUE="up">Move up / Výše</BUTTON>
+  <BUTTON NAME="action" VALUE="down">Move down / Níže</BUTTON>
+  {{{refresh}}}
   <BUTTON NAME="action" VALUE="delete" FORMNOVALIDATE>Smazat / Delete</BUTTON>
 </FORM>
 )HTML";
+          constexpr unsigned pageSize = 8;
+          const auto index = internetRadio::stationList();
+          unsigned page = 1;
+          if(const auto *parameter = request->getParam("page"))
+            page = std::clamp(parameter->value().toInt(), 1L, long(std::max(1u, (index.count + pageSize - 1) / pageSize)));
+          pageAppend(out, "<P>{{count}} / {{capacity}} · 0 = No group / Bez skupiny</P>",
+                     {{"count", String(index.count)}, {"capacity", String(internetRadio::stationCount)}});
+          if(page > 1)
+            pageAppend(out, "<A HREF='/internet-radio?page={{page}}'>Previous / Předchozí</A> ",
+                       {{"page", String(page - 1)}});
+          if(page * pageSize < index.count)
+            pageAppend(out, "<A HREF='/internet-radio?page={{page}}'>Next / Další</A>", {{"page", String(page + 1)}});
           internetRadio::Station preset;
-          for(unsigned slot = 0; slot < internetRadio::stationCount; ++slot)
-            if(internetRadio::readStation(slot, preset))
-              pageAppend(out, item, {{"slot", String(slot + 1)}, {"name", preset.name}, {"url", preset.url}});
+          for(unsigned i = (page - 1) * pageSize; i < std::min(index.count, page * pageSize); ++i) {
+            if(internetRadio::readStation(index.ids[i], preset))
+              pageAppend(out, item, {{"slot", String(index.ids[i] + 1)}, {"name", preset.name}, {"url", preset.url},
+                         {"revision", String(index.revision)}, {"page", String(page)},
+                         {"group", String(index.groups[i])}, {"max_group", String(internetRadio::stationGroupCount)}},
+                         {{"refresh", [](String &html) {
+#ifdef ATS_LOCAL_FM_LAB
+                           html += F("<BUTTON NAME='action' VALUE='refresh-url' FORMNOVALIDATE>"
+                                     "Refresh catalog URL / Obnovit adresu z katalogu</BUTTON>");
+#else
+                           (void)html;
+#endif
+                         }}});
+          }
+        }},
+        {"hls_quality", [](String &out) {
+          const auto selected = internetRadio::hlsQuality();
+          pageAppend(out, R"HTML(
+<FORM METHOD="POST" ACTION="/internet-radio">
+  <LABEL>HLS quality / Kvalita HLS <SELECT NAME="quality">{{{choices}}}</SELECT></LABEL>
+  <BUTTON NAME="action" VALUE="hls-quality">Save / Uložit</BUTTON>
+</FORM>
+)HTML", {}, {{"choices", [selected](String &choices) {
+            const char *names[] = {"Auto", "Low / Nízká", "Standard / Standardní", "High / Vysoká"};
+            for(unsigned i = 0; i < std::size(names); ++i)
+              pageAppend(choices, R"HTML(<OPTION VALUE="{{id}}" {{selected}}>{{name}}</OPTION>)HTML",
+                         {{"id", String(i)}, {"selected", i == selected ? "selected" : ""}, {"name", names[i]}});
+          }}});
         }},
         {"fm_output", [](String &out) {
 #ifdef ATS_LOCAL_FM_LAB
@@ -1623,6 +1799,15 @@ void webInit()
     if(!actionParam) return request->send(400);
     const auto& action = actionParam->value();
     auto result = internetRadio::Save::Invalid;
+    unsigned page = 1;
+    if(action == "hls-quality")
+    {
+      const auto* param = request->getParam("quality", true);
+      if(!param || param->value().length() != 1 || param->value()[0] < '0' || param->value()[0] > '3')
+        return request->send(400);
+      result = internetRadio::setHlsQuality(param->value()[0] - '0');
+    }
+    else
 #ifdef ATS_LOCAL_FM_LAB
     if(action == "channel")
     {
@@ -1635,16 +1820,38 @@ void webInit()
 #endif
     {
       unsigned slot = internetRadio::stationCount;
-      if(action == "edit" || action == "delete")
+      unsigned expected = UINT32_MAX;
+      const bool arrange = action == "up" || action == "down" || action == "group";
+      if(action == "edit" || action == "delete" || action == "refresh-url" || arrange)
       {
         const auto* param = request->getParam("slot", true);
-        if(!param) return request->send(400);
+        const auto* version = request->getParam("revision", true);
+        char extra;
+        if(!param || !version || sscanf(version->value().c_str(), "%u%c", &expected, &extra) != 1)
+          return request->send(400);
         const auto value = param->value().toInt();
         if(value < 1 || value > long(internetRadio::stationCount) || String(value) != param->value())
           return request->send(400);
         slot = value - 1;
+        if(const auto *selectedPage = request->getParam("page", true))
+          page = std::clamp(selectedPage->value().toInt(), 1L, long(internetRadio::stationCount));
       }
-      if(action == "delete") result = internetRadio::deleteStation(slot);
+      if(action == "delete") result = internetRadio::deleteStation(slot, expected);
+#ifdef ATS_LOCAL_FM_LAB
+      else if(action == "refresh-url") {
+        if(!internetRadio::refreshPresetUrl(slot, expected))
+          return request->send(409, "text/plain", "Requires an idle catalog preset and Wi-Fi. Wait one minute between URL checks.");
+        result = internetRadio::Save::Ok;
+      }
+#endif
+      else if(arrange) {
+        const auto *parameter = request->getParam("group", true);
+        if(!parameter) return request->send(400);
+        const auto group = parameter->value().toInt();
+        if(group < 0 || group > long(internetRadio::stationGroupCount) || String(group) != parameter->value())
+          return request->send(400);
+        result = internetRadio::arrangeStation(slot, group, action == "up" ? -1 : action == "down" ? 1 : 0, expected);
+      }
       else if(action == "add" || action == "edit")
       {
         const auto* nameParam = request->getParam("name", true);
@@ -1653,16 +1860,17 @@ void webInit()
         auto name = nameParam->value(), url = urlParam->value();
         name.trim();
         url.trim();
-        result = internetRadio::saveStation(slot, {name.c_str(), name.length()}, {url.c_str(), url.length()});
+        result = internetRadio::saveStation(slot, {name.c_str(), name.length()}, {url.c_str(), url.length()}, expected);
       }
     }
     switch(result)
     {
       case internetRadio::Save::Busy: return request->send(409, "text/plain", "Stop playback or the decoder, or wait for storage.");
       case internetRadio::Save::Invalid: return request->send(400, "text/plain", "Invalid station name, HTTP(S) URL, or band.");
-      case internetRadio::Save::Full: return request->send(409, "text/plain", "All 16 station slots are occupied.");
+      case internetRadio::Save::Full: return request->send(409, "text/plain", "All 250 station slots are occupied.");
+      case internetRadio::Save::Changed: return request->send(409, "text/plain", "Preset list changed. Reload the page.");
       case internetRadio::Save::StorageError: return request->send(503, "text/plain", "Could not save internet radio settings.");
-      case internetRadio::Save::Ok: return request->redirect("/internet-radio");
+      case internetRadio::Save::Ok: return request->redirect(String("/internet-radio?page=") + page);
     }
   });
 #endif

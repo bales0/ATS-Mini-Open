@@ -2,13 +2,14 @@
 
 #ifdef ATS_INET_AAC
 #include "mp3_stream.h"
+#include "stream_headers.h"
 
 namespace ats::localfm {
 
 class AacStream {
 public:
     ~AacStream() { stop(); }
-    bool start();
+    bool start(FrameAudioConfig frameConfig = {});
     void stop();
     void finish() { eof_ = true; }
     std::size_t push(const std::uint8_t* input, std::size_t size);
@@ -21,6 +22,7 @@ private:
     void* decoder_ = nullptr;
     std::size_t begin_ = 0, end_ = 0, pending_ = 0, cursor_ = 0;
     unsigned rate_ = 0, channels_ = 0, bitrate_ = 0;
+    FrameAudioConfig config_;
     bool eof_ = false;
 };
 

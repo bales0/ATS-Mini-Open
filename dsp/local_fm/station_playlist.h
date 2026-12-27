@@ -2,19 +2,53 @@
 #include "stream_headers.h"
 #include "radio_text.h"
 #include <algorithm>
+#include <cstdio>
 
 namespace ats::localfm {
 struct PlaylistStation { char name[65]{}; StreamUrl url{}; };
 enum class PlaylistResult { Ok, Empty, Invalid, Hls, Full };
+inline constexpr unsigned stationPlaylistCapacity = 250;
+inline constexpr unsigned stationPlaylistLimit = 160000;
+
+inline constexpr char plsHeader[] = "[playlist]\r\n";
+
+inline void copyPlaylistTitle(char (&title)[65], const char *name)
+{
+    unsigned size = 0;
+    for(unsigned char c : std::string_view(name)) {
+        if(size == sizeof(title) - 1) break;
+        if(c >= 32 && c != 127) title[size++] = c;
+    }
+    title[size] = 0;
+}
+
+inline int formatM3uEntry(char (&line)[640], const char *name, const char *url)
+{
+    char title[65];
+    copyPlaylistTitle(title, name);
+    return snprintf(line, sizeof(line), "#EXTINF:-1,%s\r\n%s\r\n", title, url);
+}
+
+inline int formatPlsEntry(char (&line)[640], unsigned index, const char *name, const char *url)
+{
+    char title[65];
+    copyPlaylistTitle(title, name);
+    return snprintf(line, sizeof(line), "File%u=%s\r\nTitle%u=%s\r\nLength%u=-1\r\n",
+                    index, url, index, title, index);
+}
+
+inline int formatPlsFooter(char (&line)[640], unsigned count)
+{
+    return snprintf(line, sizeof(line), "NumberOfEntries=%u\r\nVersion=2\r\n", count);
+}
 
 inline PlaylistResult parseStationPlaylist(std::string_view input, std::string_view origin,
                                            PlaylistStation *output, unsigned capacity, unsigned &count)
 {
     count = 0;
-    if (input.size() > 8192 || input.find('\0') != input.npos || !capacity || capacity > 16)
+    if (input.size() > stationPlaylistLimit || input.find('\0') != input.npos || !capacity || capacity > stationPlaylistCapacity)
         return PlaylistResult::Invalid;
     if (input.substr(0, 3) == "\xef\xbb\xbf") input.remove_prefix(3);
-    if (input.find("#EXT-X-") != input.npos) return PlaylistResult::Hls;
     const auto trim = [](std::string_view line) {
         const auto first = line.find_first_not_of(" \t\r");
         return first == line.npos ? std::string_view{} : line.substr(first, line.find_last_not_of(" \t\r") - first + 1);
@@ -54,6 +88,8 @@ inline PlaylistResult parseStationPlaylist(std::string_view input, std::string_v
             if (file && !setUrl(item, value)) return PlaylistResult::Invalid;
             if (!file) copyRadioText(item.name, sizeof(item.name), value);
             used = std::max(used, index);
+        } else if (line.substr(0, 7) == "#EXT-X-") {
+            return PlaylistResult::Hls;
         } else if (line.substr(0, 8) == "#EXTINF:") {
             const auto comma = line.find(',');
             title = comma == line.npos ? std::string_view{} : trim(line.substr(comma + 1));

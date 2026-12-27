@@ -9,6 +9,7 @@ enum class Filter { Popular, Name, Country, Tag, Language, All, Countries, Tags,
 enum class Surface { Receiver, Web };
 enum class State { Idle, Loading, Ready, Offline, Clock, Memory, Http, Limited, Invalid, AudioBusy };
 inline bool category(Filter filter) { return filter >= Filter::Countries; }
+inline bool canRefine(Filter filter) { return filter >= Filter::Country && filter <= Filter::Language; }
 struct Entry {
   internetRadio::Station station;
   char uuid[37]{}, country[3]{}, codec[13]{};
@@ -23,11 +24,16 @@ struct Status {
   Filter filter = Filter::Popular;
 };
 bool search(Filter filter, std::string_view value, unsigned offset, Surface surface = Surface::Receiver);
+bool searchWithin(unsigned generation, std::string_view name, Surface surface = Surface::Receiver);
 bool page(bool next, Surface surface = Surface::Receiver);
 bool refresh(Surface surface = Surface::Receiver);
 void cancel(Surface surface = Surface::Receiver);
 Status status(Surface surface = Surface::Receiver);
+struct NetworkStats { unsigned duringPlayback, deferred, maxConnectMs; };
+NetworkStats networkStats();
 bool read(unsigned generation, unsigned index, Entry &entry, Surface surface = Surface::Receiver);
+unsigned requestStationUrl(const char *uuid);
+bool stationUrlResult(unsigned generation, char (&url)[513]);
 void reportPlay(const internetRadio::Station &station, const char *uuid);
 void playbackEnded();
 unsigned recentCount();

@@ -23,6 +23,35 @@ std::string_view trim(std::string_view value) {
     return value.substr(first, value.find_last_not_of(" \t") - first + 1);
 }
 
+bool decimal(std::string_view text, std::uint64_t& value) {
+    if (text.empty()) return false;
+    const auto end = text.data() + text.size();
+    const auto result = std::from_chars(text.data(), end, value);
+    return result.ec == std::errc{} && result.ptr == end;
+}
+
+bool linearPcm(std::string_view params, unsigned& rate, unsigned& channels) {
+    while (!params.empty()) {
+        params.remove_prefix(1);
+        const auto next = params.find(';');
+        const auto pair = trim(params.substr(0, next));
+        params = next == params.npos ? std::string_view{} : params.substr(next);
+        const auto equals = pair.find('=');
+        if (equals == pair.npos) return false;
+        const auto key = trim(pair.substr(0, equals));
+        auto value = trim(pair.substr(equals + 1));
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"')
+            value = value.substr(1, value.size() - 2);
+        std::uint64_t number;
+        if (!decimal(value, number)) return false;
+        if (equal(key, "rate") && !rate && number >= 8000 && number <= 48000) rate = number;
+        else if (equal(key, "channels") && !channels && (number == 1 || number == 2)) channels = number;
+        else return false;
+    }
+    if (!channels) channels = 1;
+    return rate != 0;
+}
+
 template <std::size_t N>
 bool store(std::array<char, N>& field, std::string_view value) {
     if (value.empty() || value.size() >= N || field.front()) return false;
@@ -51,8 +80,34 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
     if (bytes > 8192) return false;
     value = trim(value);
     if (equal(key, "Location")) return store(location, value);
-    if (equal(key, "Content-Type")) return store(mime, trim(value.substr(0, value.find(';'))));
+    if (equal(key, "Content-Type")) {
+        const auto divider = value.find(';');
+        if (!store(mime, trim(value.substr(0, divider)))) return false;
+        return !equal(mime.data(), "audio/L16") ||
+               (divider != value.npos && linearPcm(value.substr(divider), pcmRate, pcmChannels));
+    }
     if (equal(key, "Content-Encoding")) return equal(value, "identity");
+    if (equal(key, "Content-Length")) {
+        if (hasLength || !decimal(value, contentLength)) return false;
+        hasLength = true;
+        return true;
+    }
+    if (equal(key, "Content-Range")) {
+        if (hasRange || value.substr(0, 6) != "bytes ") return false;
+        value.remove_prefix(6);
+        if (value.substr(0, 2) == "*/") {
+            std::uint64_t size = 0;
+            return decimal(value.substr(2), size);
+        }
+        const auto dash = value.find('-'), slash = value.find('/');
+        if (slash == value.npos || dash >= slash) return false;
+        const auto total = value.substr(slash + 1);
+        std::uint64_t size = 0;
+        if (!decimal(value.substr(0, dash), rangeFirst) || !decimal(value.substr(dash + 1, slash - dash - 1), rangeLast) ||
+            rangeLast < rangeFirst || (total != "*" && (!decimal(total, size) || size <= rangeLast))) return false;
+        hasRange = true;
+        return true;
+    }
     if (equal(key, "Retry-After")) {
         std::uint32_t seconds = 0;
         const auto end = value.data() + value.size();
@@ -73,6 +128,11 @@ bool StreamHeaders::add(std::string_view key, std::string_view value) {
     return true;
 }
 
+bool StreamHeaders::matchesRange(StreamRange range) const {
+    return range.length && hasRange && rangeFirst == range.offset && rangeLast - rangeFirst == range.length - 1 &&
+           (!hasLength || contentLength == range.length);
+}
+
 StreamHeaders::Content StreamHeaders::content(std::string_view url) const {
     const std::string_view value(mime.data());
     if (equal(value, "text/plain")) {
@@ -86,11 +146,15 @@ StreamHeaders::Content StreamHeaders::content(std::string_view url) const {
         if (equal(suffix, ".ogg") || equal(suffix, ".oga") || equal(suffix, ".opus")) return Content::Ogg;
         if (equal(suffix, ".flac")) return Content::Flac;
         if (equal(suffix, ".aac")) return Content::Aac;
+        if (equal(suffix, ".wav") || equal(suffix, ".wave")) return Content::Wave;
         if (equal(suffix, ".m3u8") || equal(suffix, ".m3u") || equal(suffix, ".pls")) return Content::Playlist;
         return Content::Mp3;
     }
     if (equal(value, "audio/mpeg") || equal(value, "audio/mp3") ||
         equal(value, "audio/x-mpeg") || equal(value, "audio/x-mp3")) return Content::Mp3;
+    if (equal(value, "audio/wav") || equal(value, "audio/wave") ||
+        equal(value, "audio/x-wav") || equal(value, "audio/vnd.wave")) return Content::Wave;
+    if (equal(value, "audio/L16") && pcmRate) return Content::L16;
     if (equal(value, "audio/aac") || equal(value, "audio/aacp") || equal(value, "audio/x-aac") ||
         equal(value, "audio/aac-adts") || equal(value, "audio/vnd.dlna.adts")) return Content::Aac;
     if (equal(value, "audio/ogg") || equal(value, "application/ogg") || equal(value, "audio/x-ogg") ||

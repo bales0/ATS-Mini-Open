@@ -9,7 +9,7 @@ namespace ats::localfm {
 class ContainerStream {
 public:
     ~ContainerStream() { stop(); }
-    bool start(StreamHeaders::Content kind);
+    bool start(StreamHeaders::Content kind, FrameAudioConfig frameConfig);
     void stop();
     void finish() { eof_ = true; }
     std::size_t push(const std::uint8_t* input, std::size_t size);
@@ -23,7 +23,8 @@ private:
     std::size_t begin_ = 0, end_ = 0, capacity_ = 0, pending_ = 0, cursor_ = 0;
     unsigned rate_ = 0, channels_ = 0, bits_ = 0, bitrate_ = 0;
     std::uint32_t rateBytes_ = 0, rateFrames_ = 0;
-    bool eof_ = false, produced_ = false, framedFlac_ = false;
+    bool eof_ = false, produced_ = false, framedFlac_ = false, framedOpus_ = false;
+    unsigned skip_ = 0;
 };
 
 } // namespace ats::localfm

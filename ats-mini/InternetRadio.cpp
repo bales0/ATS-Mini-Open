@@ -15,11 +15,14 @@
 #include "Utils.h"
 #include <esp_stream.h>
 #include <radio_text.h>
+#include <station_playlist.h>
 #include <stream_decoder.h>
 
 #include <WiFi.h>
 #include <Preferences.h>
+#include <LittleFS.h>
 #include <esp_heap_caps.h>
+#include <esp_rom_crc.h>
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -29,6 +32,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <utility>
 
 namespace internetRadio {
 namespace {
@@ -37,9 +41,10 @@ using namespace ats::localfm;
 
 enum class State { Idle, Connecting, Buffering, Decoding, Reconnecting, Done, Canceled, NoUrl, NoWifi, NoClock,
                    NoMemory, Busy, Network, Certificate, Tls, HttpStatus, Unsupported, Format, Ended,
-                   HlsInit, HlsEncrypted, HlsFormat, BadPlaylist, DecodeError,
+                   HlsInit, HlsEncrypted, HlsFormat, HlsRange, HlsDiscontinuity, HlsLimit, HlsCodec,
+                   HlsDrm, HlsSegment, Timeout, BadPlaylist, DecodeError,
                    LabChannel, LabOccupied, LabNoFreeChannel, LabTuneFailed, LabOutput, LabDrop, LabPlaying, LabFinished,
-                   LabTunerError, LabFlashBusy };
+                   LabTunerError, LabFlashBusy, PresetLookup, PresetNoUpdate };
 
 struct Job {
   explicit Job(PreEmphasis emphasis) : decoder(ring.data(), ring.size(), 2048, emphasis) {}
@@ -73,6 +78,11 @@ std::atomic<unsigned> reconnects{0};
 constexpr unsigned unknownBufferMs = 0xffffffffu;
 std::atomic<unsigned> minimumQueued{unknownBufferMs}, maxNetworkRead{0}, starvation{0}, dmaUnderruns{0};
 std::atomic<int> responseCode{0};
+std::mutex timingMutex;
+EspStream::Diagnostics transportTiming;
+int transportStatus = 0;
+std::atomic<State> retryReason{State::Idle};
+std::atomic<unsigned> decoderUs{0}, outputUs{0}, workerStack{0}, stopAt{0}, workerStopMs{0}, restoreMs{0};
 #ifdef ATS_LOCAL_FM_LAB
 FmOutput fmOutput;
 std::atomic<bool> radioOwned{false};
@@ -302,10 +312,20 @@ State playTone()
 }
 #endif
 
-State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned &retryAfter)
+void publishTransport(const EspStream &source)
 {
-  EspStream source(canceled, activePublicOnly);
-  const auto error = source.open(url.data());
+  const auto current = source.diagnostics();
+  const std::lock_guard<std::mutex> lock(timingMutex);
+  transportTiming.dnsUs = std::max(transportTiming.dnsUs, current.dnsUs);
+  transportTiming.connectUs = std::max(transportTiming.connectUs, current.connectUs);
+  transportTiming.headersUs = std::max(transportTiming.headersUs, current.headersUs);
+  transportTiming.phase = current.phase;
+  transportTiming.kind = current.phase == EspStream::Phase::Stream ? source.content() : current.kind;
+  transportStatus = source.status();
+}
+
+State streamError(EspStream::Error error, const EspStream &source, unsigned &retryAfter)
+{
   if(error == EspStream::Error::Canceled) return State::Canceled;
   if(error == EspStream::Error::OutOfMemory) return State::NoMemory;
   if(error == EspStream::Error::Certificate) return State::Certificate;
@@ -314,6 +334,13 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
   if(error == EspStream::Error::HlsInit) return State::HlsInit;
   if(error == EspStream::Error::HlsEncrypted) return State::HlsEncrypted;
   if(error == EspStream::Error::HlsFormat) return State::HlsFormat;
+  if(error == EspStream::Error::HlsRange) return State::HlsRange;
+  if(error == EspStream::Error::HlsDiscontinuity) return State::HlsDiscontinuity;
+  if(error == EspStream::Error::HlsLimit) return State::HlsLimit;
+  if(error == EspStream::Error::HlsCodec) return State::HlsCodec;
+  if(error == EspStream::Error::HlsDrm) return State::HlsDrm;
+  if(error == EspStream::Error::HlsSegment) return State::HlsSegment;
+  if(error == EspStream::Error::Timeout) return State::Timeout;
   if(error == EspStream::Error::Playlist) return State::BadPlaylist;
   if(error == EspStream::Error::InvalidUrl || error == EspStream::Error::Headers) return State::Format;
   if(error == EspStream::Error::Status)
@@ -322,20 +349,29 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
     retryAfter = source.headers().retryAfter;
     return State::HttpStatus;
   }
-  if(error != EspStream::Error::None) return State::Network;
+  return State::Network;
+}
+
+State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned &retryAfter)
+{
+  EspStream source(canceled, activePublicOnly, static_cast<HlsQuality>(hlsQuality()));
+  const auto error = source.open(url.data());
+  publishTransport(source);
+  if(error != EspStream::Error::None) return streamError(error, source, retryAfter);
 
   {
     std::lock_guard<std::mutex> lock(stationMutex);
     stationName = source.headers().station;
   }
   const auto icyInterval = source.headers().interval;
-  if(!job.decoder.start(icyInterval, source.content())) return State::NoMemory;
+  if(!job.decoder.start(icyInterval, source.content(), source.frameConfig())) return State::NoMemory;
   state = State::Buffering;
 #ifdef ATS_LOCAL_FM_LAB
   OutputSession output;
   if(labFrequency && !openOutput(output)) return State::LabOutput;
 #endif
   std::size_t offset = 0, size = 0;
+  bool decoderBoundary = false;
   auto deadline = esp_timer_get_time() + source.idleTimeoutUs();
   unsigned steps = 0;
   while(!canceled.requested())
@@ -344,20 +380,29 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
     if(output.opened && fmOutput.result() == FmOutput::Result::Playing)
       minimumQueued = std::min(minimumQueued.load(), fmOutput.bufferMs());
 #endif
-    if(WiFi.status() != WL_CONNECTED || esp_timer_get_time() >= deadline) return State::Network;
+    if(WiFi.status() != WL_CONNECTED) return State::NoWifi;
+    if(esp_timer_get_time() >= deadline) return State::Timeout;
 #ifdef ATS_LOCAL_FM_LAB
     if(output.opened && !ensureOutput(output)) return outputResult();
 #endif
     using Step = StreamDecoder::Step;
+    const auto decodeStarted = esp_timer_get_time();
     const auto step = job.decoder.step();
+    decoderUs = std::max(decoderUs.load(), unsigned(esp_timer_get_time() - decodeStarted));
     if(step == Step::End)
     {
+      if(decoderBoundary) {
+        if(!job.decoder.start(0, source.content(), source.frameConfig())) return State::NoMemory;
+        decoderBoundary = false;
+        continue;
+      }
 #ifdef ATS_LOCAL_FM_LAB
       if(output.opened) return drainOutput();
 #endif
       return delivered.load() ? State::Ended : State::Format;
     }
-    if(step == Step::Invalid) return State::DecodeError;
+    if(step == Step::Invalid)
+      return source.content() == StreamHeaders::Content::AacFrames ? State::HlsCodec : State::DecodeError;
     if(step == Step::Input)
     {
       if(offset == size)
@@ -367,26 +412,31 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
         // playback so a low-bitrate stream cannot drain the entire PCM queue.
         auto request = job.bytes.size();
 #ifdef ATS_LOCAL_FM_LAB
-        if(output.opened && source.content() != StreamHeaders::Content::Flac &&
+        if(source.content() == StreamHeaders::Content::Wave || source.content() == StreamHeaders::Content::L16)
+          request = 1024;
+        else if(output.opened && source.content() != StreamHeaders::Content::Flac &&
            source.content() != StreamHeaders::Content::FlacFrames &&
            source.content() != StreamHeaders::Content::Ts) request = 256;
 #endif
         const auto readStart = esp_timer_get_time();
+        source.setBufferedMs(bufferMs());
         const auto readResult = source.read(job.bytes.data(), request, size);
         maxNetworkRead = std::max(maxNetworkRead.load(), unsigned((esp_timer_get_time() - readStart) / 1000));
         switch(readResult)
         {
           case EspStream::Read::Waiting: vTaskDelay(1); continue;
+          case EspStream::Read::Boundary:
+            if(!job.decoder.finish()) return State::HlsDiscontinuity;
+            decoderBoundary = true;
+            continue;
           case EspStream::Read::End:
             if(!job.decoder.finish()) return State::Format;
             continue;
           case EspStream::Read::Failed:
-            if(source.status() >= 400) {
-              responseCode = source.status();
-              retryAfter = source.headers().retryAfter;
-              return State::HttpStatus;
-            }
-            return State::Network;
+            publishTransport(source);
+            if(source.status() >= 400 && source.diagnostics().error == EspStream::Error::None)
+              return streamError(EspStream::Error::Status, source, retryAfter);
+            return streamError(source.diagnostics().error, source, retryAfter);
           case EspStream::Read::Canceled: return State::Canceled;
           case EspStream::Read::Data: break;
         }
@@ -414,7 +464,10 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
         deadline = esp_timer_get_time() + source.idleTimeoutUs();
 #ifdef ATS_LOCAL_FM_LAB
         if(output.opened) {
-          if(!feedOutput(output, job.pcm.data(), count)) return outputResult();
+          const auto started = esp_timer_get_time();
+          const bool fed = feedOutput(output, job.pcm.data(), count);
+          outputUs = std::max(outputUs.load(), unsigned(esp_timer_get_time() - started));
+          if(!fed) return outputResult();
           deadline = esp_timer_get_time() + source.idleTimeoutUs();
         }
         else
@@ -426,6 +479,10 @@ State run(Job& job, const StreamUrl& url, std::uint32_t targetSamples, unsigned 
       }
     }
     if(++steps % 8 == 0) vTaskDelay(1);
+    if(steps % 256 == 0) {
+      publishTransport(source);
+      workerStack = uxTaskGetStackHighWaterMark(nullptr);
+    }
   }
   return State::Canceled;
 }
@@ -473,13 +530,14 @@ void worker(void*)
       result = run(*job, url, targetSamples, retryAfter);
       const auto code = responseCode.load();
       if(code == 429 && !retryAfter) retryAfter = 5;
-      bool retry = result == State::Network || result == State::Tls ||
+      bool retry = result == State::Network || result == State::Tls || result == State::Timeout || result == State::NoWifi ||
                    (result == State::HttpStatus && (code == 429 || code >= 500) && retryAfter <= 30);
 #ifdef ATS_LOCAL_FM_LAB
       if(labFrequency)
         retry = recoverPlayback && (retry || result == State::LabDrop);
 #endif
       if(!retry) break;
+      if(attempt < 3) retryReason = result;
     }
     job->~Job();
     heap_caps_free(memory);
@@ -489,6 +547,8 @@ void worker(void*)
   else
 #endif
     state = canceled.requested() ? State::Canceled : result;
+  workerStack = uxTaskGetStackHighWaterMark(nullptr);
+  if(const auto stopped = stopAt.load()) workerStopMs = millis() - stopped;
   running = false;
   radioCatalog::playbackEnded();
   vTaskDelete(nullptr);
@@ -501,11 +561,13 @@ void stationKey(unsigned slot, char (&key)[12])
 
 struct CatalogPreset { Station station; char uuid[37]; };
 
-bool readPreset(Preferences& settings, unsigned slot, Station& station, char *uuid = nullptr,
+constexpr unsigned legacyStationCount = 16;
+
+bool readLegacyPreset(Preferences& settings, unsigned slot, Station& station, char *uuid = nullptr,
                 bool *publicOnly = nullptr)
 {
   station = {};
-  if(slot >= stationCount) return false;
+  if(slot >= legacyStationCount) return false;
   char key[12];
   stationKey(slot, key);
   if(settings.getType(key) == PT_BLOB)
@@ -529,67 +591,280 @@ bool readPreset(Preferences& settings, unsigned slot, Station& station, char *uu
          validStreamUrl(station.url);
 }
 
-Save writePreset(unsigned slot, const Station& station, const char *uuid = nullptr)
+struct PresetRecord {
+  Station station;
+  char uuid[37]{};
+  uint8_t id = 0, group = 0, publicOnly = 0;
+  char resolved[513]{};
+};
+
+struct PresetHeader {
+  uint32_t version = 1, generation = 0, count = 0, crc = 0;
+};
+
+static_assert(sizeof(PresetRecord) == 1131 && sizeof(PresetHeader) == 16);
+constexpr const char *presetPaths[] = {"/inet-presets-a.bin", "/inet-presets-b.bin"};
+constexpr const char *presetTemporary = "/inet-presets.tmp";
+std::mutex presetMutex;
+StationList presetIndex;
+uint32_t presetGeneration = 0;
+int presetBank = -1;
+bool presetsLoaded = false, presetsDamaged = false;
+
+uint32_t presetHeaderCrc(const PresetHeader &header)
 {
-  std::lock_guard<std::mutex> lock(stationMutex);
+  return esp_rom_crc32_le(0, reinterpret_cast<const uint8_t *>(&header), offsetof(PresetHeader, crc));
+}
+
+bool inspectPresetFile(const char *path, PresetHeader &header, StationList &index)
+{
+  auto file = LittleFS.open(path, FILE_READ);
+  if(!file || file.read(reinterpret_cast<uint8_t *>(&header), sizeof(header)) != sizeof(header) ||
+     header.version != 1 || header.count > stationCount ||
+     file.size() != sizeof(header) + header.count * sizeof(PresetRecord)) return false;
+  uint32_t crc = presetHeaderCrc(header);
+  bool seen[stationCount]{};
+  for(unsigned i = 0; i < header.count; ++i) {
+    PresetRecord record;
+    auto *bytes = reinterpret_cast<uint8_t *>(&record);
+    if(file.read(bytes, sizeof(record)) != sizeof(record) || record.id >= stationCount || seen[record.id] ||
+       record.group > stationGroupCount || record.publicOnly > 1 || (!record.publicOnly && *record.uuid) ||
+       (*record.uuid && strnlen(record.uuid, sizeof(record.uuid)) != 36) ||
+       !record.station.name[0] || !memchr(record.station.name, 0, sizeof(record.station.name)) ||
+       !memchr(record.station.url, 0, sizeof(record.station.url)) || !validStreamUrl(record.station.url) ||
+       !memchr(record.resolved, 0, sizeof(record.resolved)) ||
+       (*record.resolved && (!*record.uuid || !validStreamUrl(record.resolved))))
+      return false;
+    seen[record.id] = true;
+    index.ids[i] = record.id;
+    index.groups[i] = record.group;
+    crc = esp_rom_crc32_le(crc, bytes, sizeof(record));
+  }
+  index.count = header.count;
+  return crc == header.crc;
+}
+
+void loadPresets()
+{
+  if(presetsLoaded) return;
+  presetIndex = {};
+  if(diskAvailable()) {
+    presetsLoaded = true;
+    bool foundFile = false;
+    for(unsigned bank = 0; bank < std::size(presetPaths); ++bank) {
+      if(!LittleFS.exists(presetPaths[bank])) continue;
+      foundFile = true;
+      PresetHeader header;
+      StationList index;
+      if(inspectPresetFile(presetPaths[bank], header, index) &&
+         (presetBank < 0 || static_cast<int32_t>(header.generation - presetGeneration) > 0)) {
+        presetGeneration = header.generation;
+        presetBank = bank;
+        presetIndex = index;
+      }
+    }
+    presetsDamaged = foundFile && presetBank < 0;
+    if(presetBank >= 0) {
+      revision = presetGeneration;
+      return;
+    }
+  }
+  Preferences settings;
+  Station station;
+  if(settings.begin("internetRadio", true, STORAGE_PARTITION)) {
+    for(unsigned id = 0; id < legacyStationCount; ++id)
+      if(readLegacyPreset(settings, id, station)) presetIndex.ids[presetIndex.count++] = id;
+  }
+}
+
+bool readRecordAt(unsigned position, PresetRecord &record, File *bank = nullptr, Preferences *legacy = nullptr)
+{
+  if(position >= presetIndex.count) return false;
+  const auto id = presetIndex.ids[position];
+  if(presetBank >= 0) {
+    File local;
+    if(!bank) {
+      local = LittleFS.open(presetPaths[presetBank], FILE_READ);
+      bank = &local;
+    }
+    return *bank && bank->seek(sizeof(PresetHeader) + position * sizeof(record)) &&
+           bank->read(reinterpret_cast<uint8_t *>(&record), sizeof(record)) == sizeof(record) && record.id == id;
+  }
+  Preferences local;
+  if(!legacy) {
+    if(!local.begin("internetRadio", true, STORAGE_PARTITION)) return false;
+    legacy = &local;
+  }
+  record = {};
+  record.id = id;
+  bool publicOnly = false;
+  const bool valid = readLegacyPreset(*legacy, id, record.station, record.uuid, &publicOnly);
+  if(valid && !record.station.name[0]) snprintf(record.station.name, sizeof(record.station.name), "Station %u", id + 1);
+  record.publicOnly = publicOnly;
+  return valid;
+}
+
+unsigned presetPosition(unsigned id)
+{
+  return std::find(presetIndex.ids, presetIndex.ids + presetIndex.count, id) - presetIndex.ids;
+}
+
+bool readPreset(unsigned id, Station &station, char *uuid = nullptr, bool *publicOnly = nullptr, bool playback = false,
+                unsigned *version = nullptr)
+{
+  const std::lock_guard<std::mutex> lock(presetMutex);
+  loadPresets();
+  PresetRecord record;
+  if(!readRecordAt(presetPosition(id), record)) return false;
+  station = record.station;
+  if(playback && *record.resolved) strlcpy(station.url, record.resolved, sizeof(station.url));
+  if(uuid) memcpy(uuid, record.uuid, sizeof(record.uuid));
+  if(publicOnly) *publicOnly = record.publicOnly;
+  if(version) *version = revision.load();
+  return true;
+}
+
+bool commitPresets(const StationList &next, const PresetRecord *changes, unsigned changeCount)
+{
+  if(!diskAvailable() || presetsDamaged) return false;
+  struct RemoveTemporary {
+    ~RemoveTemporary() { if(LittleFS.exists(presetTemporary)) LittleFS.remove(presetTemporary); }
+  } removeTemporary;
+  auto tmp = LittleFS.open(presetTemporary, FILE_WRITE);
+  PresetHeader header{1, presetGeneration + 1, next.count, 0};
+  if(!tmp || tmp.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header)) != sizeof(header))
+    return false;
+  auto bank = presetBank >= 0 ? LittleFS.open(presetPaths[presetBank], FILE_READ) : File{};
+  Preferences legacy;
+  if(presetBank < 0 && presetIndex.count && !legacy.begin("internetRadio", true, STORAGE_PARTITION))
+    return false;
+  uint32_t crc = presetHeaderCrc(header);
+  for(unsigned i = 0; i < next.count; ++i) {
+    const auto id = next.ids[i];
+    PresetRecord record;
+    const auto *changed = std::find_if(changes, changes + changeCount,
+                                     [id](const PresetRecord &item) { return item.id == id; });
+    if(changed != changes + changeCount) record = *changed;
+    else if(!readRecordAt(presetPosition(id), record, &bank, &legacy)) return false;
+    const auto *bytes = reinterpret_cast<const uint8_t *>(&record);
+    if(tmp.write(bytes, sizeof(record)) != sizeof(record)) return false;
+    crc = esp_rom_crc32_le(crc, bytes, sizeof(record));
+  }
+  header.crc = crc;
+  if(!tmp.seek(0) || tmp.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header)) != sizeof(header))
+    return false;
+  tmp.close();
+  bank.close();
+  StationList verified;
+  PresetHeader written;
+  if(!inspectPresetFile(presetTemporary, written, verified) || written.crc != header.crc ||
+     written.generation != header.generation) return false;
+  const int destination = presetBank == 0 ? 1 : 0;
+  const auto *path = presetPaths[destination];
+  if((LittleFS.exists(path) && !LittleFS.remove(path)) || !LittleFS.rename(presetTemporary, path)) return false;
+  presetGeneration = header.generation;
+  presetBank = destination;
+  presetIndex = verified;
+  revision = presetGeneration;
+  return true;
+}
+
+enum class PresetEdit { Save, Remove, Rename, Arrange, Resolve };
+
+Save changePreset(unsigned id, PresetEdit edit, const Station &station = {}, const char *uuid = nullptr,
+                  unsigned group = 0, int move = 0, unsigned expected = UINT32_MAX)
+{
+  std::lock_guard<std::mutex> lock(presetMutex);
 #ifdef ATS_LOCAL_FM_LAB
   FlashWriteGuard flash;
   if(!flash) return Save::Busy;
 #endif
   if(running.load() || digitalRunning()) return Save::Busy;
-  Preferences settings;
-  if(!settings.begin("internetRadio", false, STORAGE_PARTITION)) return Save::StorageError;
-  Station previous;
-  char previousUuid[37]{};
-  bool previousPublic = false;
-  if(slot == stationCount)
-  {
-    if(uuid) for(unsigned i = 0; i < stationCount; ++i) {
-      char savedUuid[37]{};
-      if(readPreset(settings, i, previous, savedUuid) &&
-         ((*uuid && !strcmp(savedUuid, uuid)) || !strcmp(previous.url, station.url))) return Save::Ok;
+  loadPresets();
+  if(expected != UINT32_MAX && revision.load() != expected) return Save::Changed;
+  auto next = presetIndex;
+  auto position = presetPosition(id);
+  PresetRecord record;
+  if(id == stationCount && edit == PresetEdit::Save) {
+    if(uuid) {
+      auto bank = presetBank >= 0 ? LittleFS.open(presetPaths[presetBank], FILE_READ) : File{};
+      Preferences legacy;
+      if(presetBank < 0 && next.count && !legacy.begin("internetRadio", true, STORAGE_PARTITION))
+        return Save::StorageError;
+      for(unsigned i = 0; i < next.count; ++i) {
+        PresetRecord existing;
+        if(!readRecordAt(i, existing, &bank, &legacy)) return Save::StorageError;
+        if((*uuid && !strcasecmp(existing.uuid, uuid)) || !strcmp(existing.station.url, station.url))
+          return Save::Ok;
+      }
     }
-    slot = 0;
-    while(slot < stationCount && readPreset(settings, slot, previous)) ++slot;
-    if(slot == stationCount) return Save::Full;
+    if(next.count == stationCount) return Save::Full;
+    bool occupied[stationCount]{};
+    for(unsigned i = 0; i < next.count; ++i) occupied[next.ids[i]] = true;
+    id = std::find(std::begin(occupied), std::end(occupied), false) - std::begin(occupied);
+    position = next.count++;
+    next.ids[position] = id;
+    record.id = id;
+  } else if(!readRecordAt(position, record)) return Save::Invalid;
+
+  if(edit == PresetEdit::Save) {
+    if(uuid || strcmp(record.station.url, station.url)) {
+      record.publicOnly = uuid != nullptr;
+      strlcpy(record.uuid, uuid ? uuid : "", sizeof(record.uuid));
+      record.resolved[0] = 0;
+    }
+    record.station = station;
+  } else if(edit == PresetEdit::Remove) {
+    std::move(next.ids + position + 1, next.ids + next.count, next.ids + position);
+    --next.count;
+  } else if(edit == PresetEdit::Rename) {
+    strlcpy(record.station.name, station.name, sizeof(record.station.name));
+  } else if(edit == PresetEdit::Resolve) {
+    if(!uuid || strcasecmp(record.uuid, uuid) || !validStreamUrl(station.url)) return Save::Invalid;
+    strlcpy(record.resolved, station.url, sizeof(record.resolved));
+  } else {
+    record.group = group;
+    if(move < 0 && position != 0) std::swap(next.ids[position - 1], next.ids[position]);
+    if(move > 0 && position + 1 < next.count) std::swap(next.ids[position + 1], next.ids[position]);
   }
-  else if(!readPreset(settings, slot, previous, previousUuid, &previousPublic)) return Save::Invalid;
-  if(!uuid && previousPublic && station.url[0] && !strcmp(station.url, previous.url)) uuid = previousUuid;
-  char key[12];
-  stationKey(slot, key);
-  if(uuid) {
-    CatalogPreset record{station, {}};
-    strlcpy(record.uuid, uuid, sizeof(record.uuid));
-    if(settings.putBytes(key, &record, sizeof(record)) != sizeof(record)) return Save::StorageError;
-  } else if(settings.putBytes(key, &station, sizeof(station)) != sizeof(station)) return Save::StorageError;
-  ++revision;
-  return Save::Ok;
+  return commitPresets(next, &record, 1) ? Save::Ok : Save::StorageError;
 }
 
 } // namespace
 
 bool readStation(unsigned slot, Station& station)
 {
-  std::lock_guard<std::mutex> lock(stationMutex);
-  Preferences settings;
-  return settings.begin("internetRadio", true, STORAGE_PARTITION) && readPreset(settings, slot, station);
+  return readPreset(slot, station);
 }
 
-uint32_t stationMask()
+unsigned snapshotStations(Station (&stations)[stationCount])
 {
-  std::lock_guard<std::mutex> lock(stationMutex);
-  Preferences settings;
-  uint32_t mask = 0;
-  if(!settings.begin("internetRadio", true, STORAGE_PARTITION)) return mask;
-  Station station;
-  for(unsigned i = 0; i < stationCount; ++i)
-    if(readPreset(settings, i, station)) mask |= uint32_t(1) << i;
-  return mask;
+  std::lock_guard<std::mutex> lock(presetMutex);
+  loadPresets();
+  auto bank = presetBank >= 0 ? LittleFS.open(presetPaths[presetBank], FILE_READ) : File{};
+  Preferences legacy;
+  if(presetBank < 0 && presetIndex.count && !legacy.begin("internetRadio", true, STORAGE_PARTITION))
+    return stationCount + 1;
+  for(unsigned i = 0; i < presetIndex.count; ++i) {
+    PresetRecord record;
+    if(!readRecordAt(i, record, &bank, &legacy)) return stationCount + 1;
+    stations[i] = record.station;
+  }
+  return presetIndex.count;
+}
+
+StationList stationList()
+{
+  std::lock_guard<std::mutex> lock(presetMutex);
+  loadPresets();
+  auto index = presetIndex;
+  index.revision = revision.load();
+  return index;
 }
 
 unsigned stationRevision() { return revision.load(); }
 
-Save saveStation(unsigned slot, std::string_view name, std::string_view url)
+Save saveStation(unsigned slot, std::string_view name, std::string_view url, unsigned expected)
 {
   Station station;
   if(slot > stationCount || name.empty() || name.size() >= sizeof(station.name) || !validStreamUrl(url) ||
@@ -597,23 +872,85 @@ Save saveStation(unsigned slot, std::string_view name, std::string_view url)
     return Save::Invalid;
   std::copy(name.begin(), name.end(), station.name);
   std::copy(url.begin(), url.end(), station.url);
-  return writePreset(slot, station);
+  return changePreset(slot, PresetEdit::Save, station, nullptr, 0, 0, expected);
 }
 
-Save deleteStation(unsigned slot)
+Save renameStation(unsigned slot, std::string_view name, unsigned expected)
 {
-  return slot < stationCount ? writePreset(slot, {}) : Save::Invalid;
+  Station station;
+  if(slot >= stationCount || name.empty() || name.size() >= sizeof(station.name) ||
+     std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 32 || ch == 127; }))
+    return Save::Invalid;
+  std::copy(name.begin(), name.end(), station.name);
+  return changePreset(slot, PresetEdit::Rename, station, nullptr, 0, 0, expected);
+}
+
+Save arrangeStation(unsigned slot, unsigned group, int move, unsigned expected)
+{
+  return slot < stationCount && group <= stationGroupCount ?
+         changePreset(slot, PresetEdit::Arrange, {}, nullptr, group, move, expected) : Save::Invalid;
+}
+
+Save deleteStation(unsigned slot, unsigned expected)
+{
+  return slot < stationCount ?
+         changePreset(slot, PresetEdit::Remove, {}, nullptr, 0, 0, expected) : Save::Invalid;
 }
 
 Save saveCatalogStation(const Station &station, const char *uuid)
 {
   return strlen(uuid) == 36 && validStreamUrl(station.url) && station.name[0] ?
-         writePreset(stationCount, station, uuid) : Save::Invalid;
+         changePreset(stationCount, PresetEdit::Save, station, uuid) : Save::Invalid;
 }
 
-Save savePlaylistStation(const Station &station)
+Save savePlaylistStations(const PlaylistStation *stations, unsigned count)
 {
-  return validStreamUrl(station.url) && station.name[0] ? writePreset(stationCount, station, "") : Save::Invalid;
+  if(!count || count > stationCount) return Save::Invalid;
+  std::lock_guard<std::mutex> lock(presetMutex);
+#ifdef ATS_LOCAL_FM_LAB
+  FlashWriteGuard flash;
+  if(!flash) return Save::Busy;
+#endif
+  if(running.load() || digitalRunning()) return Save::Busy;
+  loadPresets();
+  auto next = presetIndex;
+  auto *memory = heap_caps_malloc(count * sizeof(PresetRecord), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  if(!memory) return Save::StorageError;
+  const std::unique_ptr<PresetRecord, decltype(&heap_caps_free)> records(static_cast<PresetRecord *>(memory), heap_caps_free);
+  bool duplicate[stationCount]{}, occupied[stationCount]{};
+  auto bank = presetBank >= 0 ? LittleFS.open(presetPaths[presetBank], FILE_READ) : File{};
+  Preferences legacy;
+  if(presetBank < 0 && next.count && !legacy.begin("internetRadio", true, STORAGE_PARTITION)) return Save::StorageError;
+  for(unsigned i = 0; i < next.count; ++i) {
+    PresetRecord current;
+    if(!readRecordAt(i, current, &bank, &legacy)) return Save::StorageError;
+    occupied[current.id] = true;
+    for(unsigned j = 0; j < count; ++j)
+      if(!strcmp(stations[j].url.data(), current.station.url)) duplicate[j] = true;
+  }
+  bank.close();
+  legacy.end();
+  unsigned used = 0, id = 0;
+  for(unsigned i = 0; i < count; ++i) {
+    if(duplicate[i]) continue;
+    if(next.count == stationCount) return Save::Full;
+    while(occupied[id]) ++id;
+    auto *record = new (records.get() + used++) PresetRecord;
+    record->id = id;
+    record->publicOnly = true;
+    strlcpy(record->station.name, stations[i].name, sizeof(record->station.name));
+    strlcpy(record->station.url, stations[i].url.data(), sizeof(record->station.url));
+    next.ids[next.count++] = id++;
+  }
+  return !used || commitPresets(next, records.get(), used) ? Save::Ok : Save::StorageError;
+}
+
+namespace {
+#ifdef ATS_LOCAL_FM_LAB
+std::atomic<unsigned> autoRefreshSlot{stationCount};
+std::atomic<unsigned> autoRefreshRevision{0};
+std::atomic<bool> cancelRefresh{false};
+#endif
 }
 
 static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, bool tone,
@@ -624,12 +961,20 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
   if(running.load()) return;
 #ifdef ATS_LOCAL_FM_LAB
   if(ownsRadio()) return;
+  autoRefreshSlot = stationCount;
   labAudio = {};
   labFrequency = 0;
   labStarted = false;
 #endif
   delivered = kbps = 0;
   peakFrames = reconnects = 0;
+  retryReason = State::Idle;
+  decoderUs = outputUs = workerStack = stopAt = workerStopMs = restoreMs = 0;
+  {
+    const std::lock_guard<std::mutex> timingLock(timingMutex);
+    transportTiming = {};
+    transportStatus = 0;
+  }
   minimumQueued = unknownBufferMs;
   maxNetworkRead = starvation = dmaUnderruns = 0;
   responseCode = 0;
@@ -642,15 +987,14 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
   activeSelectedName[0] = 0;
   radioCatalog::clearLogo();
   char uuid[37]{};
+  unsigned presetVersion = 0;
   Station station;
   if(!tone) {
-    Preferences settings;
     if(catalog) {
       station = *catalog;
       strlcpy(uuid, catalogUuid, sizeof(uuid));
       activePublicOnly = true;
-    } else if(!settings.begin("internetRadio", true, STORAGE_PARTITION) ||
-              !readPreset(settings, slot, station, uuid, &activePublicOnly))
+    } else if(!readPreset(slot, station, uuid, &activePublicOnly, true, &presetVersion))
     { state = State::NoUrl; return; }
     std::copy_n(station.url, activeUrl.size(), activeUrl.begin());
     strlcpy(activeSelectedName, station.name, sizeof(activeSelectedName));
@@ -725,6 +1069,10 @@ static void startSession(unsigned slot, unsigned seconds, uint32_t playbackHz, b
 #ifdef ATS_LOCAL_FM_LAB
     strlcpy(activeLogoUuid, uuid, sizeof(activeLogoUuid));
     activeHistoryPending = true;
+    if(!catalog && recover) {
+      autoRefreshRevision = presetVersion;
+      autoRefreshSlot = slot;
+    }
 #endif
   }
 }
@@ -733,12 +1081,18 @@ void start(unsigned slot, unsigned seconds) { startSession(slot, seconds, 0, fal
 
 void stop()
 {
+#ifdef ATS_LOCAL_FM_LAB
+  autoRefreshSlot = stationCount;
+  cancelRefresh = true;
+#endif
   if(running.load()) {
+    unsigned unset = 0;
+    stopAt.compare_exchange_strong(unset, millis());
+    canceled.request();
     radioCatalog::clearLogo();
 #ifdef ATS_LOCAL_FM_LAB
     if(radioOwned.load()) fmOutput.requestStop();
 #endif
-    canceled.request();
   }
 }
 
@@ -769,6 +1123,28 @@ unsigned minimumBufferMs() { const auto ms = minimumQueued.load(); return ms == 
 unsigned maxReadMs() { return maxNetworkRead.load(); }
 unsigned starvationCount() { return starvation.load(); }
 unsigned dmaUnderrunCount() { return dmaUnderruns.load(); }
+unsigned hlsQuality()
+{
+  Preferences settings;
+  if(!settings.begin("internetRadio", true, STORAGE_PARTITION)) return 0;
+  return std::min(settings.getUChar("HlsQuality", 0), static_cast<uint8_t>(HlsQuality::High));
+}
+
+Save setHlsQuality(unsigned quality)
+{
+  if(quality > unsigned(HlsQuality::High)) return Save::Invalid;
+  const std::lock_guard<std::mutex> lock(stationMutex);
+#ifdef ATS_LOCAL_FM_LAB
+  FlashWriteGuard flash;
+  if(!flash) return Save::Busy;
+#endif
+  if(busy() || digitalRunning()) return Save::Busy;
+  Preferences settings;
+  if(!settings.begin("internetRadio", false, STORAGE_PARTITION) ||
+     settings.putUChar("HlsQuality", quality) != 1) return Save::StorageError;
+  return Save::Ok;
+}
+
 bool requestStationLogo() {
   std::lock_guard<std::mutex> lock(stationMutex);
   if(!*activeLogoUuid || !bufferMs()) return false;
@@ -848,6 +1224,7 @@ void setPlaybackScreenVisible(bool visible)
 
 void startPlayback(unsigned slot)
 {
+  cancelRefresh = true;
   const auto fixed = fixedPlaybackChannel();
   startSession(slot, 0, fixed ? fixed : rankedChannel(0, playbackOrder()), false, true, !fixed);
 }
@@ -855,6 +1232,106 @@ void startPlayback(unsigned slot)
 namespace {
 Station pendingCatalogStation;
 char pendingCatalogUuid[37]{};
+unsigned manualRefreshSlot = stationCount, manualRefreshRevision = 0;
+struct PresetRefresh {
+  unsigned slot = stationCount, revision = 0, lookup = 0;
+  State previous = State::Idle;
+  Station candidate;
+  char uuid[37]{};
+  bool trial = false, heard = false;
+};
+PresetRefresh refresh;
+std::atomic<uint32_t> refreshAfter{0};
+
+bool urlFailure(State result)
+{
+  switch(result) {
+    case State::HttpStatus:
+      return responseCode == 401 || responseCode == 403 || responseCode == 404 || responseCode == 410;
+    case State::Network: case State::Tls: case State::Timeout: case State::Unsupported:
+    case State::Format: case State::BadPlaylist: case State::DecodeError: case State::Ended:
+      return true;
+    default: return false;
+  }
+}
+
+void tickPresetRefresh()
+{
+  if(cancelRefresh.exchange(false)) {
+    if(refresh.lookup && !refresh.trial) state = refresh.previous;
+    if(!refresh.heard) refresh.slot = stationCount;
+  }
+  if(refresh.slot < stationCount && refresh.trial && bufferMs() && fmOutput.played() >= 4800)
+    refresh.heard = true;
+  if(busy() || ownsRadio() || digitalRunning()) return;
+
+  if(refresh.slot < stationCount && refresh.trial) {
+    if(refresh.heard) {
+      const auto result = changePreset(refresh.slot, PresetEdit::Resolve, refresh.candidate, refresh.uuid,
+                                       0, 0, refresh.revision);
+      if(result == Save::Busy) return;
+    }
+    refresh.slot = stationCount;
+    return;
+  }
+  if(refresh.slot < stationCount) {
+    char url[513];
+    if(!radioCatalog::stationUrlResult(refresh.lookup, url)) return;
+    if(!*url || !strcmp(refresh.candidate.url, url) || refresh.revision != stationRevision()) {
+      state = refresh.previous;
+      refresh.slot = stationCount;
+      return;
+    }
+    strlcpy(refresh.candidate.url, url, sizeof(refresh.candidate.url));
+    const auto fixed = fixedPlaybackChannel();
+    startSession(stationCount, 0, fixed ? fixed : rankedChannel(0, playbackOrder()), false,
+                 false, !fixed, &refresh.candidate, refresh.uuid);
+    refresh.trial = busy() || ownsRadio();
+    if(refresh.trial) currentCmd = CMD_STREAM_DIAG;
+    else refresh.slot = stationCount;
+    return;
+  }
+
+  auto slot = autoRefreshSlot.exchange(stationCount);
+  const bool automatic = slot < stationCount && urlFailure(state.load());
+  if(!automatic) slot = stationCount;
+  unsigned expected = autoRefreshRevision;
+  bool manual = false;
+  {
+    const std::lock_guard<std::mutex> lock(stationMutex);
+    if(manualRefreshSlot < stationCount) {
+      slot = std::exchange(manualRefreshSlot, stationCount);
+      expected = manualRefreshRevision;
+      manual = true;
+    }
+  }
+  if(slot >= stationCount || WiFi.status() != WL_CONNECTED || sleepOn() ||
+     (refreshAfter && static_cast<int32_t>(millis() - refreshAfter) < 0)) return;
+  refresh = {};
+  if(!readPreset(slot, refresh.candidate, refresh.uuid, nullptr, true, &refresh.revision) ||
+     !*refresh.uuid || expected != refresh.revision) return;
+  refresh.lookup = radioCatalog::requestStationUrl(refresh.uuid);
+  if(!refresh.lookup) return;
+  refresh.slot = slot;
+  refresh.previous = manual ? State::PresetNoUpdate : state.load();
+  refreshAfter = millis() + 60000;
+  state = State::PresetLookup;
+}
+}
+
+bool refreshPresetUrl(unsigned slot, unsigned expected)
+{
+  const std::lock_guard<std::mutex> lock(stationMutex);
+  Station station;
+  char uuid[37]{};
+  const auto after = refreshAfter.load();
+  if(busy() || ownsRadio() || manualRefreshSlot < stationCount ||
+     (after && static_cast<int32_t>(millis() - after) < 0) || WiFi.status() != WL_CONNECTED ||
+     !readPreset(slot, station, uuid, nullptr, false, &manualRefreshRevision) || !*uuid)
+    return false;
+  if(expected != UINT32_MAX && expected != manualRefreshRevision) return false;
+  manualRefreshSlot = slot;
+  return true;
 }
 
 bool queueCatalogPlayback(const Station &station, const char *uuid)
@@ -865,6 +1342,8 @@ bool queueCatalogPlayback(const Station &station, const char *uuid)
     if(*pendingCatalogUuid || labRestoreFailed()) return false;
     pendingCatalogStation = station;
     strlcpy(pendingCatalogUuid, uuid, sizeof(pendingCatalogUuid));
+    cancelRefresh = true;
+    manualRefreshSlot = stationCount;
     if(busy()) stop();
   }
   return true;
@@ -874,6 +1353,7 @@ void cancelCatalogPlayback()
 {
   const std::lock_guard<std::mutex> lock(stationMutex);
   pendingCatalogUuid[0] = 0;
+  manualRefreshSlot = stationCount;
   stop();
 }
 std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
@@ -1015,6 +1495,7 @@ static void checkLabChannel()
 
 void tickLab()
 {
+  tickPresetRefresh();
   if(!busy() && !ownsRadio() && !digitalRunning()) radioCatalog::serviceHistory();
   Station station;
   char uuid[37]{};
@@ -1077,6 +1558,7 @@ void tickLab()
     if(previous.forced) muteOn(MUTE_FORCE, true, true);
     else muteOn(MUTE_TEMP, previous.temporary, true);
     transitionMute = false;
+    if(const auto stopped = stopAt.load()) restoreMs = millis() - stopped;
     radioOwned = false;
     releaseLabFlash(true);
   }
@@ -1175,10 +1657,9 @@ void copyStationName(char* name, unsigned size) { copyMetadata(name, size, stati
 void copyStreamTitle(char* title, unsigned size) { copyMetadata(title, size, streamTitle.data()); }
 void copySelectedName(char* name, unsigned size) { copyMetadata(name, size, activeSelectedName); }
 
-const char* description(bool czech)
+static const char* describeState(State value, bool czech)
 {
-  if(running.load() && canceled.requested()) return czech ? "Zastavuji" : "Stopping";
-  switch(state.load())
+  switch(value)
   {
     case State::Idle: return czech ? "Pripraveno" : "Ready";
     case State::Connecting: return czech ? "Pripojuji" : "Connecting";
@@ -1199,8 +1680,15 @@ const char* description(bool czech)
     case State::HttpStatus: return czech ? "Chyba odpovedi" : "HTTP response error";
     case State::Unsupported: return czech ? "Format nepodporovan" : "Unsupported stream format";
     case State::HlsInit: return czech ? "HLS: fMP4 / init segment" : "HLS: unsupported init segment";
-    case State::HlsEncrypted: return czech ? "Sifrovane HLS" : "Encrypted HLS";
+    case State::HlsEncrypted: return czech ? "HLS: chyba šifrování" : "HLS: encryption error";
     case State::HlsFormat: return czech ? "Nepodporovana varianta HLS" : "Unsupported HLS variant";
+    case State::HlsRange: return czech ? "HLS: rozsah bajtu" : "HLS: unsupported byte range";
+    case State::HlsDiscontinuity: return czech ? "HLS: preruseni sekvence" : "HLS: discontinuity";
+    case State::HlsLimit: return czech ? "HLS: prekrocen limit" : "HLS: limit exceeded";
+    case State::HlsCodec: return czech ? "HLS: neznamy kodek" : "HLS: unsupported codec";
+    case State::HlsDrm: return czech ? "HLS: ochrana obsahu" : "HLS: protected content";
+    case State::HlsSegment: return czech ? "HLS: poskozeny segment" : "HLS: damaged segment";
+    case State::Timeout: return czech ? "Vyprsel cas streamu" : "Stream timed out";
     case State::BadPlaylist: return czech ? "Neplatny playlist" : "Invalid playlist";
     case State::DecodeError: return czech ? "Chyba dekodovani zvuku" : "Audio decode error";
     case State::Format: return czech ? "Neplatna data streamu" : "Invalid stream data";
@@ -1211,11 +1699,34 @@ const char* description(bool czech)
     case State::LabOutput: return czech ? "Chyba Local FM" : "Local FM error";
     case State::LabDrop: return czech ? "Vypadek Local FM" : "Local FM underrun";
     case State::LabPlaying: return czech ? "Hraje Local FM" : "Local FM playing";
+    case State::PresetLookup: return czech ? "Hledám novou adresu stanice" : "Looking up station URL";
+    case State::PresetNoUpdate: return czech ? "Adresa stanice beze změny" : "Station URL unchanged";
     case State::LabFinished: return czech ? "Local FM dohralo" : "Local FM finished";
     case State::LabTunerError: return czech ? "Chyba cteni tuneru" : "Tuner read error";
     case State::LabFlashBusy: return czech ? "Ukladani / aktualizace" : "Storage / update busy";
   }
   return "";
+}
+
+const char* description(bool czech)
+{
+  if(running.load() && canceled.requested()) return czech ? "Zastavuji" : "Stopping";
+  return describeState(state.load(), czech);
+}
+
+Timing timing()
+{
+  constexpr const char *phases[] = {"HTTP stream", "HLS playlist", "HLS init", "HLS segment"};
+  constexpr const char *kinds[] = {"MP3", "AAC", "Ogg", "FLAC", "fMP4 FLAC", "fMP4 Opus", "MPEG-TS", "Playlist",
+                                   "fMP4 HE-AAC", "WAV PCM16", "L16", "—"};
+  static_assert(std::size(kinds) == unsigned(StreamHeaders::Content::Unsupported) + 1);
+  const auto reason = retryReason.load();
+  const std::lock_guard<std::mutex> lock(timingMutex);
+  return {transportTiming.dnsUs, transportTiming.connectUs, transportTiming.headersUs, decoderUs, outputUs,
+          workerStopMs, restoreMs, workerStack, transportStatus,
+          phases[unsigned(transportTiming.phase)], kinds[unsigned(transportTiming.kind)],
+          reason == State::Idle ? "—" : describeState(reason, false),
+          reason == State::Idle ? "—" : describeState(reason, true)};
 }
 
 } // namespace internetRadio

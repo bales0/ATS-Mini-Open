@@ -35,12 +35,20 @@ struct Request {
   Filter filter;
   unsigned offset, generation;
   char value[65]{};
+  char name[65]{};
 };
 struct BrowseContext {
   Status current;
   std::atomic<unsigned> generation{0};
   Entry *entries = nullptr;
+  unsigned rawCount = 0;
+  uint32_t visibleRows = 0;
   Request pending{}, recent{}, shown{};
+  Entry *prefetched = nullptr;
+  unsigned prefetchedCount = 0;
+  bool prefetchedMore = false;
+  bool prefetchPending = false;
+  std::atomic<unsigned> prefetchEpoch{0};
 };
 BrowseContext contexts[2];
 BrowseContext &browse(Surface surface) { return contexts[static_cast<unsigned>(surface)]; }
@@ -51,10 +59,15 @@ char logoUuid[37]{};
 std::atomic<unsigned> logoGeneration{0};
 Logo logo;
 LogoState logoState = LogoState::Idle;
+char lookupUuid[37]{};
+char lookupUrl[513]{};
+std::atomic<unsigned> lookupGeneration{0};
+bool lookupDone = false;
 char preferred[64]{};
 char servers[5][64]{};
 unsigned serverCount = 0;
 std::atomic<unsigned long> retryAt{0};
+std::atomic<unsigned> playbackRequests{0}, memoryOrAudioDeferrals{0}, maxConnectMs{0};
 
 bool validUuid(const char *id)
 {
@@ -120,18 +133,21 @@ int download(const char *host, const char *path, const std::atomic<unsigned> *ep
     return (!epoch || id == epoch->load()) && (!idleOnly || !internetRadio::busy()) &&
            (epoch != &logoGeneration || internetRadio::bufferMs() != 0);
   };
+  const auto deferred = [] { ++memoryOrAudioDeferrals; return -1; };
   const auto waitStart = millis();
   while(current() && WiFi.status() == WL_CONNECTED && !audioWindow(true)) {
-    if(!internetRadio::busy() || millis() - waitStart >= 12000) return -1;
+    if(!internetRadio::busy() || millis() - waitStart >= 12000) return deferred();
     vTaskDelay(pdMS_TO_TICKS(50));
   }
   if(!current() || WiFi.status() != WL_CONNECTED) return 0;
-  char url[ats::localfm::StreamHeaders::maxUrl + 32], tlsName[254], authority[256];
+  const auto started = millis();
+  char url[ats::localfm::StreamHeaders::maxUrl + 96], tlsName[254], authority[256];
   if(host) {
     if(snprintf(url, sizeof(url), "https://%s%s", host, path) >= int(sizeof(url))) return 0;
   } else if(std::string_view(path).substr(0, 8) != "https://" ||
             !ats::localfm::pinPublicStreamUrl(path, tlsName, authority, url, sizeof(url))) return 0;
-  const auto started = millis();
+  if(!current() || millis() - started >= 9000) return 0;
+  if(!audioWindow(true)) return deferred();
   ResponseHeaders headers{0, location};
   esp_http_client_config_t config{};
   config.url = url;
@@ -149,7 +165,15 @@ int download(const char *host, const char *path, const std::atomic<unsigned> *ep
     return 0;
   }
   int result = 0;
-  if(current() && audioWindow(false) && esp_http_client_open(client, 0) == ESP_OK && current()) {
+  if(!current() || !audioWindow(true)) {
+    esp_http_client_cleanup(client);
+    return current() ? deferred() : 0;
+  }
+  if(internetRadio::busy()) ++playbackRequests;
+  const auto connectStart = millis();
+  const auto opened = esp_http_client_open(client, 0);
+  maxConnectMs = std::max(maxConnectMs.load(), unsigned(millis() - connectStart));
+  if(opened == ESP_OK && current()) {
     const auto declared = esp_http_client_fetch_headers(client);
     const int code = esp_http_client_get_status_code(client);
     if(code == 200 && declared <= limit) {
@@ -175,7 +199,7 @@ int download(const char *host, const char *path, const std::atomic<unsigned> *ep
     }
   }
   esp_http_client_cleanup(client);
-  return !result && current() && !audioWindow(false) ? -1 : result;
+  return !result && current() && !audioWindow(false) ? deferred() : result;
 }
 
 const char *stringField(const cJSON *item, const char *name)
@@ -239,18 +263,11 @@ void addCategory(Entry *result, unsigned &count, const cJSON *item, Filter filte
   if(country) strlcpy(entry.country, key, sizeof(entry.country));
 }
 
-void query(const Request &request, char *path, size_t capacity)
+void encodeQuery(std::string_view value, char (&encoded)[193])
 {
-  if(category(request.filter)) {
-    static constexpr const char *endpoints[] = {"countries", "tags", "languages"};
-    const auto index = static_cast<unsigned>(request.filter) - static_cast<unsigned>(Filter::Countries);
-    snprintf(path, capacity, "/json/%s?hidebroken=true&limit=%u&offset=%u&order=name", endpoints[index], pageSize, request.offset);
-    return;
-  }
-  char encoded[193];
   unsigned length = 0;
   static constexpr char hex[] = "0123456789ABCDEF";
-  for(unsigned char c : std::string_view(request.value)) {
+  for(unsigned char c : value) {
     if((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
        c == '-' || c == '_' || c == '.' || c == '~') encoded[length++] = c;
     else {
@@ -260,21 +277,37 @@ void query(const Request &request, char *path, size_t capacity)
     }
   }
   encoded[length] = 0;
-  static constexpr const char *keys[] = {"", "name", "countrycode", "tag", "language", ""};
-  const auto *key = keys[static_cast<unsigned>(request.filter)];
-  snprintf(path, capacity, "/json/stations/search?hidebroken=true&limit=%u&offset=%u&order=%s%s%s%s%s%s",
-           pageSize, request.offset, request.filter == Filter::Popular ? "clickcount&reverse=true" : "name",
-           *key ? "&" : "", key, *key ? "=" : "", encoded,
-           request.filter == Filter::Tag ? "&tagExact=true" : request.filter == Filter::Language ? "&languageExact=true" : "");
 }
 
-State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *body, Entry *result, unsigned &count, bool &more)
+void query(const Request &request, char *path, size_t capacity)
+{
+  if(category(request.filter)) {
+    static constexpr const char *endpoints[] = {"countries", "tags", "languages"};
+    const auto index = static_cast<unsigned>(request.filter) - static_cast<unsigned>(Filter::Countries);
+    snprintf(path, capacity, "/json/%s?hidebroken=true&limit=%u&offset=%u&order=name", endpoints[index], pageSize, request.offset);
+    return;
+  }
+  char encoded[193], name[193];
+  encodeQuery(request.value, encoded);
+  encodeQuery(request.name, name);
+  static constexpr const char *keys[] = {"", "name", "countrycode", "tag", "language", ""};
+  const auto *key = keys[static_cast<unsigned>(request.filter)];
+  snprintf(path, capacity, "/json/stations/search?hidebroken=true&limit=%u&offset=%u&order=%s%s%s%s%s%s%s%s",
+           pageSize, request.offset, request.filter == Filter::Popular ? "clickcount&reverse=true" : "name",
+           *key ? "&" : "", key, *key ? "=" : "", encoded,
+           request.filter == Filter::Tag ? "&tagExact=true" : request.filter == Filter::Language ? "&languageExact=true" : "",
+           *name ? "&name=" : "", name);
+}
+
+State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *body, Entry *result, unsigned &count,
+            bool &more, bool idleOnly = false)
 {
   if(WiFi.status() != WL_CONNECTED) return State::Offline;
   if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) return State::Clock;
   if(retryAt && static_cast<int32_t>(retryAt - millis()) > 0) return State::Limited;
-  if(!serverCount) {
-    const auto discovery = download(pool, "/json/servers", &epoch, request.generation, body);
+  if(!serverCount && !idleOnly) {
+    const auto discovery = download(pool, "/json/servers", &epoch, request.generation, body,
+                                    responseLimit, nullptr, nullptr, idleOnly);
     if(discovery < 0) return State::AudioBusy;
     if(discovery == 429) return State::Limited;
     if(discovery == 200 && !parseList(body, 64, [](const cJSON *item) {
@@ -282,17 +315,18 @@ State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *bo
       if(serverCount < 5 && trustedHost(name)) strlcpy(servers[serverCount++], name, sizeof(servers[0]));
     })) serverCount = 0;
   }
-  char path[340];
+  char path[512];
   query(request, path, sizeof(path));
   const char *hosts[] = {*preferred ? preferred : serverCount ? servers[esp_random() % serverCount] : pool,
                          "de1.api.radio-browser.info", "fi1.api.radio-browser.info", pool};
   const char *tried[3]{};
   unsigned attempts = 0;
   for(const char *host : hosts) {
-    if(request.generation != epoch || attempts == 3) break;
+    if(request.generation != epoch || attempts == (idleOnly ? 1u : 3u)) break;
     if(std::any_of(tried, tried + attempts, [host](const char *name) { return !strcmp(host, name); })) continue;
     tried[attempts++] = host;
-    const int status = download(host, path, &epoch, request.generation, body);
+    const int status = download(host, path, &epoch, request.generation, body,
+                                responseLimit, nullptr, nullptr, idleOnly);
     if(status < 0) return State::AudioBusy;
     if(status == 429) return State::Limited;
     if(status != 200) continue;
@@ -345,6 +379,38 @@ LogoState fetchLogo(const char *uuid, unsigned epoch, char *body, unsigned &size
   return LogoState::Unavailable;
 }
 
+void invalidatePrefetch(BrowseContext &context)
+{
+  ++context.prefetchEpoch;
+  context.prefetchPending = false;
+  heap_caps_free(context.prefetched);
+  context.prefetched = nullptr;
+}
+
+void showPage(BrowseContext &context, const Request &request, Entry *entries, unsigned count, bool more)
+{
+  static_assert(pageSize <= 32);
+  const auto &previous = context.shown;
+  const bool forward = !category(request.filter) && context.entries && request.filter == previous.filter &&
+      request.offset >= pageSize && request.offset - pageSize == previous.offset &&
+      !strcmp(request.value, previous.value) && !strcmp(request.name, previous.name);
+  unsigned visible = 0;
+  context.visibleRows = 0;
+  for(unsigned i = 0; i < count; ++i) {
+    if(forward && std::any_of(context.entries, context.entries + context.rawCount, [&](const Entry &entry) {
+      return !strcasecmp(entry.uuid, entries[i].uuid);
+    })) continue;
+    context.visibleRows |= uint32_t(1) << i;
+    ++visible;
+  }
+  context.rawCount = count;
+  heap_caps_free(context.entries);
+  context.entries = entries;
+  context.shown = request;
+  context.current = {State::Ready, request.generation, visible, request.offset, more, request.filter};
+  context.prefetchPending = more && request.offset <= UINT_MAX - pageSize && !internetRadio::busy();
+}
+
 void worker(void *)
 {
   unsigned turn = 0;
@@ -354,6 +420,9 @@ void worker(void *)
     char uuid[37]{};
     char image[37]{};
     unsigned imageGeneration = 0;
+    char lookup[37]{};
+    unsigned lookupId = 0;
+    bool prefetch = false;
     {
       const std::lock_guard<std::mutex> guard(mutex);
       if(!context->pending.generation) context = &contexts[1 - turn];
@@ -367,7 +436,21 @@ void worker(void *)
       }
       std::swap(image, logoUuid);
       imageGeneration = logoGeneration;
-      if(!request.generation && !*uuid && !*image) { workerActive = false; break; }
+      if(!request.generation && *lookupUuid) {
+        std::swap(lookup, lookupUuid);
+        lookupId = lookupGeneration;
+      }
+      if(!request.generation && !*uuid && !*image && !*lookup && !internetRadio::busy() && audioWindow(true)) {
+        if(!context->prefetchPending) context = &contexts[context == &contexts[0] ? 1 : 0];
+        if(context->prefetchPending) {
+          prefetch = true;
+          context->prefetchPending = false;
+          request = context->shown;
+          request.offset += pageSize;
+          request.generation = ++context->prefetchEpoch;
+        }
+      }
+      if(!request.generation && !*uuid && !*image && !*lookup) { workerActive = false; break; }
     }
     auto *body = static_cast<char *>(heap_caps_malloc(responseLimit + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     if(request.generation) {
@@ -375,19 +458,45 @@ void worker(void *)
       if(result) for(unsigned i = 0; i < pageSize; ++i) new (result + i) Entry;
       unsigned count = 0;
       bool more = false;
-      const auto state = body && result ? fetch(request, context->generation, body, result, count, more) : State::Memory;
+      const auto &epoch = prefetch ? context->prefetchEpoch : context->generation;
+      const auto state = body && result ? fetch(request, epoch, body, result, count, more, prefetch) : State::Memory;
       const std::lock_guard<std::mutex> guard(mutex);
-      if(request.generation == context->generation) {
+      if(prefetch) {
+        if(request.generation == context->prefetchEpoch && state == State::Ready && !internetRadio::busy()) {
+          heap_caps_free(context->prefetched);
+          context->prefetched = result;
+          context->prefetchedCount = count;
+          context->prefetchedMore = more;
+          result = nullptr;
+        }
+      } else if(request.generation == context->generation) {
         context->current.state = state;
         if(state == State::Ready) {
-          heap_caps_free(context->entries);
-          context->entries = result;
-          context->shown = request;
-          context->current = {state, request.generation, count, request.offset, more, request.filter};
+          showPage(*context, request, result, count, more);
           result = nullptr;
         }
       }
       heap_caps_free(result);
+    }
+    if(*lookup) {
+      char path[80], url[513]{};
+      snprintf(path, sizeof(path), "/json/stations/byuuid?uuids=%s", lookup);
+      if(body && clockGetDate(nullptr, nullptr, nullptr, nullptr) &&
+         (!retryAt || static_cast<int32_t>(retryAt - millis()) <= 0) &&
+         download(*preferred ? preferred : pool, path, &lookupGeneration, lookupId, body,
+                  responseLimit, nullptr, nullptr, true) == 200) {
+        if(!parseList(body, 1, [&](const cJSON *item) {
+          if(strcasecmp(stringField(item, "stationuuid"), lookup)) return;
+          const auto *candidate = stringField(item, "url_resolved");
+          if(!*candidate) candidate = stringField(item, "url");
+          if(ats::localfm::validStreamUrl(candidate)) strlcpy(url, candidate, sizeof(url));
+        })) url[0] = 0;
+      }
+      const std::lock_guard<std::mutex> guard(mutex);
+      if(lookupId == lookupGeneration) {
+        memcpy(lookupUrl, url, sizeof(url));
+        lookupDone = true;
+      }
     }
     if(body && *uuid && WiFi.status() == WL_CONNECTED && clockGetDate(nullptr, nullptr, nullptr, nullptr) &&
        !internetRadio::busy() && (!retryAt || static_cast<int32_t>(retryAt - millis()) <= 0)) {
@@ -424,6 +533,9 @@ bool ensureWorker()
 
 bool enqueue(BrowseContext &context, Request request)
 {
+  // A requested page takes priority over speculative work on either screen.
+  for(auto &other : contexts) if(&other != &context) ++other.prefetchEpoch;
+  invalidatePrefetch(context);
   request.generation = ++context.generation;
   context.recent = context.pending = request;
   context.current.state = State::Loading;
@@ -445,6 +557,20 @@ bool search(Filter filter, std::string_view value, unsigned offset, Surface surf
   return enqueue(browse(surface), request);
 }
 
+bool searchWithin(unsigned generation, std::string_view name, Surface surface)
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  auto &context = browse(surface);
+  auto request = context.shown;
+  if(!generation || context.generation != generation || context.current.state != State::Ready ||
+     !canRefine(request.filter) || name.size() >= sizeof(request.name) || name.find('\0') != name.npos)
+    return false;
+  request.offset = 0;
+  std::copy(name.begin(), name.end(), request.name);
+  request.name[name.size()] = 0;
+  return enqueue(context, request);
+}
+
 bool page(bool next, Surface surface)
 {
   const std::lock_guard<std::mutex> guard(mutex);
@@ -454,6 +580,16 @@ bool page(bool next, Surface surface)
     return false;
   auto request = context.shown;
   request.offset = next ? request.offset + pageSize : request.offset - pageSize;
+  if(next && context.prefetched && context.current.state == State::Ready) {
+    auto *entries = context.prefetched;
+    context.prefetched = nullptr;
+    invalidatePrefetch(context);
+    request.generation = ++context.generation;
+    context.recent = request;
+    showPage(context, request, entries, context.prefetchedCount, context.prefetchedMore);
+    if(context.prefetchPending) ensureWorker();
+    return true;
+  }
   return enqueue(context, request);
 }
 
@@ -468,6 +604,7 @@ void cancel(Surface surface)
 {
   const std::lock_guard<std::mutex> guard(mutex);
   auto &context = browse(surface);
+  invalidatePrefetch(context);
   ++context.generation;
   context.current = {};
   context.pending.generation = 0;
@@ -477,20 +614,51 @@ void cancel(Surface surface)
 }
 
 Status status(Surface surface) { const std::lock_guard<std::mutex> guard(mutex); return browse(surface).current; }
+NetworkStats networkStats() { return {playbackRequests.load(), memoryOrAudioDeferrals.load(), maxConnectMs.load()}; }
 
 bool read(unsigned id, unsigned index, Entry &entry, Surface surface)
 {
   const std::lock_guard<std::mutex> guard(mutex);
   const auto &context = browse(surface);
   if(!context.entries || id != context.current.generation || index >= context.current.count) return false;
-  entry = context.entries[index];
-  return true;
+  for(unsigned row = 0; row < context.rawCount; ++row) {
+    if(!(context.visibleRows & (uint32_t(1) << row))) continue;
+    if(index-- == 0) {
+      entry = context.entries[row];
+      return true;
+    }
+  }
+  return false;
 }
 
 void playbackEnded()
 {
   const std::lock_guard<std::mutex> guard(mutex);
+  for(auto &context : contexts) invalidatePrefetch(context);
   if(clickCount) ensureWorker();
+}
+
+unsigned requestStationUrl(const char *uuid)
+{
+  if(!validUuid(uuid)) return 0;
+  const std::lock_guard<std::mutex> guard(mutex);
+  if(!ensureWorker()) return 0;
+  for(auto &context : contexts) ++context.prefetchEpoch;
+  strlcpy(lookupUuid, uuid, sizeof(lookupUuid));
+  lookupDone = false;
+  return ++lookupGeneration;
+}
+
+bool stationUrlResult(unsigned generation, char (&url)[513])
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  if(generation != lookupGeneration) {
+    url[0] = 0;
+    return true;
+  }
+  if(!lookupDone) return false;
+  memcpy(url, lookupUrl, sizeof(url));
+  return true;
 }
 
 void reportPlay(const internetRadio::Station &station, const char *uuid)

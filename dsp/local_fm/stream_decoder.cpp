@@ -4,19 +4,30 @@ namespace ats::localfm {
 
 using Content = StreamHeaders::Content;
 
+static bool usesPcm(Content kind) { return kind == Content::Wave || kind == Content::L16; }
+
+#ifdef ATS_INET_AAC
+static bool usesAac(Content kind) { return kind == Content::Aac || kind == Content::AacFrames; }
+#endif
+
 StreamDecoder::StreamDecoder(std::int16_t* ring, std::size_t capacity, std::size_t prefill, PreEmphasis emphasis)
     : pcm_(ring, capacity), prefill_(prefill), emphasis_(emphasis) {}
 
-bool StreamDecoder::start(std::uint32_t interval, Content kind) {
+bool StreamDecoder::start(std::uint32_t interval, Content kind, FrameAudioConfig config) {
     stop();
     icy_.reset(interval);
-#ifdef ATS_INET_AAC
     kind_ = kind;
-    if (kind == Content::Aac && !aac_.start()) return false;
-    if ((kind == Content::Ogg || kind == Content::Flac || kind == Content::FlacFrames || kind == Content::Ts) &&
-        !container_.start(kind)) return false;
+    if (usesPcm(kind)) {
+        if (interval || (kind == Content::L16 && !NetworkPcm::validFormat(config.coreRate, config.channels)))
+            return false;
+        networkPcm_.start(kind == Content::L16 ? config.coreRate : 0, config.channels);
+    }
+#ifdef ATS_INET_AAC
+    if (usesAac(kind) && !aac_.start(config)) return false;
+    if ((kind == Content::Ogg || kind == Content::Flac || kind == Content::FlacFrames ||
+         kind == Content::OpusFrames || kind == Content::Ts) && !container_.start(kind, config)) return false;
 #else
-    if (kind != Content::Mp3) return false;
+    if (kind != Content::Mp3 && !usesPcm(kind)) return false;
 #endif
     if (kind == Content::Mp3) mp3_.reset();
     fault_ = false;
@@ -36,8 +47,9 @@ void StreamDecoder::stop() {
 
 std::size_t StreamDecoder::push(const std::uint8_t* input, std::size_t bytes) {
     if (!active_ || fault_) return 0;
+    if (usesPcm(kind_)) return networkPcm_.push(input, bytes);
 #ifdef ATS_INET_AAC
-    if (kind_ == Content::Aac) return icy_.push(input, bytes, [](void* decoder, const std::uint8_t* data, std::size_t count) {
+    if (usesAac(kind_)) return icy_.push(input, bytes, [](void* decoder, const std::uint8_t* data, std::size_t count) {
         return static_cast<AacStream*>(decoder)->push(data, count);
     }, &aac_);
     if (kind_ != Content::Mp3) return icy_.push(input, bytes, [](void* decoder, const std::uint8_t* data, std::size_t count) {
@@ -54,8 +66,12 @@ bool StreamDecoder::finish() {
         fault_ = true;
         return false;
     }
+    if (usesPcm(kind_)) {
+        networkPcm_.finish();
+        return true;
+    }
 #ifdef ATS_INET_AAC
-    if (kind_ == Content::Aac) aac_.finish();
+    if (usesAac(kind_)) aac_.finish();
     else if (kind_ != Content::Mp3) container_.finish();
     else
 #endif
@@ -70,10 +86,11 @@ StreamDecoder::Step StreamDecoder::step() {
         return static_cast<StreamDecoder*>(decoder)->accept(samples, frames, rate, channels);
     };
 #ifdef ATS_INET_AAC
-    const auto result = kind_ == Content::Mp3 ? mp3_.step(sink, this) :
-                        kind_ == Content::Aac ? aac_.step(sink, this) : container_.step(sink, this);
+    const auto result = usesPcm(kind_) ? networkPcm_.step(sink, this) :
+                        kind_ == Content::Mp3 ? mp3_.step(sink, this) :
+                        usesAac(kind_) ? aac_.step(sink, this) : container_.step(sink, this);
 #else
-    const auto result = mp3_.step(sink, this);
+    const auto result = usesPcm(kind_) ? networkPcm_.step(sink, this) : mp3_.step(sink, this);
 #endif
     if (fault_ || result == Step::Invalid) {
         pcm_.stop();
@@ -88,8 +105,9 @@ StreamDecoder::Step StreamDecoder::step() {
 }
 
 unsigned StreamDecoder::bitrate() const {
+    if (usesPcm(kind_)) return networkPcm_.bitrate();
 #ifdef ATS_INET_AAC
-    if (kind_ == Content::Aac) return aac_.bitrate();
+    if (usesAac(kind_)) return aac_.bitrate();
     if (kind_ != Content::Mp3) return container_.bitrate();
 #endif
     return mp3_.bitrate();

@@ -89,10 +89,76 @@ Bytes aacConfig(Bytes esds) {
     return descriptor(decoder, 5);
 }
 
+class ConfigBits {
+public:
+    explicit ConfigBits(Bytes bytes) : bytes_(bytes) {}
+    unsigned left() const { return bytes_.size() * 8 - bit_; }
+    unsigned read(unsigned size) {
+        if (size > left()) return UINT32_MAX;
+        unsigned value = 0;
+        while (size--) {
+            value = (value << 1) | ((bytes_[bit_ / 8] >> (7 - bit_ % 8)) & 1);
+            ++bit_;
+        }
+        return value;
+    }
+
+private:
+    Bytes bytes_;
+    unsigned bit_ = 0;
+};
+
+unsigned frequencyIndex(ConfigBits& bits) {
+    constexpr unsigned rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                                  16000, 12000, 11025, 8000, 7350};
+    const auto index = bits.read(4);
+    if (index != 15) return index;
+    const auto explicitRate = bits.read(24);
+    for (unsigned i = 3; i <= 11; ++i) if (rates[i] == explicitRate) return i;
+    return UINT32_MAX;
+}
+
+bool parseAacConfig(Bytes bytes, unsigned& coreIndex, unsigned& channels, FrameAudioConfig& config) {
+    constexpr unsigned rates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050,
+                                  16000, 12000, 11025, 8000};
+    ConfigBits bits(bytes);
+    auto object = bits.read(5);
+    coreIndex = frequencyIndex(bits);
+    channels = bits.read(4);
+    if (coreIndex < 3 || coreIndex > 11 || !channels || channels > 2) return false;
+    bool ps = object == 29;
+    unsigned output = UINT32_MAX;
+    if (object == 5 || ps) {
+        output = frequencyIndex(bits);
+        object = bits.read(5);
+        if (output < 3 || output > 11) return false;
+    }
+    if (object != 2 || bits.read(3) != 0) return false;
+    if (output == UINT32_MAX && bits.left() >= 16 && bits.read(11) == 0x2b7) {
+        if (bits.read(5) != 5) return false;
+        const auto present = bits.read(1);
+        if (present > 1) return false;
+        if (present) {
+            output = frequencyIndex(bits);
+            if (output < 3 || output > 11) return false;
+            if (bits.left() >= 12 && bits.read(11) == 0x548) ps = bits.read(1) == 1;
+        }
+    }
+    if (output != UINT32_MAX) {
+        if (rates[output] != 2 * rates[coreIndex] || (ps && channels != 1)) return false;
+        config.channels = ps ? 2 : channels;
+        config.coreRate = rates[coreIndex];
+        config.coreChannels = channels;
+        config.outputRate = rates[output];
+    }
+    return true;
+}
+
 } // namespace
 
 bool Fmp4Audio::init(const std::uint8_t* bytes, std::size_t length) {
     kind = Content::Unsupported;
+    config = {};
     if (!bytes || length > metadataLimit) return false;
     const Bytes data(bytes, length);
     if (child(data, tag("ftyp")).size() < 8) return false;
@@ -120,12 +186,28 @@ bool Fmp4Audio::init(const std::uint8_t* bytes, std::size_t length) {
         sample[8] || sample[9] || sample[6] || sample[7] != 1) return false;
     sample.remove_prefix(28);
     if (codec == tag("mp4a")) {
-        const auto config = aacConfig(child(sample, tag("esds")));
-        if (config.size() < 2 || config[0] >> 3 != 2 || (config[1] & 7)) return false;
-        aacRate_ = (config[0] & 7) * 2 + (config[1] >> 7);
-        aacChannels_ = (config[1] >> 3) & 15;
-        if (aacRate_ < 3 || aacRate_ > 11 || !aacChannels_ || aacChannels_ > 2) return false;
-        kind = Content::Aac;
+        if (!parseAacConfig(aacConfig(child(sample, tag("esds"))), aacRate_, aacChannels_, config)) return false;
+        kind = config.coreRate ? Content::AacFrames : Content::Aac;
+    } else if (codec == tag("Opus")) {
+        const auto info = child(sample, tag("dOps"));
+        if (info.size() != 11 || info[0] || info[1] < 1 || info[1] > 2 || info[8] || info[9] || info[10])
+            return false;
+        const auto mdhd = child(media, tag("mdhd"));
+        if (mdhd.empty() || mdhd[0] > 1) return false;
+        const unsigned timeOffset = mdhd[0] ? 20 : 12;
+        if (mdhd.size() < timeOffset + 4 || word(mdhd.data() + timeOffset) != 48000) return false;
+        config.channels = info[1];
+        const auto edit = child(child(track, tag("edts")), tag("elst"));
+        if (edit.empty()) config.skip = (unsigned(info[2]) << 8) | info[3];
+        else {
+            if (edit.size() < 8 || word(edit.data() + 4) != 1) return false;
+            const auto time = edit[0] ? 16u : 12u;
+            if (edit[0] > 1 || edit.size() != time + (edit[0] ? 12 : 8) ||
+                (edit[0] && word(edit.data() + time)) || word(edit.data() + edit.size() - 4) != 65536) return false;
+            config.skip = word(edit.data() + time + (edit[0] ? 4 : 0));
+            if (config.skip > 65535) return false;
+        }
+        kind = Content::OpusFrames;
     } else if (codec == tag("fLaC")) {
         const auto info = child(sample, tag("dfLa"));
         if (info.size() < 42 || word(info.data()) || (word(info.data() + 4) & 0x7fffffff) != 34) return false;
@@ -142,6 +224,10 @@ bool Fmp4Audio::init(const std::uint8_t* bytes, std::size_t length) {
 bool Fmp4Audio::fragment(const std::uint8_t* payload, std::size_t length) {
     if (kind == Content::Unsupported || !payload || length > metadataLimit) return false;
     const auto traf = child({payload, length}, tag("traf"));
+    const auto decodeTime = child(traf, tag("tfdt"));
+    startsAtZero = (decodeTime.size() == 8 && word(decodeTime.data()) == 0 && !word(decodeTime.data() + 4)) ||
+                   (decodeTime.size() == 12 && word(decodeTime.data()) == 0x01000000 &&
+                    !word(decodeTime.data() + 4) && !word(decodeTime.data() + 8));
     const auto header = child(traf, tag("tfhd"));
     auto run = child(traf, tag("trun"));
     if (header.size() < 8 || run.size() < 12 || word(header.data() + 4) != track_) return false;
@@ -162,7 +248,7 @@ bool Fmp4Audio::fragment(const std::uint8_t* payload, std::size_t length) {
     if (run.size() != table + sampleCount * stride_) return false;
     samples_ = runFlags & 0x200 ? run.data() + table + ((runFlags & 0x100) ? 4 : 0) : nullptr;
     dataSize = 0;
-    const unsigned limit = kind == Content::Aac ? 8184 : 16382;
+    const unsigned limit = kind == Content::Aac ? 8184 : kind == Content::AacFrames ? 8190 : 16382;
     for (unsigned i = 0; i < sampleCount; ++i) {
         const auto size = sampleSize(i);
         if (!size || size > limit || size > UINT32_MAX - dataSize) return false;

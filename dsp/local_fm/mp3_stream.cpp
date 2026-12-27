@@ -11,13 +11,12 @@ namespace {
 
 constexpr std::size_t maxSkipped = 16384;
 constexpr std::size_t maxTag = 256 * 1024;
+} // namespace
 
-std::size_t frameSize(const std::uint8_t* data) {
+std::size_t mp3FrameSize(const std::uint8_t* data) {
     if (!hdr_valid(data) || HDR_GET_LAYER(data) != 1 || HDR_IS_FREE_FORMAT(data)) return 0;
     return hdr_frame_bytes(data, 0) + hdr_padding(data);
 }
-
-} // namespace
 
 void Mp3Stream::reset() {
     mp3dec_init(&decoder_);
@@ -75,10 +74,10 @@ Mp3Stream::Step Mp3Stream::step(Sink sink, void* context) {
             }
         }
 
-        const auto frame = frameSize(data);
+        const auto frame = mp3FrameSize(data);
         if (frame) {
             if (size < frame || (!synchronized_ && size < frame + 4 && !eof_)) break;
-            if (synchronized_ || (size >= frame + 4 && frameSize(data + frame)) ||
+            if (synchronized_ || (size >= frame + 4 && mp3FrameSize(data + frame)) ||
                 (eof_ && size == frame && frames_)) {
                 mp3dec_frame_info_t info{};
                 const int samples = mp3dec_decode_frame(&decoder_, data, static_cast<int>(frame), output_.data(), &info);

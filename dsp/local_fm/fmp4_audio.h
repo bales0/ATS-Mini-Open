@@ -14,6 +14,8 @@ public:
     StreamHeaders::Content kind = StreamHeaders::Content::Unsupported;
     unsigned sampleCount = 0;
     std::uint32_t dataOffset = 0, dataSize = 0;
+    FrameAudioConfig config;
+    bool startsAtZero = false;
 
     bool init(const std::uint8_t* bytes, std::size_t length);
     bool fragment(const std::uint8_t* payload, std::size_t length);
