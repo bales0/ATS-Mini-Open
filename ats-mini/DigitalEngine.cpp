@@ -2179,7 +2179,9 @@ void clearResources() {
 
 ImageInfo imageInfo(Mode mode) {
   const std::lock_guard<std::mutex> guard(imageMutex);
-  auto info = imageReception(mode).info;
+  const auto &reception = imageReception(mode);
+  auto info = reception.info;
+  if(reception.image) info.previewSourceWidth = reception.image->width;
   if(mode == Mode::Sstv) {
     info.afcHz = sstvAfcHz;
     info.deepActive = sstvDeepActive;

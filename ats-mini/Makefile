@@ -20,7 +20,7 @@ OPTIONS = \
 
 HEADERS = \
 	Parser.h ParserTypes.h ParserUtils.h ParserAdhoc.h ParserKenwood.h ParserFmDx.h \
-	Common.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
+	Common.h ContextMenu.h Themes.h Menu.h Memories.h Storage.h Display.h Rotary.h \
 	Utils.h RdsText.h RadioFont.h RadioFontGlyphs.inc RadioCatalog.h FmReception.h Button.h EIBI.h Remote.h RemoteAdhoc.h RemoteKenwood.h RemoteFmDx.h Screenshot.h UsbMode.h BleMode.h TcpMode.h BlePeripheral.h \
 	BleUartPeripheral.h BleCentral.h BleHidCentral.h \
 	SI4735-fixed.h patch_init.h PatchParser.h Patches.h Splash.h DxFormat.h DxStations.h DxWorldLand.h DxWorldCoast.h DxWorldBorders.h DxSolar.h DxHfActivity.h DxConditions.h DxForecast.h DxIonosonde.h DxPropagation.h DxSpace.h DxLog.h DxDatabaseUpdate.h DxManifest.h Web.h Digital.h DigitalEngine.h InternetRadio.h LocalFmOutput.h \
@@ -28,7 +28,7 @@ HEADERS = \
 
 SRC = \
 	Parser.cpp ParserAdhoc.cpp ParserKenwood.cpp ParserFmDx.cpp \
-	Main.cpp Utils.cpp Rotary.cpp Button.cpp Draw.cpp Menu.cpp Memories.cpp RadioFont.cpp \
+	Main.cpp Utils.cpp Rotary.cpp Button.cpp Draw.cpp ContextMenu.cpp Menu.cpp Memories.cpp RadioFont.cpp \
 	Station.cpp Battery.cpp Storage.cpp Themes.cpp Remote.cpp RemoteAdhoc.cpp RemoteKenwood.cpp RemoteFmDx.cpp Screenshot.cpp UsbMode.cpp \
 	Network.cpp Web.cpp DxStations.cpp DxConditions.cpp DxIonosonde.cpp DxPropagation.cpp DxHfActivity.cpp DxLog.cpp DxDatabaseUpdate.cpp Patches.cpp Splash.cpp EIBI.cpp Scan.cpp About.cpp BleMode.cpp TcpMode.cpp \
 	BlePeripheral.cpp BleUartPeripheral.cpp \
@@ -72,10 +72,15 @@ build/TestParserFmDx: tests/TestParserFmDx.cpp ParserFmDx.cpp ParserFmDx.h Parse
 	mkdir -p build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++11 -Wall -Wextra -UNDEBUG tests/TestParserFmDx.cpp ParserFmDx.cpp Parser.cpp $(LDFLAGS) -o $@
 
-test: build/TestParser build/TestParserAdhoc build/TestParserKenwood build/TestParserFmDx
+build/TestContextMenu: tests/TestContextMenu.cpp ContextMenu.h
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++17 -Wall -Wextra -UNDEBUG tests/TestContextMenu.cpp $(LDFLAGS) -o $@
+
+test: build/TestParser build/TestParserAdhoc build/TestParserKenwood build/TestParserFmDx build/TestContextMenu
 	./build/TestParser
 	./build/TestParserAdhoc
 	./build/TestParserKenwood
 	./build/TestParserFmDx
+	./build/TestContextMenu
 
 .PHONY: all help build upload clean test

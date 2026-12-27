@@ -195,6 +195,7 @@ struct ImageInfo {
   bool deepActive = false;
   bool grayscale = false;
   ats::WefaxStatus fax{};
+  unsigned previewSourceWidth = 0;
 };
 
 struct ReceivedImage {

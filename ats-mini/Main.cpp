@@ -18,6 +18,7 @@
 #include "Memories.h"
 #include "Patches.h"
 #include "Draw.h"
+#include "ContextMenu.h"
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
@@ -790,6 +791,14 @@ bool processRssiSnr()
 bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
 {
   if(!enc || (sleepOn() && sleepModeIdx == SLEEP_LOCKED)) return false;
+#ifdef ATS_ADC1_MOD
+  if(digitalContextActive()) {
+    if(pressed) return false;
+    digitalContextInput(enc, accelerated, false);
+    elapsedSleep = elapsedCommand = millis();
+    return true;
+  }
+#endif
   if(!encoderAcceleration) accelerated = enc;
   bool changed = false;
   if(pressed)
@@ -864,6 +873,12 @@ bool handleClick(bool shortPress)
 {
   const uint16_t shortcut = dialVolume ? CMD_TUNE : CMD_VOLUME;
   elapsedSleep = elapsedCommand = millis();
+#ifdef ATS_ADC1_MOD
+  if(digitalContextActive()) {
+    digitalContextInput(0, 0, shortPress);
+    return true;
+  }
+#endif
   if(sleepOn())
   {
     if(currentSleep)
@@ -918,7 +933,38 @@ void loop()
   const bool rotatedDuringPress = physicalPushAndRotate;
   if(!button.isPressed) physicalPushAndRotate = physicalLongHandled = false;
 
-  if(encCount)
+  const bool contextInput = encCount || (!rotatedDuringPress && (button.wasClicked || button.wasShortPressed));
+#ifdef ATS_ADC1_MOD
+  if(contextInput && digitalContextActive())
+  {
+    if(!button.isPressed) digitalContextInput(encCount, encCountAccel, button.wasShortPressed);
+    elapsedSleep = elapsedCommand = millis();
+    needRedraw = true;
+  }
+  else
+#endif
+  if(contextInput && contextMenu::active())
+  {
+    using contextMenu::Action;
+    auto action = Action::None;
+    if(encCount) {
+      if(!button.isPressed) action = contextMenu::radioState.rotate(encCount);
+    } else if(button.wasShortPressed) contextMenu::radioState.back();
+    else action = contextMenu::radioState.click();
+    const int16_t amount = encoderAcceleration ? encCountAccel : encCount;
+    switch(action) {
+      case Action::None: break;
+      case Action::Tune: doTune(amount ? amount : encCount); prefsRequestSave(SAVE_CUR_BAND); break;
+      case Action::Volume: doVolume(amount ? amount : encCount); break;
+      case Action::Mute: muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN)); break;
+      case Action::Frequency: resetFreqInputPos(); currentCmd = CMD_FREQ; break;
+      case Action::Tools: currentCmd = CMD_MENU; break;
+      case Action::Sleep: sleepOn(true); break;
+    }
+    elapsedSleep = elapsedCommand = millis();
+    needRedraw = true;
+  }
+  else if(encCount)
     needRedraw |= handleRotation(encCount, encCountAccel, button.isPressed);
   else if(!rotatedDuringPress && button.isLongPressed && !physicalLongHandled)
   {
@@ -926,7 +972,10 @@ void loop()
     if(!sleepOn() && currentCmd == CMD_STATION_INFO && dx::controlStationMap()) needRedraw = true;
     else
 #ifdef ATS_ADC1_MOD
-    if(!sleepOn() && digitalLongPress()) needRedraw = true;
+    if(digitalContextActive()) {
+      digitalContextInput(0, 0, true);
+      needRedraw = true;
+    } else if(!sleepOn() && digitalLongPress()) needRedraw = true;
     else
 #endif
       sleepOn(!sleepOn());

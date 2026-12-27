@@ -41,6 +41,8 @@ bool digitalWatchIdle();
 bool digitalClick(bool shortPress);
 bool digitalPhysicalShortPress();
 bool digitalLongPress();
+bool digitalContextActive();
+void digitalContextInput(int16_t amount, int16_t accelerated, bool back);
 void digitalDraw();
 String digitalExport();
 String digitalSpectrumCsv();

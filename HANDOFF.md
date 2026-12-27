@@ -33,6 +33,25 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 - `verified` na PC. Výpočet prošel pro 7 880 000 Hz USB a LSB, oba směry překročení mřížky, konečné body zkušebního pásma, nenulovou kalibraci, vypnutý offset, nepovolený režim a ruční polaritu. Syntetické USB a obrácené LSB daly při ručním i automatickém startu po osmi řádcích, správně rostoucí jas a odpovídající ukončení APT. Průměrný rozdíl jasu USB/LSB činil 3,17 z 255 u ručního startu a 21,01 u automatického fázování. Po zavedení audio odchylek +55 Hz v USB a −55 Hz v LSB prošlo automatické fázování a konec APT, s rozdílem jasu 3,22. Prošly Local FM a parser 2/2 i plná regrese hostitelského dekodéru `radio_replay.py --suite all` s rozbalenými WAV. `blocked` offline `prek` kvůli chybějícímu `furo`.
 - `NOT RUN` zkoušky na přijímači. Zahrnují fyzické potvrzení BFO a skutečných audio tónů, oba směry změny mřížky, souběh TFT a vzdáleného ladění, opakovaný start/stop, chybu a obnovu SI4732 a uložení nastavení během relace. Pro zkoušku nalaďte 7 880 000 Hz a zkontrolujte po startu USB 7 878 100 Hz, následně v LSB 7 881 900 Hz. Po Stop a po ukončení APT ověřte návrat na 7 880 000 Hz. V LSB zopakujte s nominálem 7 881 000 Hz a zkontrolujte přechod na bod mřížky 7 896 kHz. Poté zopakujte s **OFF** při ručně předladěném příjmu.
 
+## Kontextové ovládání, etapa A
+
+- Referenční `main` `f82a12bfc2a64bb600a178bbc23fe3e533e07530`. `verified` oba profily PlatformIO, čtyři parserové testy, CTest 2/2 a replay všech dostupných sad. `blocked` offline `prek` kvůli chybějícímu `furo`.
+- `NOT RUN` snímek aktuálního firmwaru, měření na displeji a provozní časování. Na COM8 neodpověděl příkaz pro snímek. Mapování gest, šířkové metriky, paměťové údaje a návrh první implementační etapy jsou v [auditu kontextového ovládání](docs/open/CONTEXT_UI_AUDIT.md).
+
+## Kontextové ovládání, etapa B
+
+- `verified` oba buildy PlatformIO z pracovního stromu nad `f82a12bfc2a64bb600a178bbc23fe3e533e07530`. N8R2 má obraz 3 967 728 B, ve slotu 3 905 839 B (+2 680 B proti A) a statickou RAM 100 428 B. N16R8 má obraz 3 969 984 B, ve slotu 3 908 099 B (+2 688 B) a statickou RAM 100 840 B (+16 B). Log `build/context-ui-b-platformio.log`.
+- `implemented-unverified` volitelný **Context menu** pro hlavní obrazovku rádia. Fyzický enkodér má samostatný výběr, kontinuální ladění a hlasitost a plnou plochu. Panel používá původní ladění, mute, spánek a dva vstupy do stávající navigace. Stupnice se kreslí pro šířku pracovní plochy. Nové rozložení sdílí původní sprite a klíč `UILayout`. [Obsluha](docs/open/CONTEXT_UI_AUDIT.md#etapa-b-ovládání-hlavní-obrazovky)
+- `verified` hostitelský test stavového automatu a geometrie, čtyři parsery a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. `NOT RUN` fyzická obsluha, raster, odezva a runtime paměť. Do rádia se nenahrávalo.
+
+## Kontextové ovládání, etapa C
+
+- Lokální pracovní strom `main` navazuje na `f82a12bfc2a64bb600a178bbc23fe3e533e07530` a etapu B. [Obsluha](docs/open/CONTEXT_UI_AUDIT.md#etapa-c-ovládání-digitálních-dekodérů)
+- `verified` finální standardní profily PlatformIO. N8R2 má obraz 3 975 072 B, ve slotu 3 912 863 B (+7 024 B proti etapě B) a statickou RAM 100 444 B (+16 B). N16R8 má obraz 3 977 360 B, ve slotu 3 915 147 B (+7 048 B) a statickou RAM 100 856 B (+16 B). Logy `build/context-ui-c-platformio.log` a `build/context-ui-c-platformio-n8r2-final.log`.
+- `implemented-unverified` panel **Digital audio** obsluhuje start, stop, ztlumení reproduktoru, CW ladění po 10 Hz, historii a pohledy na text, stanice a obraz. CW má výběr kanálu a zachovává barevné spektrální značky všech tří kanálů. Obrazový náhled má jednotné měřítko v obou osách. Zobrazení používá původní raster a obnovu WEFAX. Hlasitost ve zvoleném rozložení se upravuje po zastavení, protože změna zisku tuneru způsobuje diskontinuitu ADC.
+- `verified` hostitelský test modelu panelu a geometrie, čtyři parsery, CTest 2/2 a replay existujících WAV přes referenční hostitelské dekodéry. Replay pokrývá dostupné sady včetně CW x3, FT, SSTV, WEFAX a datových dekodérů. SHA-256 všech 41 vytvořených rastrů souhlasí s etapou A. Log `build/context-ui-c-replay.log`.
+- `blocked` offline `prek` kvůli chybějícímu `furo`. Fyzická zkouška panelu, ztlumení a kontinuity ADC, obnova nominálního ladění WEFAX a provozní časování zůstávají k ověření na přijímači.
+
 ## Online katalog internetových rádií
 
 - `implemented-unverified` na zařízení. Online výpis TFT má sedm řádků, stav načítání, baterii a Wi‑Fi v hlavičce a pozici vpravo dole. Číslo používá serverové pořadí i při skrytí duplicit. Předběžný počet pro celý seznam země, žánru nebo jazyka pochází z `stationcount` a je označen `~`. Po dočtení poslední stránky se použije zjištěný počet. Při změně dotazu se uvolní staré stránky, při stránkování téhož dotazu zůstávají viditelné.

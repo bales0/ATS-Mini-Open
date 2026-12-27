@@ -434,7 +434,7 @@ static uint8_t dateTimeSecond;
 //
 uint8_t uiLayoutIdx = 0;
 const char *const uiLayoutDesc[] =
-{ "Default", "S-Meter" };
+{ "Default", "S-Meter", "Context menu" };
 
 int getTotalUILayouts() { return(ITEM_COUNT(uiLayoutDesc)); }
 

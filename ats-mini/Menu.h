@@ -72,6 +72,7 @@
 // UI Layouts
 #define UI_DEFAULT  0
 #define UI_SMETER   1
+#define UI_CONTEXT  2
 
 // Seek modes
 #define SEEK_DEFAULT  0
@@ -166,6 +167,7 @@ Band *getCurrentBand();
 uint8_t getFreqInputPos();
 int getFreqInputStep();
 const Step *getCurrentStep();
+void resetFreqInputPos();
 const Bandwidth *getCurrentBandwidth();
 const Bandwidth *getDefaultBandwidth();
 bool setBandwidthHz(uint32_t hz);
@@ -187,6 +189,7 @@ void doFmStereo(int16_t enc);
 void doRDSMode(int16_t enc);
 void doBandwidth(int16_t enc);
 void doVolume(int16_t enc);
+bool doTune(int16_t enc);
 #ifdef ATS_UNIVERSAL
 bool rotateInternetRadioHeld(int16_t enc);
 #endif

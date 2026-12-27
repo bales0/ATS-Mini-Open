@@ -8,16 +8,22 @@
 #include <mutex>
 #include <new>
 #include "Common.h"
+#include "ContextMenu.h"
 #include "Digital.h"
+#include "Draw.h"
 #include "DxStations.h"
 #include "DxConditions.h"
 #include "DxHfActivity.h"
 #include "DxLog.h"
 #include "DigitalEngine.h"
+#include "InternetRadio.h"
 #include "Menu.h"
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
+
+static int spectrumX(float hz, int width);
+static void drawResultText(const char *source, int x, int y, int width, int lines);
 
 namespace {
 
@@ -50,6 +56,11 @@ enum class StationView { Waterfall, List, Radar, World };
 StationView stationView = StationView::Waterfall;
 int visibleHistoryCount;
 dx::MapView stationMap;
+using contextMenu::DecoderItem;
+using contextMenu::Focus;
+contextMenu::DecoderState decoderPanel;
+unsigned cwChannel = 0;
+bool digitalScreenOpen = false;
 
 std::atomic<bool> faxAutoOffset{true};
 auto faxPolarity = wefaxTuning::Polarity::Auto;
@@ -512,7 +523,7 @@ void locationLabel(char *text, size_t size, const ResultLocation &position)
   else strlcpy(text, tr("No coordinates", "Bez souradnic"), size);
 }
 
-void drawResults(const digital::Snapshot &data) {
+void drawResults(const digital::Snapshot &data, int viewportWidth = 0) {
   if(settings.mode != data.mode) return;
   const bool cw = data.mode == Mode::Cw;
   if(cw && settings.cwMultiple()) {
@@ -608,11 +619,17 @@ void drawResults(const digital::Snapshot &data) {
   }
   if(!cw) drawText(meta, ChartX, 107, FONT_DEFAULT);
   const bool stationDetails = digital::hasStationFields(data.mode);
-  for(int i = 0; i < (stationDetails ? 2 : 3) && selected + i < data.count; ++i) {
-    const auto &entry = historyAt(data, selected + i);
-    char line[51];
-    snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
-    drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
+  if(viewportWidth) {
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(TFT_WHITE, TH.bg);
+    drawResultText(active.text, ChartX, 119, viewportWidth, 3);
+  } else {
+    for(int i = 0; i < (stationDetails ? 2 : 3) && selected + i < data.count; ++i) {
+      const auto &entry = historyAt(data, selected + i);
+      char line[51];
+      snprintf(line, sizeof(line), "%c %.47s", i == 0 ? '>' : ' ', entry.text);
+      drawText(line, ChartX, 119 + 10 * i, FONT_DEFAULT);
+    }
   }
   if(stationDetails) {
     const auto position = resultLocation(data, active, true);
@@ -627,15 +644,38 @@ void drawResults(const digital::Snapshot &data) {
       locationLabel(label, sizeof(label), position);
       snprintf(meta, sizeof(meta), "%s  %s", label, rf);
     }
-    drawText(meta, ChartX, 140, FONT_DEFAULT);
+    drawText(meta, ChartX, viewportWidth ? 149 : 140, FONT_DEFAULT);
   }
   if(!cw && stationView == StationView::Waterfall && active.hz >= 0 && active.hz < 3000) {
-    const int marker = ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
+    const int marker = viewportWidth ? spectrumX(active.hz, viewportWidth) :
+                       ChartX + lroundf(active.hz * 2 / digital::SpectrumBinHz);
     spr.drawFastVLine(marker, ChartY, 20, TFT_YELLOW);
   }
 }
 
-void drawImage(const digital::Snapshot &data) {
+void drawImagePreview(const digital::ImageInfo &image, int y, unsigned maxRows, bool preserveAspect)
+{
+  const bool fax = settings.mode == Mode::Wefax;
+  unsigned width = digital::ImagePreviewWidth;
+  unsigned sourceWidth = 2 * width;
+  if(preserveAspect && image.previewSourceWidth) {
+    sourceWidth = image.previewSourceWidth;
+    width = std::min(width, sourceWidth);
+    if(!fax && image.limit) width = std::max(1u, std::min(width, maxRows * sourceWidth / image.limit));
+  }
+  const unsigned visibleRows = maxRows * sourceWidth / width;
+  const unsigned start = fax && image.rows > visibleRows ? image.rows - visibleRows : 0;
+  lgfx::rgb565_t pixels[digital::ImagePreviewWidth];
+  uint16_t colors[digital::ImagePreviewWidth];
+  for(unsigned i = 0; i < maxRows; ++i) {
+    const unsigned row = start + i * sourceWidth / width;
+    if(row >= image.rows || !digital::imagePreviewRow(settings.mode, image.serial, row, colors)) break;
+    for(unsigned x = 0; x < width; ++x) pixels[x] = colors[x * digital::ImagePreviewWidth / width];
+    spr.pushImage(ChartX, y + i, width, 1, pixels);
+  }
+}
+
+void drawImage(const digital::Snapshot &data, bool contextual = false) {
   constexpr int ImageY = 26;
   constexpr int InfoX = ChartX + digital::ImagePreviewWidth + 10;
   constexpr unsigned PreviewRows = 128;
@@ -645,14 +685,7 @@ void drawImage(const digital::Snapshot &data) {
   const bool currentFrame = image.limit != 0;
   char line[52];
   if(currentFrame) {
-    lgfx::rgb565_t pixels[digital::ImagePreviewWidth];
-    uint16_t colors[digital::ImagePreviewWidth];
-    const unsigned start = fax && image.rows > PreviewRows * 2 ? image.rows - PreviewRows * 2 : 0;
-    for(unsigned y = 0; y < PreviewRows && start + y * 2 < image.rows; ++y) {
-      if(!digital::imagePreviewRow(settings.mode, image.serial, start + y * 2, colors)) break;
-      for(unsigned x = 0; x < digital::ImagePreviewWidth; ++x) pixels[x] = colors[x];
-      spr.pushImage(ChartX, ImageY + y, digital::ImagePreviewWidth, 1, pixels);
-    }
+    drawImagePreview(image, ImageY, PreviewRows, contextual);
     if(fax) snprintf(line, sizeof(line), "WEFAX  %u LPM", image.fax.lpm ? image.fax.lpm : settings.faxLpm);
     else snprintf(line, sizeof(line), "%s  VIS %u", ats::sstvName(image.vis), image.vis);
     drawText(line, InfoX, ImageY);
@@ -702,9 +735,9 @@ void drawImage(const digital::Snapshot &data) {
     snprintf(line, sizeof(line), "%.0f dBFS  ADC %lu  DSP %lu", data.rmsDbfs,
              (unsigned long)data.adcDiscontinuities, (unsigned long)data.decoderDrops);
     drawText(line, InfoX, ImageY + 65, FONT_DEFAULT);
-    drawText(fax ? tr("Click: save and stop   Short: mute", "Klik: ulozit a stop   Kratky: ztlumit")
+    if(!contextual) drawText(fax ? tr("Click: save and stop   Short: mute", "Klik: ulozit a stop   Kratky: ztlumit")
                  : tr("Click: stop   Short: mute", "Klik: stop   Kratky: ztlumit"), ChartX, 160, FONT_DEFAULT);
-  } else {
+  } else if(!contextual) {
     drawText(tr("Click: start   Hold: settings", "Klik: start   Drzet: nastaveni"), ChartX, 160, FONT_DEFAULT);
   }
   if(fax) {
@@ -738,18 +771,19 @@ void drawImage(const digital::Snapshot &data) {
   }
 }
 
-void drawHell(const digital::Snapshot &data) {
+void drawHell(const digital::Snapshot &data, int viewport = DISPLAY_WIDTH, bool contextual = false) {
   constexpr unsigned scale = 2;
-  constexpr unsigned width = digital::HellWidth / scale;
-  constexpr int top = 52;
+  constexpr unsigned capacity = digital::HellWidth / scale;
+  const unsigned width = std::min(capacity, unsigned((viewport - 2 * ChartX) / scale));
+  const int top = contextual ? 48 : 52;
   constexpr unsigned height = 2 * ats::HellRows;
-  static std::array<uint8_t, width * ats::HellRows> columns;
+  static std::array<uint8_t, capacity * ats::HellRows> columns;
   const bool active = digitalRunning();
   char line[48];
-  if(active) {
+  if(active && !contextual) {
     drawText(stateName(data.state), ChartX, 24, FONT_DEFAULT);
     drawSignal(data.signal, 214, 24);
-  } else {
+  } else if(!contextual) {
     drawText(data.state == State::Error ? stateName(data.state) :
              tr("Turn to select decoder or Back", "Otacenim vyberte dekoder nebo Zpet"), ChartX, 24, FONT_DEFAULT);
   }
@@ -768,7 +802,7 @@ void drawHell(const digital::Snapshot &data) {
     }
   }
   if(count) drawText("/hell.bmp", ChartX, top + height * scale + 8, FONT_DEFAULT);
-  drawText(active ? tr("Click: stop    Short: mute", "Klik: stop    Kratky: ztlumit") :
+  if(!contextual) drawText(active ? tr("Click: stop    Short: mute", "Klik: stop    Kratky: ztlumit") :
                     tr("Click: start    Hold: settings", "Klik: start    Drzet: nastaveni"), ChartX, 155, FONT_DEFAULT);
 }
 
@@ -782,7 +816,8 @@ void drawSetup() {
              fieldName(i), value);
     drawText(line, ChartX, 30 + (i - first) * 16);
   }
-  drawText(tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
+  drawText(uiLayoutIdx == UI_CONTEXT ? tr("Click: edit/apply   Hold: panel", "Klik: upravit/uložit   Podržet: panel") :
+           tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
 }
 
 void openSetup() {
@@ -899,7 +934,15 @@ bool digitalTick() {
   }
   static uint32_t lastDraw;
   static uint32_t lastMapSequence;
-  if(currentCmd != CMD_DIGITAL) return false;
+  if(currentCmd != CMD_DIGITAL) {
+    if(digitalScreenOpen && uiLayoutIdx == UI_CONTEXT) {
+      decoderPanel.focus = Focus::Select;
+      setupMenu = editing = false;
+    }
+    digitalScreenOpen = false;
+    return false;
+  }
+  digitalScreenOpen = true;
   const bool world = stationView == StationView::World;
   const bool ftMap = world && digital::isFt(settings.mode) && digitalRunning();
   const uint32_t now = millis();
@@ -910,13 +953,18 @@ bool digitalTick() {
   return true;
 }
 
+static void tuneCw(int16_t amount)
+{
+  if(updateFrequency(currentFrequency + int64_t(amount) * 10, false)) {
+    clearStationInfo();
+    prefsRequestSave(SAVE_CUR_BAND);
+  }
+}
+
 void digitalRotate(int16_t amount) {
   if(digitalRunning()) {
     if(settings.mode == Mode::Cw && !cwBrowse && isSSB()) {
-      if(updateFrequency(currentFrequency + int64_t(amount) * 10, false)) {
-        clearStationInfo();
-        prefsRequestSave(SAVE_CUR_BAND);
-      }
+      tuneCw(amount);
     } else if(!digital::isImage(settings.mode)) row = std::clamp(row + amount, 0, std::max(0, visibleHistoryCount - 1));
   } else if(setupMenu && editing) adjust(amount);
   else if(setupMenu) option = std::clamp(option + amount, 0, LastField);
@@ -993,12 +1041,369 @@ bool digitalLongPress() {
   return true;
 }
 
+bool digitalContextActive()
+{
+#ifdef ATS_LOCAL_FM_LAB
+  if(internetRadio::ownsRadio()) return false;
+#endif
+  return currentCmd == CMD_DIGITAL && uiLayoutIdx == UI_CONTEXT && usesAdc1Audio() && !sleepOn();
+}
+
+static unsigned decoderItems(bool running, bool history)
+{
+  using contextMenu::decoderBit;
+  unsigned items = decoderBit(DecoderItem::Mute) |
+                   decoderBit(DecoderItem::Fullscreen) | decoderBit(DecoderItem::Back);
+  if(settings.mode != Mode::Back) items |= decoderBit(DecoderItem::Run);
+  // Changing tuner gain invalidates the ADC stream. Only the speaker mute is safe during capture.
+  if(!running) items |= decoderBit(DecoderItem::Mode) | decoderBit(DecoderItem::Settings) | decoderBit(DecoderItem::Volume);
+  if(!running || (settings.mode == Mode::Cw && isSSB())) items |= decoderBit(DecoderItem::Tune);
+  if(history && !digital::isImage(settings.mode) && settings.mode != Mode::FeldHell)
+    items |= decoderBit(DecoderItem::History);
+  if(settings.mode == Mode::Cw && settings.cwMultiple()) items |= decoderBit(DecoderItem::Channel);
+  if(digital::hasStationFields(settings.mode) && (running || history)) {
+    items |= decoderBit(DecoderItem::View);
+    if(stationView == StationView::World) items |= decoderBit(DecoderItem::Map);
+  }
+  return items;
+}
+
+static void scrollResults(int amount)
+{
+  row = std::clamp(row + amount, 0, std::max(0, visibleHistoryCount - 1));
+}
+
+void digitalContextInput(int16_t amount, int16_t accelerated, bool back)
+{
+  const bool running = digitalRunning();
+  const unsigned items = decoderItems(running, visibleHistoryCount != 0);
+  decoderPanel.update(items);
+  const int scroll = scrollDirection * int(amount);
+  const auto item = decoderPanel.selected;
+  const auto leave = [running] {
+    if(running) decoderPanel.selected = DecoderItem::Run;
+    else if(restoreFaxTune()) currentCmd = CMD_NONE;
+  };
+  if(setupMenu) {
+    if(running || back) setupMenu = editing = false;
+    else if(amount) digitalRotate(scroll);
+    else editing = !editing;
+  } else if(back) {
+    if(!decoderPanel.back()) leave();
+  } else if(decoderPanel.focus == Focus::Fullscreen) {
+    if(!amount) decoderPanel.back();
+    else if(stationView == StationView::World && digital::hasStationFields(settings.mode)) stationMap.adjust(amount);
+    else scrollResults(scroll);
+  } else if(decoderPanel.focus == Focus::Edit) {
+    if(!amount) decoderPanel.back();
+    else switch(item) {
+      case DecoderItem::Mode:
+        settings.mode = Mode(((int(settings.mode) + scroll) % int(Mode::Back) + int(Mode::Back)) % int(Mode::Back));
+        stationView = StationView::Waterfall;
+        visibleHistoryCount = row = cwChannel = 0;
+        break;
+      case DecoderItem::Tune:
+        if(settings.mode == Mode::Cw && isSSB()) tuneCw(amount);
+        else if(doTune(amount)) prefsRequestSave(SAVE_CUR_BAND);
+        break;
+      case DecoderItem::Volume: doVolume(encoderAcceleration && accelerated ? accelerated : amount); break;
+      case DecoderItem::History: scrollResults(scroll); break;
+      case DecoderItem::Channel: cwChannel = std::clamp(int(cwChannel) + scroll, 0, int(digital::CwChannels)); break;
+      default: break;
+    }
+  } else if(amount) decoderPanel.move(scroll, items);
+  else switch(item) {
+    case DecoderItem::Run: digitalClick(false); break;
+    case DecoderItem::Mute: muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN)); break;
+    case DecoderItem::Settings: openSetup(); break;
+    case DecoderItem::View:
+      stationView = StationView((int(stationView) + 1) % 4);
+      if(stationView == StationView::Radar && digital::isFt(settings.mode)) stationView = StationView::World;
+      if(stationView == StationView::World) decoderPanel.focus = Focus::Fullscreen;
+      break;
+    case DecoderItem::Map:
+      stationMap.nextControl();
+      decoderPanel.focus = Focus::Fullscreen;
+      break;
+    case DecoderItem::Fullscreen: decoderPanel.focus = Focus::Fullscreen; break;
+    case DecoderItem::Back: leave(); break;
+    default: decoderPanel.focus = Focus::Edit; break;
+  }
+}
+
+static void drawDecoderPanel(const contextMenu::Rect &panel, bool running, bool history)
+{
+  static constexpr const char *names[][2] = {
+    {"Start", "Spustit"}, {"Decoder", "Dekodér"}, {"Tune", "Ladění"}, {"Volume", "Hlasitost"},
+    {"Mute", "Ztlumit"}, {"Settings", "Nastavení"}, {"History", "Historie"}, {"CW channel", "CW kanál"},
+    {"View", "Pohled"}, {"Next map tool", "Další nástroj"}, {"Fullscreen", "Celá plocha"}, {"Back", "Zpět"}
+  };
+  constexpr int size = int(DecoderItem::Count);
+  static_assert(std::size(names) == size);
+  const unsigned items = decoderItems(running, history);
+  decoderPanel.update(items);
+  DecoderItem list[size];
+  int count = 0, selected = 0;
+  for(int i = 0; i < size; ++i) {
+    if(!(items & contextMenu::decoderBit(DecoderItem(i)))) continue;
+    if(decoderPanel.selected == DecoderItem(i)) selected = count;
+    list[count++] = DecoderItem(i);
+  }
+  const int visible = panel.height / contextMenu::Layout::rowHeight;
+  const int first = contextMenu::firstRow(selected, count, visible);
+  spr.setClipRect(panel.x, panel.y, panel.width, panel.height);
+  spr.drawFastVLine(panel.x, panel.y, panel.height, TH.menu_border);
+  for(int i = first; i < count && i < first + visible; ++i) {
+    const auto item = list[i];
+    const char *label = names[int(item)][czech];
+    const char *value = "";
+    char number[12];
+    switch(item) {
+      case DecoderItem::Run:
+        if(running) label = settings.mode == Mode::Wefax ? tr("Save and stop", "Uložit a stop") : "Stop";
+        break;
+      case DecoderItem::Tune: if(settings.mode == Mode::Cw && isSSB()) value = "10Hz"; break;
+      case DecoderItem::Volume: snprintf(number, sizeof(number), "%u", unsigned(volume)); value = number; break;
+      case DecoderItem::Mute: if(muteOn(MUTE_MAIN)) value = tr("On", "Ano"); break;
+      case DecoderItem::History: snprintf(number, sizeof(number), "%d", row + 1); value = number; break;
+      case DecoderItem::Channel:
+        if(cwChannel) { snprintf(number, sizeof(number), "%u", cwChannel); value = number; }
+        else value = tr("All", "Vše");
+        break;
+      default: break;
+    }
+    contextMenu::drawPanelRow(panel, panel.y + 3 + (i - first) * contextMenu::Layout::rowHeight,
+                              label, value, i == selected, decoderPanel.focus == Focus::Edit);
+  }
+  const int x = panel.x + panel.width - 4;
+  if(first) spr.fillTriangle(x - 2, panel.y + 4, x + 2, panel.y + 4, x, panel.y + 1, TH.text_muted);
+  if(first + visible < count) {
+    const int y = panel.y + panel.height - 2;
+    spr.fillTriangle(x - 2, y - 3, x + 2, y - 3, x, y, TH.text_muted);
+  }
+  spr.clearClipRect();
+}
+
+static void drawDecoderStatus()
+{
+  char line[52];
+  snprintf(line, sizeof(line), "%s   %lu Hz  %s  VFO %c", modeName(settings.mode),
+           (unsigned long)currentFrequency, bandModeDesc[currentMode], vfoIdx ? 'B' : 'A');
+  drawText(line, ChartX, 4, FONT_DEFAULT);
+  const bool voltage = drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+  drawWiFiIndicator(voltage ? WIFI_OFFSET_X : BATT_OFFSET_X - 13, WIFI_OFFSET_Y);
+}
+
+static int spectrumX(float hz, int width)
+{
+  if(!(hz >= 0 && hz <= digital::SpectrumBins * digital::SpectrumBinHz)) return ChartX - 1;
+  return ChartX + lroundf(hz * width / (digital::SpectrumBins * digital::SpectrumBinHz));
+}
+
+static void drawSpectrum(const digital::Snapshot &data, int width)
+{
+  for(int i = 0; i < digital::SpectrumBins; ++i) {
+    const int x = ChartX + i * width / digital::SpectrumBins;
+    const int pixels = ChartX + (i + 1) * width / digital::SpectrumBins - x;
+    const uint8_t level = data.waterfall[0][i];
+    if(level) spr.fillRect(x, ChartY + 19 - level * 19 / 255, pixels, 1 + level * 19 / 255, TFT_CYAN);
+    for(int y = 0; y < digital::SpectrumRows; ++y) {
+      const uint8_t shade = data.waterfall[y][i];
+      if(shade) spr.drawFastHLine(x, ChartY + 22 + y, pixels, intensity(shade));
+    }
+  }
+  spr.drawFastHLine(ChartX, ChartY + 44, width, TFT_DARKGREY);
+  for(int hz = 0; hz <= 3000; hz += 1000) {
+    char label[8];
+    snprintf(label, sizeof(label), "%d", hz);
+    const int x = std::min(spectrumX(hz, width), ChartX + width - 24);
+    drawText(label, x, ChartY + 46, FONT_DEFAULT);
+  }
+}
+
+// Bound each line at a UTF-8 character boundary. The source remains in history.
+static void drawResultText(const char *source, int x, int y, int width, int lines)
+{
+  const unsigned columns = width / 6;
+  while(*source && lines--) {
+    char line[97];
+    size_t bytes = 0;
+    for(unsigned n = 0; n < columns && source[bytes]; ++n) {
+      ++bytes;
+      while((static_cast<unsigned char>(source[bytes]) & 0xc0) == 0x80) ++bytes;
+    }
+    memcpy(line, source, bytes);
+    line[bytes] = 0;
+    spr.drawString(line, x, y, FONT_DEFAULT);
+    source += bytes;
+    y += 10;
+  }
+}
+
+static void drawContextCw(const digital::Snapshot &data, int width)
+{
+  constexpr uint16_t colors[] = {TFT_YELLOW, TFT_CYAN, TFT_PINK};
+  const bool multiple = settings.cwMultiple();
+  const int channels = multiple ? digital::CwChannels : 1;
+  int y = 96;
+  for(int i = 0; i < channels; ++i) {
+    const auto &lane = data.cwChannels[i];
+    const float tone = multiple ? lane.toneHz : data.cwToneHz ? data.cwToneHz : data.cwAcquireTone;
+    const float rate = multiple ? lane.wpm : data.cwToneHz ? data.cwWpm : data.cwAcquireWpm;
+    const float quality = multiple ? lane.quality : data.cwQuality;
+    const auto sync = multiple ? lane.sync : data.cwSync;
+    const int x = spectrumX(tone, width);
+    if(tone > 0 && x >= ChartX && x < ChartX + width)
+      spr.drawFastVLine(x, ChartY, sync == ats::CwSync::Acquiring ? 8 : 20, colors[i]);
+    if(multiple && cwChannel && cwChannel != unsigned(i + 1)) continue;
+    const digital::Result *entry = nullptr;
+    for(int j = row; j < data.count && !entry; ++j) {
+      const auto &candidate = historyAt(data, j);
+      if(!multiple || (candidate.cwChannel == i + 1 &&
+         (row > 0 || !data.cwAcquireAvailable || candidate.cwChannelGeneration == lane.generation) &&
+         (row > 0 || !tone || fabsf(candidate.hz - tone) < 55))) entry = &candidate;
+    }
+    char label[56];
+    const float hz = entry && (row || !tone) ? entry->hz : tone;
+    const float wpm = entry && (row || !tone) ? entry->metric : rate;
+    const float q = entry && row ? entry->quality : quality;
+    if(hz) snprintf(label, sizeof(label), "%d  %.0f Hz  %.0f WPM  Q%.1f%s", i + 1, hz, wpm, q,
+                    lane.recovered ? " D" : sync == ats::CwSync::Holdover ? " ~" : "");
+    else snprintf(label, sizeof(label), "%d  %s", i + 1, tr("Searching", "Hledám"));
+    spr.setTextDatum(TL_DATUM);
+    spr.setTextColor(colors[i]);
+    spr.drawString(label, ChartX, y, FONT_DEFAULT);
+    if(entry) {
+      const bool overview = multiple && !cwChannel;
+      const char *message = entry->text;
+      const size_t length = strlen(message);
+      if(overview && length > size_t(width / 6)) message += length - width / 6; // Morse output is ASCII.
+      drawResultText(message, ChartX, y + 9, width, overview ? 1 : 5);
+    }
+    y += 19;
+  }
+}
+
+static void drawContextImage(const digital::Snapshot &data)
+{
+  const bool fax = settings.mode == Mode::Wefax;
+  const auto image = digital::imageInfo(settings.mode);
+  char line[64];
+  if(image.limit) {
+    if(fax) snprintf(line, sizeof(line), "WEFAX  %u LPM  %u/%u", image.fax.lpm, image.rows, image.limit);
+    else snprintf(line, sizeof(line), "%s  VIS %u  %u/%u", ats::sstvName(image.vis), image.vis, image.rows, image.limit);
+    drawText(line, ChartX, 32, FONT_DEFAULT);
+    if(fax) snprintf(line, sizeof(line), "AFC %+d Hz  %u%%  %s %u", image.fax.afcHz, image.fax.confidence,
+                     tr("fixed", "opr."), image.repaired);
+    else snprintf(line, sizeof(line), "AFC %+d Hz  %s %u  %s %u  %s %u", image.afcHz, tr("miss", "chyb."),
+                  image.missing, tr("weak", "nej."), image.uncertain, tr("fix", "opr."), image.repaired);
+    drawText(line, ChartX, 42, FONT_DEFAULT);
+  }
+  if(fax) {
+    const auto tune = digitalWefaxTuneStatus();
+    const auto nominal = tune.nominalHz ? tune.nominalHz : currentFrequency;
+    if(tune.state == WefaxTuneState::Active)
+      snprintf(line, sizeof(line), "RF %lu / Dial %lu Hz", (unsigned long)nominal, (unsigned long)tune.dial.hz);
+    else snprintf(line, sizeof(line), "RF %lu Hz", (unsigned long)nominal);
+    drawText(line, ChartX, 52, FONT_DEFAULT);
+    if(!digitalRunning()) {
+      const auto status = tune.state;
+      const char *error = status == WefaxTuneState::NeedsSsb ? tr("Select USB or LSB", "Zvolte USB nebo LSB") :
+                          status == WefaxTuneState::TuneFailed ? tr("Tuning failed", "Ladění selhalo") :
+                          status == WefaxTuneState::RestoreFailed ? tr("Restore failed", "Obnova ladění selhala") :
+                          status == WefaxTuneState::OutOfBand ? tr("Offset outside band", "Posun mimo pásmo") : nullptr;
+      if(error) {
+        drawText(error, ChartX, 62, FONT_DEFAULT);
+        drawImagePreview(image, 73, 75, true);
+        return;
+      }
+    }
+  }
+  drawImagePreview(image, 62, 86, true);
+  if(image.complete || (image.interrupted && image.rows))
+    drawText(fax ? "/wefax.bmp" : "/sstv.bmp", ChartX, 148, FONT_DEFAULT);
+}
+
+static void drawCompactDecoder(const digital::Snapshot &data)
+{
+  const auto area = contextMenu::layout(DISPLAY_WIDTH, DISPLAY_HEIGHT);
+  const int width = area.content.width - 2 * ChartX;
+  const bool matching = data.mode == settings.mode;
+  const bool running = digitalRunning();
+  drawDecoderStatus();
+  spr.setClipRect(area.content.x, area.content.y, area.content.width, area.content.height);
+  drawText(running || (matching && data.state == State::Error) ? stateName(data.state) :
+           tr("Stopped", "Zastaveno"), ChartX, 20, FONT_DEFAULT);
+  if(running && data.signal != digital::Signal::None) drawSignal(data.signal, 110, 20);
+  if(digital::isImage(settings.mode)) drawContextImage(data);
+  else if(settings.mode == Mode::FeldHell) drawHell(data, area.content.width, true);
+  else if(matching && (running || data.count)) {
+    const bool spectrum = stationView == StationView::Waterfall;
+    if(running && settings.mode == Mode::Cw) {
+      const char *depth = settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
+                          settings.cwRepair ? (data.deepAvailable ? "AUTO DEEP" : "NORMAL (PSRAM)") : "NORMAL";
+      drawText(depth, ChartX, 28, FONT_DEFAULT);
+    } else if(running && digital::usesTimeSync(settings.mode)) {
+      const bool utc = settings.timeSync != digital::TimeSync::Signal && clockAvailable();
+      const char *timing = utc ? (ntpIsAvailable() ? "NTP" : "UTC~") :
+                          settings.timeSync == digital::TimeSync::Utc ? "UTC --" : "SIGNAL";
+      char label[32];
+      snprintf(label, sizeof(label), "%s %s", timing,
+               digital::isFt(settings.mode) && settings.depth == digital::Depth::AutoDeep && data.deepAvailable ?
+               "AUTO DEEP" : "");
+      drawText(label, ChartX, 28, FONT_DEFAULT);
+    }
+    if(spectrum) drawSpectrum(data, width);
+    if(settings.mode == Mode::Cw) drawContextCw(data, width);
+    else {
+      const int y = spectrum ? 96 : 45;
+      const int selected = data.count ? std::min(row, int(data.count) - 1) : 0;
+      if(!spectrum) {
+        const char *view = stationView == StationView::World ? tr("World map  ·  Fullscreen", "Mapa světa  ·  Celá plocha") :
+                           stationView == StationView::Radar ? tr("Radar  ·  Fullscreen", "Radar  ·  Celá plocha") :
+                           tr("Stations", "Stanice");
+        drawText(view, ChartX, 32, FONT_DEFAULT);
+      }
+      if(data.count) {
+        const auto &entry = historyAt(data, selected);
+        const int x = spectrumX(entry.hz, width);
+        if(spectrum && x >= ChartX && x < ChartX + width) spr.drawFastVLine(x, ChartY, 20, TFT_YELLOW);
+        char line[46];
+        char clock[12] = "";
+        if(entry.utcUs) {
+          const time_t stamp = entry.utcUs / 1000000;
+          tm utc{};
+          if(gmtime_r(&stamp, &utc)) strftime(clock, sizeof(clock), "%H:%MZ  ", &utc);
+        }
+        if(std::isfinite(entry.snrDb) && digital::hasStationFields(data.mode))
+          snprintf(line, sizeof(line), "%s%.0f Hz  %+.0f dB", clock, entry.hz, entry.snrDb);
+        else snprintf(line, sizeof(line), "%s%.0f Hz", clock, entry.hz);
+        drawText(line, ChartX, y, FONT_DEFAULT);
+        spr.setTextColor(TH.text);
+        drawResultText(entry.text, ChartX, y + 12, width, 4);
+      }
+    }
+  }
+  if(running)
+    drawText(tr("Volume / settings after Stop", "Hlasitost / nastavení po Stop"), ChartX, 158, FONT_DEFAULT);
+  spr.clearClipRect();
+  drawDecoderPanel(area.panel, running, matching && data.count);
+}
+
 void digitalDraw() {
   static digital::Snapshot data;
   digital::snapshot(data);
-  visibleHistoryCount = data.count;
+  const bool contextual = digitalContextActive();
+  const bool matching = data.mode == settings.mode;
+  visibleHistoryCount = !contextual || matching ? data.count : 0;
+  if(contextual && !setupMenu && decoderPanel.focus != Focus::Fullscreen) {
+    drawCompactDecoder(data);
+    return;
+  }
+  const auto panelHint = tr("Click: panel", "Klik: panel");
   char line[65];
-  if(digitalRunning() && digital::hasStationFields(settings.mode) && stationView == StationView::World) {
+  if(!setupMenu && (digitalRunning() || (contextual && matching && data.count)) &&
+     digital::hasStationFields(settings.mode) && stationView == StationView::World) {
     const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
     static ResultLocation locations[digital::HistoryRows];
     static unsigned mapCount, mapHead;
@@ -1043,19 +1448,39 @@ void digitalDraw() {
     } else strlcpy(line, tr("Waiting for signals", "Cekam na signal"), sizeof(line));
     char controls[64];
     snprintf(controls, sizeof(controls), "%s | %s", stationMap.label(czech),
-             tr("Hold adjust  2s spectrum", "Drzet uprava  2s spektrum"));
+             contextual ? panelHint : tr("Hold adjust  2s spectrum", "Drzet uprava  2s spektrum"));
     dx::dxMapCaption(line, details, controls);
     return;
   }
-  snprintf(line, sizeof(line), "ADC1 Audio / %s", modeName(settings.mode));
-  drawText(line, ChartX, 3);
-  snprintf(line, sizeof(line), "%lu Hz %s", (unsigned long)currentFrequency, bandModeDesc[currentMode]);
-  drawText(line, 204, 6, FONT_DEFAULT);
+  if(contextual) drawDecoderStatus();
+  else {
+    snprintf(line, sizeof(line), "ADC1 Audio / %s", modeName(settings.mode));
+    drawText(line, ChartX, 3);
+    snprintf(line, sizeof(line), "%lu Hz %s", (unsigned long)currentFrequency, bandModeDesc[currentMode]);
+    drawText(line, 204, 6, FONT_DEFAULT);
+  }
   if(setupMenu) { drawSetup(); return; }
-  if(settings.mode == Mode::FeldHell) { drawHell(data); return; }
-  if(digital::isImage(settings.mode)) { drawImage(data); return; }
+  if(settings.mode == Mode::FeldHell) {
+    drawHell(data, DISPLAY_WIDTH, contextual);
+    if(contextual) {
+      drawText(stateName(data.state), ChartX, 21, FONT_DEFAULT);
+      drawText(panelHint, ChartX, 158, FONT_DEFAULT);
+    }
+    return;
+  }
+  if(digital::isImage(settings.mode)) {
+    drawImage(data, contextual);
+    if(contextual) drawText(panelHint, ChartX, 158, FONT_DEFAULT);
+    return;
+  }
 
-  if(!digitalRunning()) {
+  if(!digitalRunning() && !(contextual && matching && data.count)) {
+    if(contextual) {
+      drawText(matching && data.state == State::Error ? stateName(data.state) : tr("Stopped", "Zastaveno"),
+               ChartX, 24, FONT_DEFAULT);
+      drawText(panelHint, ChartX, 158, FONT_DEFAULT);
+      return;
+    }
     drawText(tr("Turn to select decoder or Back", "Otacenim vyberte dekoder nebo Zpet"), ChartX, 39);
     drawText(tr("Click: start   Hold: settings", "Klik: start   Drzet: nastaveni"), ChartX, 61);
     if(rfDepth) drawText(tr("Radio setup incomplete", "Nedokoncene nastaveni prijimace"), ChartX, 86);
@@ -1100,12 +1525,13 @@ void digitalDraw() {
       drawText(line, ChartX, 39 + 11 * (i - first), FONT_DEFAULT);
     }
     drawResults(data);
-    drawText(digital::isFt(settings.mode) ? tr("Hold 2s: world map", "Drzet 2s: mapa sveta") :
+    drawText(contextual ? panelHint : digital::isFt(settings.mode) ? tr("Hold 2s: world map", "Drzet 2s: mapa sveta") :
                                            tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
     return;
   }
   if(digital::hasStationFields(settings.mode) && stationView == StationView::Radar) {
-    drawText(tr("Locator radar    Hold 2s: world map", "Radar lokatoru    Drzet 2s: mapa sveta"), ChartX, 39, FONT_DEFAULT);
+    drawText(contextual ? tr("Locator radar", "Radar lokátorů") :
+             tr("Locator radar    Hold 2s: world map", "Radar lokatoru    Drzet 2s: mapa sveta"), ChartX, 39, FONT_DEFAULT);
     if(dxHome.valid()) {
       constexpr int RadarX = 129, RadarY = 76, Radius = 27;
       constexpr double ScaleKm = 10000;
@@ -1116,6 +1542,15 @@ void digitalDraw() {
                         RadarX, RadarY, Radius, ScaleKm);
     } else drawText(tr("Set location on DX web page", "Nastavte polohu na webu DX"), ChartX, 63, FONT_DEFAULT);
     drawResults(data);
+    if(contextual) drawText(panelHint, ChartX, 155, FONT_DEFAULT);
+    return;
+  }
+  if(contextual) {
+    const int width = DISPLAY_WIDTH - 2 * ChartX;
+    drawSpectrum(data, width);
+    if(settings.mode == Mode::Cw) drawContextCw(data, width);
+    else drawResults(data, width);
+    drawText(panelHint, ChartX, 162, FONT_DEFAULT);
     return;
   }
   for(int i = 0; i < digital::SpectrumBins; ++i) {

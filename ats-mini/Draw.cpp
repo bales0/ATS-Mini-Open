@@ -6,6 +6,7 @@
 #include "Menu.h"
 #include "BleMode.h"
 #include "Draw.h"
+#include "ContextMenu.h"
 #include "InternetRadio.h"
 #include "DxConditions.h"
 #include "RdsText.h"
@@ -76,15 +77,16 @@ void drawWiFiIndicator(int x, int y)
 //
 // Draw operation status
 //
-bool drawStatus(int x, int y)
+bool drawStatus(int x, int y, bool compact)
 {
   if(statusLines[0][0] || statusLines[1][0])
   {
     // Draw two lines of operation status
     spr.setTextDatum(TC_DATUM);
     spr.setTextColor(TH.rds_text);
-    spr.drawString(statusLines[0], x, y, FONT_SMALL);
-    spr.drawString(statusLines[1], x, y+17, FONT_SMALL);
+    const auto *font = compact ? FONT_DEFAULT : FONT_SMALL;
+    spr.drawString(statusLines[0], x, y, font);
+    spr.drawString(statusLines[1], x, y + (compact ? 9 : 17), font);
     return(true);
   }
 
@@ -146,23 +148,24 @@ void drawBandAndMode(const char *band, const char *mode, int x, int y)
 //
 // Draw radio text
 //
-void drawRadioText(int y, int ymax)
+void drawRadioText(int y, int ymax, int center, bool compact)
 {
   const char *rt = getRadioText();
 
   // Draw potentially multi-line radio text
   spr.setTextDatum(TC_DATUM);
   spr.setTextColor(TH.rds_text);
-  for(; *rt && (y<ymax) ; y+=17, rt+=strlen(rt)+1)
+  const auto *font = compact ? FONT_DEFAULT : FONT_SMALL;
+  for(; *rt && (y<ymax) ; y+=(compact ? 9 : 17), rt+=strlen(rt)+1)
   {
     char text[64 * 3 + 1];
     rds::toUtf8(rt, text, sizeof(text), 64);
-    spr.drawString(text, 160, y, FONT_SMALL);
+    spr.drawString(text, center, y, font);
   }
 
   // Show program info if we have it and there is enough space
   if((y<ymax) && *getProgramInfo())
-    spr.drawString(getProgramInfo(), 160, y, FONT_SMALL);
+    spr.drawString(getProgramInfo(), center, y, font);
 }
 
 //
@@ -275,7 +278,7 @@ void drawFrequency(uint32_t freq, int x, int y, int ux, int uy, uint8_t hl)
 //
 // Draw tuner scale
 //
-static void drawFmScale(uint32_t freq)
+static void drawFmScale(uint32_t freq, int width)
 {
   constexpr uint32_t step = 100000;
   constexpr int tickPixels = 8;
@@ -284,7 +287,7 @@ static void drawFmScale(uint32_t freq)
   const FmScaleAxis axis{fmReception.load(), 200000};
   const auto tuned = axis.position(freq);
   const auto scaleX = [&](uint32_t hz) {
-    return DISPLAY_WIDTH / 2 + int((int64_t(axis.position(hz)) - tuned) * tickPixels / step);
+    return width / 2 + int((int64_t(axis.position(hz)) - tuned) * tickPixels / step);
   };
   for(bool oirt : {true, false})
   {
@@ -296,12 +299,12 @@ static void drawFmScale(uint32_t freq)
     for(; tick <= range.high; tick += step)
     {
       const int x = scaleX(tick);
-      if(x >= DISPLAY_WIDTH + labelMargin) break;
+      if(x >= width + labelMargin) break;
       if(tick == range.low || tick == range.high) continue;
       const bool major = tick % (10 * step) == 0;
       const bool middle = tick % (5 * step) == 0;
       const int top = major ? 150 : middle ? 155 : 160;
-      const auto color = x == DISPLAY_WIDTH / 2 ? TH.scale_pointer : TH.scale_line;
+      const auto color = x == width / 2 ? TH.scale_pointer : TH.scale_line;
       spr.drawFastVLine(x, top, 170 - top, color);
       if(middle) spr.drawFastVLine(x + 1, top, 170 - top, color);
       if(major && tick - range.low >= edgeLabelSpacing && range.high - tick >= edgeLabelSpacing)
@@ -312,8 +315,8 @@ static void drawFmScale(uint32_t freq)
     {
       const auto edge = high ? range.high : range.low;
       const int x = scaleX(edge);
-      if(x < -labelMargin || x >= DISPLAY_WIDTH + labelMargin) continue;
-      spr.drawFastVLine(x, 150, 20, x == DISPLAY_WIDTH / 2 ? TH.scale_pointer : TH.scale_line);
+      if(x < -labelMargin || x >= width + labelMargin) continue;
+      spr.drawFastVLine(x, 150, 20, x == width / 2 ? TH.scale_pointer : TH.scale_line);
       spr.setTextDatum(high ? MR_DATUM : ML_DATUM);
       spr.drawFloat(edge / 1000000.0, 1, x, 140, FONT_SMALL);
       spr.setTextDatum(MC_DATUM);
@@ -321,16 +324,17 @@ static void drawFmScale(uint32_t freq)
   }
 }
 
-void drawScale(uint32_t freq)
+void drawScale(uint32_t freq, int width)
 {
   // Scale pointer
-  spr.fillTriangle(156, 120, 160, 130, 164, 120, TH.scale_pointer);
-  spr.drawLine(160, 130, 160, 169, TH.scale_pointer);
+  const int center = width / 2;
+  spr.fillTriangle(center - 4, 120, center, 130, center + 4, 120, TH.scale_pointer);
+  spr.drawLine(center, 130, center, 169, TH.scale_pointer);
 
   spr.setTextDatum(MC_DATUM);
   spr.setTextColor(TH.scale_text);
 
-  if(currentMode == FM) return drawFmScale(freq);
+  if(currentMode == FM) return drawFmScale(freq, width);
 
   // Extra frequencies to draw outside the screen boundaries
   // (ensures frequency numbers don't disappear at the edges)
@@ -341,19 +345,20 @@ void drawScale(uint32_t freq)
   int16_t offset = (uint64_t)(freq % step) * 8 / step + slack * 8;
 
   // Start drawing frequencies from the left
-  int64_t tickFreq = ((int64_t)(freq / step) - 20 - slack) * step;
+  const auto halfTicks = center / 8;
+  int64_t tickFreq = ((int64_t)(freq / step) - halfTicks - slack) * step;
 
   // Get band edges
   const Band *band = getCurrentBand();
   uint32_t minFreq = band->minimumFreq;
   uint32_t maxFreq = band->maximumFreq;
 
-  for(int i=0 ; i<(slack + 41 + slack) ; i++, tickFreq+=step)
+  for(int i=0 ; i<(slack + width / 8 + 1 + slack) ; i++, tickFreq+=step)
   {
-    int16_t x = i * 8 - offset;
+    int16_t x = i * 8 - offset + center % 8;
     if(tickFreq >= minFreq && tickFreq <= maxFreq)
     {
-      uint16_t lineColor = (i==20) && (!offset || (!(tickFreq % (5 * step)) && offset==1))?
+      uint16_t lineColor = (i==halfTicks) && (!offset || (!(tickFreq % (5 * step)) && offset==1))?
         TH.scale_pointer : TH.scale_line;
 
       if((tickFreq % (10 * step)) == 0)
@@ -567,6 +572,13 @@ void drawScreen()
   if(currentCmd==CMD_ABOUT)
   {
     drawAbout();
+    return;
+  }
+
+  if(contextMenu::active())
+  {
+    contextMenu::drawRadio();
+    spr.pushSprite(0, 0);
     return;
   }
 
