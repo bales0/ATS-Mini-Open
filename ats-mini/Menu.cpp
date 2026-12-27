@@ -1562,6 +1562,8 @@ static internetRadio::Save catalogSaved = internetRadio::Save::Invalid;
 static bool catalogCustom, catalogRecent, resumeCatalog;
 static unsigned catalogAction, catalogPageGeneration;
 static unsigned catalogRefineGeneration;
+static unsigned catalogCategoryTotal;
+static bool catalogRefined;
 static unsigned presetAction, presetGroup, presetFilter, presetEditRevision;
 static bool presetRename;
 static int catalogPageDirection;
@@ -1593,7 +1595,9 @@ static void catalogQuery()
   }
   catalogView = CatalogView::Results;
   catalogItem = 0;
+  catalogPageDirection = 0;
   if(catalogRefineGeneration) {
+    catalogRefined = catalogText[0] != 0;
     radioCatalog::searchWithin(catalogRefineGeneration, catalogText);
     catalogRefineGeneration = 0;
   } else radioCatalog::search(catalogFilter, catalogText, 0);
@@ -1649,6 +1653,9 @@ static void clickCatalog(bool back)
     else if(catalogView == CatalogView::Results && radioCatalog::category(parentCategory)) {
       catalogFilter = parentCategory;
       parentCategory = radioCatalog::Filter::Popular;
+      catalogCategoryTotal = 0;
+      catalogRefined = false;
+      catalogPageDirection = 0;
       catalogText[0] = 0;
       catalogItem = categoryItem;
       radioCatalog::search(catalogFilter, "", categoryOffset);
@@ -1687,6 +1694,8 @@ static void clickCatalog(bool back)
       radioCatalog::Filter::Popular, radioCatalog::Filter::Popular, radioCatalog::Filter::Name, radioCatalog::Filter::All};
     catalogFilter = filters[catalogItem];
     parentCategory = radioCatalog::Filter::Popular;
+    catalogCategoryTotal = 0;
+    catalogRefined = false;
     catalogLength = catalogCharacter = 0;
     catalogText[0] = 0;
     catalogSaved = internetRadio::Save::Invalid;
@@ -1709,6 +1718,8 @@ static void clickCatalog(bool back)
         parentCategory = status.filter;
         categoryItem = catalogItem;
         categoryOffset = status.offset;
+        catalogCategoryTotal = catalogEntry.stationCount;
+        catalogRefined = false;
         catalogFilter = status.filter == radioCatalog::Filter::Countries ? radioCatalog::Filter::Country :
                         status.filter == radioCatalog::Filter::Tags ? radioCatalog::Filter::Tag : radioCatalog::Filter::Language;
         strlcpy(catalogText, catalogEntry.station.url, sizeof(catalogText));
@@ -2413,9 +2424,20 @@ static void drawStreamDiagnostic(int x, int y)
 #endif
 
 #ifdef ATS_LOCAL_FM_LAB
+static unsigned catalogWindowStart(unsigned selected, unsigned rows, unsigned visible)
+{
+  if(rows <= visible) return 0;
+  const unsigned center = (visible - 1) / 2;
+  return std::min(selected > center ? selected - center : 0, rows - visible);
+}
+
 static void drawCatalog(bool czech)
 {
+  constexpr unsigned visibleRows = 7;
+  constexpr int firstRow = 27, rowHeight = 17;
   const auto status = radioCatalog::status();
+  const bool listing = catalogView == CatalogView::Filters || catalogView == CatalogView::Recent ||
+                       catalogView == CatalogView::Results;
   const auto draw = [&](const char *text, int y, const lgfx::IFont *font, bool selected = false) {
     spr.setTextDatum(TL_DATUM);
     if(selected) {
@@ -2423,24 +2445,29 @@ static void drawCatalog(bool czech)
       spr.fillTriangle(16, y + 4, 16, y + 12, 21, y + 8, TH.menu_hl_text);
     }
     spr.setTextColor(selected ? TH.menu_hl_text : TH.text);
-    spr.drawString(text, y >= 40 && y <= 130 ? 26 : 12, y, font);
+    spr.drawString(text, y >= (listing ? firstRow : 40) && y < 146 ? 26 : 12, y, font);
   };
   char text[100];
+  int footerRight = 308;
   const bool managing = presetMenu() || presetRename;
-  draw(managing ? (czech ? "Předvolby" : "Presets") : (czech ? "Online katalog" : "Online catalog"), 5, FONT_SMALL);
+  draw(managing ? (czech ? "Předvolby" : "Presets") : "Radio Browser", 5, FONT_SMALL);
   if(managing) {
     char name[sizeof(internetPresetName)];
     strlcpy(name, internetPresetName, sizeof(name));
     radioFont::compose(name);
     draw(name, 25, FONT_DEFAULT);
-  } else draw("Radio Browser", 25, FONT_DEFAULT);
-  spr.setClipRect(12, 39, 296, 108);
+  }
+  const bool hasVoltage = drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
+  const int wifiX = hasVoltage ? WIFI_OFFSET_X : BATT_OFFSET_X - 13;
+  drawWiFiIndicator(wifiX, WIFI_OFFSET_Y);
+  const int top = listing ? firstRow : 39;
+  spr.setClipRect(12, top, 296, 147 - top);
   if(catalogView == CatalogView::Presets) {
     const char *names[] = {czech ? "Filtr skupiny" : "Group filter", czech ? "Přejmenovat" : "Rename",
                            czech ? "Zařadit do skupiny" : "Assign group", czech ? "Posunout výše" : "Move up",
                            czech ? "Posunout níže" : "Move down", czech ? "Smazat" : "Delete",
                            czech ? "Obnovit adresu z katalogu" : "Refresh URL from catalog"};
-    const unsigned start = presetAction > 5 ? 1 : 0;
+    const unsigned start = catalogWindowStart(presetAction, std::size(names), 6);
     for(unsigned i = start; i < start + 6; ++i) draw(names[i], 40 + (i - start) * 16, FONT_DEFAULT, presetAction == i);
     if(catalogSaved != internetRadio::Save::Invalid)
       draw(catalogSaved == internetRadio::Save::Ok ? (czech ? "Uloženo" : "Saved") :
@@ -2460,8 +2487,9 @@ static void drawCatalog(bool czech)
                             czech ? "Zanr" : "Genre", czech ? "Jazyk" : "Language",
                             czech ? "Predvolby" : "Presets", czech ? "Naposledy hrane" : "Recently played",
                             czech ? "Vlastni URL" : "Custom URL", czech ? "Všechny stanice" : "All stations"};
-    const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
-    for(unsigned i = start; i < start + 5; ++i) draw(names[i], 40 + (i - start) * 18, FONT_SMALL, catalogItem == i);
+    const unsigned start = catalogWindowStart(catalogItem, std::size(names), visibleRows);
+    for(unsigned i = start; i < start + visibleRows; ++i)
+      draw(names[i], firstRow + (i - start) * rowHeight, FONT_SMALL, catalogItem == i);
   } else if(catalogView == CatalogView::Edit) {
     draw(catalogText + (catalogLength > 35 ? catalogLength - 35 : 0), 45, FONT_SMALL);
     if(catalogCharacter) snprintf(text, sizeof(text), "[%c]   %s", catalogAlphabet[catalogCharacter],
@@ -2490,48 +2518,89 @@ static void drawCatalog(bool czech)
     }
   } else if(catalogView == CatalogView::Recent) {
     const auto count = radioCatalog::recentCount();
-    const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
-    for(unsigned i = start; i < start + 5 && i <= count; ++i) {
+    const unsigned start = catalogWindowStart(catalogItem, count + 1, visibleRows);
+    for(unsigned i = start; i < start + visibleRows && i <= count; ++i) {
       radioCatalog::Entry entry;
       if(radioCatalog::readRecent(i, entry)) {
         radioFont::compose(entry.station.name);
-        draw(entry.station.name, 40 + (i - start) * 18, FONT_SMALL, catalogItem == i);
-      } else if(i == count) draw(czech ? "Smazat historii" : "Clear history", 40 + (i - start) * 18, FONT_DEFAULT,
+        draw(entry.station.name, firstRow + (i - start) * rowHeight, FONT_SMALL, catalogItem == i);
+      } else if(i == count) draw(czech ? "Smazat historii" : "Clear history", firstRow + (i - start) * rowHeight, FONT_DEFAULT,
                                  catalogItem == i);
     }
   } else {
     catalogPageReady(status);
-    const char *state = status.state == radioCatalog::State::Loading ? (czech ? "Nacitam..." : "Loading...") :
-                        status.state == radioCatalog::State::AudioBusy ? (czech ? "Cekam na rezervu zvuku" : "Waiting for audio buffer") :
+    const char *state = status.state == radioCatalog::State::Loading ? (czech ? "Načítám…" : "Loading…") :
+                        status.state == radioCatalog::State::AudioBusy ? (czech ? "Čekám" : "Audio busy") :
                         status.state == radioCatalog::State::Offline ? "Wi-Fi offline" :
-                        status.state == radioCatalog::State::Clock ? (czech ? "Cekam na cas pro TLS" : "Set clock for TLS") :
-                        status.state == radioCatalog::State::Memory ? (czech ? "Malo pameti. Zastavte prehravani." : "Low memory. Stop playback.") :
-                        status.state == radioCatalog::State::Limited ? (czech ? "Zkuste pozdeji" : "Try again later") :
-                        status.state == radioCatalog::State::Ready ? (status.count ? "" : (czech ? "Bez vysledku" : "No results")) :
-                        (czech ? "Katalog nedostupny" : "Catalog unavailable");
-    if(*state) draw(state, 40, FONT_DEFAULT);
-    const unsigned start = catalogItem > 4 ? catalogItem - 4 : 0;
+                        status.state == radioCatalog::State::Clock ? (czech ? "Chybí čas" : "Set clock") :
+                        status.state == radioCatalog::State::Memory ? (czech ? "Málo paměti" : "Low memory") :
+                        status.state == radioCatalog::State::Limited ? (czech ? "Zkuste později" : "Try later") :
+                        status.state == radioCatalog::State::Ready ?
+                          (status.nextPending ? (internetRadio::busy() ? (czech ? "Čekám" : "Waiting") :
+                                                                    (czech ? "Načítám…" : "Loading…")) :
+                           status.count ? "" : (czech ? "Bez výsledků" : "No results")) :
+                        (czech ? "Nedostupné" : "Unavailable");
     const bool refine = status.state == radioCatalog::State::Ready && radioCatalog::canRefine(status.filter);
+    const bool paging = status.state == radioCatalog::State::Loading && catalogPageDirection && status.count;
     const unsigned rows = status.count + (status.state != radioCatalog::State::Loading &&
-                                          (refine || status.state != radioCatalog::State::Ready || !status.count));
-    for(unsigned item = start; item < start + 5 && item < rows; ++item) {
-      const int y = (*state ? 58 : 40) + (item - start) * 17;
+                                          (refine || status.state != radioCatalog::State::Ready || !status.count))
+                          + (paging && radioCatalog::canRefine(status.filter));
+    const bool ready = status.state == radioCatalog::State::Ready;
+    const unsigned margin = visibleRows / 2;
+    const unsigned before = ready || paging ? std::min(status.before ? status.before : status.offset ? margin : 0, margin) : 0;
+    const unsigned after = (ready || paging) && status.more ?
+        (status.nextCached ? std::min(status.after, margin) : margin) : 0;
+    const unsigned start = catalogWindowStart(before + catalogItem, before + rows + after, visibleRows);
+    unsigned position = 0;
+    for(unsigned row = start; row < start + visibleRows && row < before + rows + after; ++row) {
+      const auto item = int(row) - int(before);
+      const int y = firstRow + (row - start) * rowHeight;
       radioCatalog::Entry entry;
-      if(radioCatalog::read(status.generation, item, entry)) {
+      const bool neighbor = item < 0 || item >= int(rows);
+      const bool found = neighbor
+          ? radioCatalog::readAdjacent(status.generation, item < 0 ? item : item - int(rows), entry)
+          : radioCatalog::read(status.generation, item, entry);
+      if(found) {
+        const bool selected = !neighbor && catalogItem == unsigned(item);
+        if(selected) position = entry.position;
         radioFont::compose(entry.station.name);
         if(radioCatalog::category(status.filter) && entry.stationCount) {
           snprintf(text, sizeof(text), "%s (%u)", entry.station.name, entry.stationCount);
-          draw(text, y, FONT_SMALL, catalogItem == item);
-        } else draw(entry.station.name, y, FONT_SMALL, catalogItem == item);
-      } else if(item >= status.count) {
-        draw(refine ? (czech ? "Hledat v kategorii" : "Search in category") :
-                      (czech ? "Zkusit znovu" : "Retry"), y, FONT_DEFAULT, catalogItem == item);
+          draw(text, y, FONT_SMALL, selected);
+        } else draw(entry.station.name, y, FONT_SMALL, selected);
+      } else if(neighbor) {
+        if(item == -1)
+          draw(czech ? "Předchozí stránka" : "Previous page", y, FONT_DEFAULT);
+        else if(item == int(rows) && !status.nextPending && !paging)
+          draw(czech ? "Další stránka" : "Next page", y, FONT_DEFAULT);
+      } else if(unsigned(item) >= status.count) {
+        draw(refine || paging ? (czech ? "Hledat v kategorii" : "Search in category") :
+                      (czech ? "Zkusit znovu" : "Retry"), y, FONT_DEFAULT, catalogItem == unsigned(item));
       }
+    }
+    spr.clearClipRect();
+    const unsigned categoryTotal = !catalogRefined && radioCatalog::canRefine(status.filter) ? catalogCategoryTotal : 0;
+    if(position || categoryTotal) {
+      if(status.total != radioCatalog::unknownTotal) snprintf(text, sizeof(text), "%u / %u", position, status.total);
+      else if(categoryTotal >= position && categoryTotal) snprintf(text, sizeof(text), "%u / ~%u", position, categoryTotal);
+      else snprintf(text, sizeof(text), "%u / ?", position);
+      spr.setTextDatum(TR_DATUM);
+      spr.setTextColor(TH.text);
+      footerRight -= int(spr.drawString(text, 308, 151, FONT_DEFAULT)) + 8;
+    }
+    const int statusWidth = wifiX - 10 - 120;
+    if(*state) {
+      spr.setClipRect(120, 5, statusWidth, 18);
+      spr.setTextDatum(TL_DATUM);
+      spr.setTextColor(TH.text_muted);
+      spr.drawString(state, 120, 8, FONT_DEFAULT);
     }
   }
   spr.clearClipRect();
-  draw(czech ? "Otoc: vyber  Klik: potvrdit  Kratce: zpet" :
-               "Turn: select  Click: confirm  Short: back", 151, FONT_DEFAULT);
+  spr.setClipRect(12, 150, footerRight - 12, 20);
+  draw(czech ? "Otoč: výběr  Klik: OK  Krátce: zpět" :
+               "Turn: select  Click: OK  Short: back", 151, FONT_DEFAULT);
+  spr.clearClipRect();
 }
 
 static unsigned stationLogoSize(const radioCatalog::Logo &logo)

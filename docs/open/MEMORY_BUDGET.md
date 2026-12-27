@@ -17,7 +17,7 @@ Autonomní HF odhad přidává 4 048 B v PSRAM pro poslední sadu až 144 měře
 
 Časová maxima internetového rádia a katalogové čítače používají pevně velké hodnoty. Diagnostika síťových fází neukládá URL. Špičky TLS, hodnotu volného zásobníku a souběh katalogu s přehráváním je nutné změřit na přijímači.
 
-Přednačtení drží nejvýše jednu další sadu 20 výsledků v PSRAM pro displej a jednu pro web. Export PLS nebo M3U potřebuje po dobu odesílání přibližně 142 KiB PSRAM na jeden požadavek. Plný import může současně držet až 160 000 B souboru, 144 500 B výsledků parseru a při potvrzení 282 750 B pracovních záznamů v PSRAM. Při potvrzení importu je přehrávač zastavený. Náhled loga přidává 3 872 B pixelů RGB565 plus režii sprite a dekodéru. Špičky heapu, doba importu a dekódování obrázku jsou `NOT RUN`.
+Displej drží v PSRAM až tři stránky katalogu po 20 výsledcích. Web drží aktuální a přednačtenou stránku. Export PLS nebo M3U potřebuje po dobu odesílání přibližně 142 KiB PSRAM na jeden požadavek. Plný import může současně držet až 160 000 B souboru, 144 500 B výsledků parseru a při potvrzení 282 750 B pracovních záznamů v PSRAM. Při potvrzení importu je přehrávač zastavený. Náhled loga přidává 3 872 B pixelů RGB565 plus režii sprite a dekodéru. Špičky heapu, doba importu a dekódování obrázku jsou `NOT RUN`.
 
 Index předvoleb je kompaktní. Plná generace má v LittleFS 282 766 B před režií souborového systému. Při ověřování zápisu mohou dočasně existovat tři generace o celkové velikosti až 848 298 B. Plný LittleFS a přerušení zápisu je potřeba ověřit na rádiu.
 

@@ -19,6 +19,7 @@
 #include <cstring>
 #include <mutex>
 #include <new>
+#include <utility>
 
 namespace radioCatalog {
 namespace {
@@ -43,11 +44,16 @@ struct BrowseContext {
   Entry *entries = nullptr;
   unsigned rawCount = 0;
   uint32_t visibleRows = 0;
+  Entry *previous = nullptr;
+  unsigned previousCount = 0, previousVisible = 0;
+  uint32_t previousRows = 0;
   Request pending{}, recent{}, shown{};
   Entry *prefetched = nullptr;
   unsigned prefetchedCount = 0;
+  unsigned prefetchedTotal = unknownTotal;
   bool prefetchedMore = false;
   bool prefetchPending = false;
+  bool prefetchRunning = false;
   std::atomic<unsigned> prefetchEpoch{0};
 };
 BrowseContext contexts[2];
@@ -300,7 +306,7 @@ void query(const Request &request, char *path, size_t capacity)
 }
 
 State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *body, Entry *result, unsigned &count,
-            bool &more, bool idleOnly = false)
+            bool &more, unsigned &total, bool idleOnly = false)
 {
   if(WiFi.status() != WL_CONNECTED) return State::Offline;
   if(!clockGetDate(nullptr, nullptr, nullptr, nullptr)) return State::Clock;
@@ -334,12 +340,15 @@ State fetch(const Request &request, const std::atomic<unsigned> &epoch, char *bo
     count = 0;
     if(!parseList(body, pageSize, [&](const cJSON *item) {
       ++received;
+      const auto before = count;
       if(category(request.filter)) addCategory(result, count, item, request.filter);
       else addStation(result, count, item);
+      if(count > before) result[before].position = request.offset + received;
     }))
       return State::Invalid;
     if(host != preferred) strlcpy(preferred, host, sizeof(preferred));
     more = received == pageSize;
+    total = !more ? request.offset + received : unknownTotal;
     return State::Ready;
   }
   return State::Http;
@@ -383,32 +392,65 @@ void invalidatePrefetch(BrowseContext &context)
 {
   ++context.prefetchEpoch;
   context.prefetchPending = false;
+  context.prefetchRunning = false;
   heap_caps_free(context.prefetched);
   context.prefetched = nullptr;
 }
 
-void showPage(BrowseContext &context, const Request &request, Entry *entries, unsigned count, bool more)
+bool appearsOnPage(const BrowseContext &context, const Entry &entry)
+{
+  return !category(context.shown.filter) && context.entries &&
+         std::any_of(context.entries, context.entries + context.rawCount, [&](const Entry &previous) {
+           return !strcasecmp(previous.uuid, entry.uuid);
+         });
+}
+
+void clearPrevious(BrowseContext &context)
+{
+  heap_caps_free(context.previous);
+  context.previous = nullptr;
+  context.previousVisible = 0;
+}
+
+void showPage(BrowseContext &context, const Request &request, Entry *entries, unsigned count, bool more,
+              unsigned total, bool restore = false, uint32_t restoredRows = 0)
 {
   static_assert(pageSize <= 32);
   const auto &previous = context.shown;
-  const bool forward = !category(request.filter) && context.entries && request.filter == previous.filter &&
-      request.offset >= pageSize && request.offset - pageSize == previous.offset &&
+  const bool sameQuery = context.entries && request.filter == previous.filter &&
       !strcmp(request.value, previous.value) && !strcmp(request.name, previous.name);
+  const bool forward = sameQuery && request.offset >= pageSize && request.offset - pageSize == previous.offset;
+  const bool backward = sameQuery && previous.offset >= pageSize && previous.offset - pageSize == request.offset;
+  const auto oldRows = context.visibleRows;
   unsigned visible = 0;
   context.visibleRows = 0;
   for(unsigned i = 0; i < count; ++i) {
-    if(forward && std::any_of(context.entries, context.entries + context.rawCount, [&](const Entry &entry) {
-      return !strcasecmp(entry.uuid, entries[i].uuid);
-    })) continue;
+    if(restore ? !(restoredRows & (uint32_t(1) << i)) : forward && appearsOnPage(context, entries[i])) continue;
     context.visibleRows |= uint32_t(1) << i;
     ++visible;
   }
-  context.rawCount = count;
+  clearPrevious(context);
+  if(&context == &contexts[0] && forward) {
+    context.previous = std::exchange(context.entries, nullptr);
+    context.previousCount = context.rawCount;
+    context.previousVisible = context.current.count;
+    context.previousRows = oldRows;
+  } else if(&context == &contexts[0] && backward) {
+    invalidatePrefetch(context);
+    context.prefetched = std::exchange(context.entries, nullptr);
+    context.prefetchedCount = context.rawCount;
+    context.prefetchedMore = context.current.more;
+    context.prefetchedTotal = context.current.total;
+  }
   heap_caps_free(context.entries);
+  context.rawCount = count;
   context.entries = entries;
   context.shown = request;
+  if(total == unknownTotal && sameQuery && (forward || backward) &&
+     (!count || entries[count - 1].position <= context.current.total)) total = context.current.total;
   context.current = {State::Ready, request.generation, visible, request.offset, more, request.filter};
-  context.prefetchPending = more && request.offset <= UINT_MAX - pageSize && !internetRadio::busy();
+  context.current.total = total;
+  context.prefetchPending = more && !context.prefetched && request.offset <= UINT_MAX - pageSize;
 }
 
 void worker(void *)
@@ -445,6 +487,7 @@ void worker(void *)
         if(context->prefetchPending) {
           prefetch = true;
           context->prefetchPending = false;
+          context->prefetchRunning = true;
           request = context->shown;
           request.offset += pageSize;
           request.generation = ++context->prefetchEpoch;
@@ -458,21 +501,30 @@ void worker(void *)
       if(result) for(unsigned i = 0; i < pageSize; ++i) new (result + i) Entry;
       unsigned count = 0;
       bool more = false;
+      unsigned total = unknownTotal;
       const auto &epoch = prefetch ? context->prefetchEpoch : context->generation;
-      const auto state = body && result ? fetch(request, epoch, body, result, count, more, prefetch) : State::Memory;
+      const auto state = body && result ? fetch(request, epoch, body, result, count, more, total, prefetch) : State::Memory;
       const std::lock_guard<std::mutex> guard(mutex);
       if(prefetch) {
-        if(request.generation == context->prefetchEpoch && state == State::Ready && !internetRadio::busy()) {
+        context->prefetchRunning = false;
+        if(request.generation == context->prefetchEpoch && state == State::Ready &&
+           context->pending.generation && context->pending.offset == request.offset) {
+          const auto requested = context->pending;
+          context->pending.generation = 0;
+          showPage(*context, requested, result, count, more, total);
+          result = nullptr;
+        } else if(request.generation == context->prefetchEpoch && state == State::Ready && !internetRadio::busy()) {
           heap_caps_free(context->prefetched);
           context->prefetched = result;
           context->prefetchedCount = count;
           context->prefetchedMore = more;
+          context->prefetchedTotal = total;
           result = nullptr;
         }
       } else if(request.generation == context->generation) {
         context->current.state = state;
         if(state == State::Ready) {
-          showPage(*context, request, result, count, more);
+          showPage(*context, request, result, count, more, total);
           result = nullptr;
         }
       }
@@ -531,14 +583,20 @@ bool ensureWorker()
   return workerActive;
 }
 
-bool enqueue(BrowseContext &context, Request request)
+bool enqueue(BrowseContext &context, Request request, bool replace = false)
 {
   // A requested page takes priority over speculative work on either screen.
   for(auto &other : contexts) if(&other != &context) ++other.prefetchEpoch;
   invalidatePrefetch(context);
   request.generation = ++context.generation;
   context.recent = context.pending = request;
-  context.current.state = State::Loading;
+  if(replace) {
+    clearPrevious(context);
+    heap_caps_free(std::exchange(context.entries, nullptr));
+    context.rawCount = context.visibleRows = 0;
+    context.shown = request;
+    context.current = {State::Loading, request.generation, 0, request.offset, false, request.filter};
+  } else context.current.state = State::Loading;
   if(ensureWorker()) return true;
   context.pending.generation = 0;
   context.current.state = State::Memory;
@@ -554,7 +612,7 @@ bool search(Filter filter, std::string_view value, unsigned offset, Surface surf
     return false;
   const std::lock_guard<std::mutex> guard(mutex);
   std::copy(value.begin(), value.end(), request.value);
-  return enqueue(browse(surface), request);
+  return enqueue(browse(surface), request, true);
 }
 
 bool searchWithin(unsigned generation, std::string_view name, Surface surface)
@@ -568,7 +626,7 @@ bool searchWithin(unsigned generation, std::string_view name, Surface surface)
   request.offset = 0;
   std::copy(name.begin(), name.end(), request.name);
   request.name[name.size()] = 0;
-  return enqueue(context, request);
+  return enqueue(context, request, true);
 }
 
 bool page(bool next, Surface surface)
@@ -580,14 +638,27 @@ bool page(bool next, Surface surface)
     return false;
   auto request = context.shown;
   request.offset = next ? request.offset + pageSize : request.offset - pageSize;
+  if(!next && context.previous && context.current.state == State::Ready) {
+    auto *entries = std::exchange(context.previous, nullptr);
+    request.generation = ++context.generation;
+    context.recent = request;
+    showPage(context, request, entries, context.previousCount, true, unknownTotal, true, context.previousRows);
+    return true;
+  }
   if(next && context.prefetched && context.current.state == State::Ready) {
     auto *entries = context.prefetched;
     context.prefetched = nullptr;
     invalidatePrefetch(context);
     request.generation = ++context.generation;
     context.recent = request;
-    showPage(context, request, entries, context.prefetchedCount, context.prefetchedMore);
+    showPage(context, request, entries, context.prefetchedCount, context.prefetchedMore, context.prefetchedTotal);
     if(context.prefetchPending) ensureWorker();
+    return true;
+  }
+  if(next && context.prefetchRunning && context.current.state == State::Ready) {
+    request.generation = ++context.generation;
+    context.recent = context.pending = request;
+    context.current.state = State::Loading;
     return true;
   }
   return enqueue(context, request);
@@ -605,6 +676,7 @@ void cancel(Surface surface)
   const std::lock_guard<std::mutex> guard(mutex);
   auto &context = browse(surface);
   invalidatePrefetch(context);
+  clearPrevious(context);
   ++context.generation;
   context.current = {};
   context.pending.generation = 0;
@@ -613,7 +685,45 @@ void cancel(Surface surface)
   context.entries = nullptr;
 }
 
-Status status(Surface surface) { const std::lock_guard<std::mutex> guard(mutex); return browse(surface).current; }
+Status status(Surface surface)
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  const auto &context = browse(surface);
+  auto result = context.current;
+  if(surface == Surface::Receiver) {
+    result.before = context.previousVisible;
+    result.nextCached = context.prefetched != nullptr;
+    if(result.nextCached && context.prefetchedTotal != unknownTotal) result.total = context.prefetchedTotal;
+    result.nextPending = context.prefetchPending || context.prefetchRunning;
+    if(context.prefetched)
+      for(unsigned i = 0; i < context.prefetchedCount && result.after < 3; ++i)
+        result.after += !appearsOnPage(context, context.prefetched[i]);
+  }
+  return result;
+}
+
+bool readAdjacent(unsigned generation, int index, Entry &entry)
+{
+  const std::lock_guard<std::mutex> guard(mutex);
+  const auto &context = browse(Surface::Receiver);
+  if(generation != context.current.generation) return false;
+  if(index < 0 && context.previous) {
+    index += int(context.previousVisible);
+    if(index < 0) return false;
+    for(unsigned i = 0; i < context.previousCount; ++i)
+      if((context.previousRows & (uint32_t(1) << i)) && index-- == 0) {
+        entry = context.previous[i];
+        return true;
+      }
+  } else if(index >= 0 && context.prefetched) {
+    for(unsigned i = 0; i < context.prefetchedCount; ++i)
+      if(!appearsOnPage(context, context.prefetched[i]) && index-- == 0) {
+        entry = context.prefetched[i];
+        return true;
+      }
+  }
+  return false;
+}
 NetworkStats networkStats() { return {playbackRequests.load(), memoryOrAudioDeferrals.load(), maxConnectMs.load()}; }
 
 bool read(unsigned id, unsigned index, Entry &entry, Surface surface)
@@ -635,7 +745,10 @@ void playbackEnded()
 {
   const std::lock_guard<std::mutex> guard(mutex);
   for(auto &context : contexts) invalidatePrefetch(context);
-  if(clickCount) ensureWorker();
+  auto &receiver = browse(Surface::Receiver);
+  receiver.prefetchPending = receiver.current.state == State::Ready && receiver.current.more &&
+                             receiver.current.offset <= UINT_MAX - pageSize;
+  if(clickCount || receiver.prefetchPending) ensureWorker();
 }
 
 unsigned requestStationUrl(const char *uuid)

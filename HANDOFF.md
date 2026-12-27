@@ -35,6 +35,10 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 
 ## Online katalog internetových rádií
 
+- `implemented-unverified` na zařízení. Online výpis TFT má sedm řádků, stav načítání, baterii a Wi‑Fi v hlavičce a pozici vpravo dole. Číslo používá serverové pořadí i při skrytí duplicit. Předběžný počet pro celý seznam země, žánru nebo jazyka pochází z `stationcount` a je označen `~`. Po dočtení poslední stránky se použije zjištěný počet. Při změně dotazu se uvolní staré stránky, při stránkování téhož dotazu zůstávají viditelné.
+
+- `implemented-unverified` na zařízení. Kurzor katalogu se drží poblíž středu výřezu i přes hranice stránek. Displej uchovává aktuální, předchozí a přednačtenou stránku po nejvýše 20 položkách v PSRAM. Čekání na sousední stránku se zobrazuje v seznamu. Přechod může využít už běžící přednačítání.
+
 ### Dokončení v2, etapa 4
 
 - `verified` sestavení `pio run -e universal-n8r2 -e universal-n16r8` a `git diff --check`. N8R2 má obraz 3 962 080 B, obsazenost slotu 3 900 255 B a statickou RAM 100 332 B. N16R8 má obraz 3 964 336 B, obsazenost slotu 3 902 523 B a statickou RAM 100 744 B. Protokol je v `build/inet-v2-stage4-platformio.log`.

@@ -85,6 +85,10 @@ Při poslechu katalogové stanice lze ve webu zvolit **Načíst logo stanice** n
 
 Katalog a identifikátory stanic poskytuje [Radio Browser](https://api.radio-browser.info/). Po uživatelském spuštění katalogové stanice rádio nahlásí výběr poskytovateli. Nedostupnost tohoto hlášení přehrávání nezastaví.
 
+Při otáčení enkodéru se výběr drží poblíž středu i přes hranici stránky. Displej ukazuje okolní položky z předchozí a přednačtené stránky. Když sousední stránka ještě není připravená, zobrazí se stav načítání nebo čekání na konec poslechu.
+
+V hlavičce **Radio Browser** je stav načítání, baterie a Wi‑Fi. Pozice je vpravo dole. Při otevření země, žánru nebo jazyka se jako předběžný celkový počet použije hodnota v závorce a označí se znakem `~`. Po dalším filtrování se do načtení poslední stránky zobrazí otazník.
+
 ### Ověření přerušovaného zvuku na přijímači
 
 Ve webu **Internetové rádio** porovnejte dobu posledního Stop do konce úlohy a do obnovy tuneru. Nejvyšší doby připojení zahrnují náklady uvnitř síťového SDK, včetně TLS a u ruční URL také DNS. Samostatný údaj DNS je doba ověření veřejného cíle u katalogových a importovaných URL. Maximální doba zápisu do PCM fronty zahrnuje čekání na místo ve frontě. Katalogové počty jsou od startu rádia, údaje o přehrávači se resetují při startu streamu.

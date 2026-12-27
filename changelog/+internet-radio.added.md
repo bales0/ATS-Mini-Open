@@ -1,6 +1,8 @@
 Play MP3 internet stations through Local FM in CCIR or OIRT from the main menu. The playback screen shows the station name reported by the stream when available.
 Find Radio Browser stations from the receiver or web interface and save them in the existing presets. The receiver highlights the selected catalog row. The web interface can preview and import M3U and PLS station lists and display the station logo or its download status after playback starts.
 Browse countries, genres and languages with the encoder and turn past the edge of a list to change pages. The web has separate catalog navigation, playback diagnostics and on-demand station logos.
+The highlighted item stays near the center while scrolling through catalog lists on the receiver.
+The Radio Browser screen shows seven list rows, battery and Wi-Fi, and displays the position and available total. A new search displays its loading state immediately.
 Search for stations within a country, genre or language. Export presets as PLS from the web interface and show the station logo on the receiver during playback.
 Save up to 250 internet radio presets, organize them in groups and import a playlist file from the web interface. Catalog presets can recover a broken stream address after a successful playback check.
 Internet radio reports distinct HLS errors and shows connection timings, the last reconnect reason and Stop timing in the web interface.
