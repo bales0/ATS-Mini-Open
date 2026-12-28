@@ -73,12 +73,7 @@ struct LabAudioStatus {
   bool measured, muted;
   unsigned rssi, snr;
 };
-void startLab(unsigned slot, bool tone);
-std::uint32_t labChannel();
-std::uint32_t labChannel(bool oirt);
-bool setLabChannel(std::uint32_t hz, bool oirt);
-bool labOirt();
-bool setLabBand(bool oirt);
+void startTestTone(uint32_t channel);
 unsigned localFmDeviationKhz();
 bool setLocalFmDeviationKhz(unsigned khz);
 // Read on the receiver task, alongside tuning and audio controls.

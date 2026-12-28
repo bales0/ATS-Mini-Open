@@ -804,6 +804,11 @@ std::size_t CwStream::workspaceBytes() const { return sizeof(Impl) + impl_->fftB
 CwRepair::CwRepair(CwRepairWorkspace& workspace, bool manualTone)
     : workspace_(workspace), manualTone_(manualTone) {}
 
+void CwRepair::reset(std::uint32_t epoch, std::uint64_t firstSample, bool manualTone) {
+    manualTone_ = manualTone;
+    reset(epoch, firstSample);
+}
+
 void CwRepair::reset(std::uint32_t epoch, std::uint64_t firstSample) {
     for (unsigned i = 0; i < count_; ++i) if (jobs_[i].repair) ++stats_.cancelled;
     epoch_ = epoch;

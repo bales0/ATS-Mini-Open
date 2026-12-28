@@ -51,6 +51,7 @@ struct Config {
   bool cwRepair = false;
   uint16_t cwDeepTone = UINT16_MAX; // Inherit the normal tone until DEEP gets its own choice.
   uint16_t cwAcquireUpper = 2700;
+  uint16_t cwFocusHz = 0;
   bool cwMulti = true;
   bool cwDeepMulti = false;
   bool cwDeepMultiple() const { return cwRepair && cwDeepMulti && !(cwDeepTone == UINT16_MAX ? cwTone : cwDeepTone); }
@@ -163,6 +164,8 @@ struct Snapshot {
   uint32_t spectrumGeneration;
   float rmsDbfs;
   float cwToneHz, cwWpm, cwQuality;
+  uint16_t cwFocusHz;
+  bool cwFocusFailed;
   std::array<CwChannelStatus, CwChannels> cwChannels;
   uint16_t rail;
   uint8_t head;
@@ -245,6 +248,7 @@ void invalidate();
 void setRfBusy(bool busy);
 void setDial(uint32_t hz, int sideband);
 void setCwUpper(uint16_t hz);
+bool setCwFocus(uint16_t hz);
 bool digitalMonitoring();
 void snapshot(Snapshot &output);
 unsigned stationResultsSince(uint32_t &sequence, Result *results, unsigned capacity);

@@ -110,6 +110,7 @@ public:
                                     std::uint64_t offset, std::size_t count, std::int16_t*);
     explicit CwRepair(CwRepairWorkspace& workspace, bool manualTone = false);
     void reset(std::uint32_t epoch, std::uint64_t firstSample);
+    void reset(std::uint32_t epoch, std::uint64_t firstSample, bool manualTone);
     void submit(const CwEvent&, CwStream::Sink, void* context);
     bool expire(std::uint64_t now, CwStream::Sink, void* context);
     bool work(std::uint64_t now, Reader, void* input, CwStream::Sink, void* output);
@@ -126,7 +127,7 @@ private:
     bool failed(PcmRangeStatus);
 
     CwRepairWorkspace& workspace_;
-    const bool manualTone_;
+    bool manualTone_;
     std::array<Job, 8> jobs_{};
     std::array<Hypothesis, 6> hypotheses_{};
     std::array<std::complex<float>, 3> phase_{}, rotation_{};

@@ -35,16 +35,22 @@ void drawStationMap();
 struct SolarPosition;
 enum class MapPreset { World, Fit, Detail, Europe, Azimuthal };
 struct MapView {
+  static constexpr uint32_t settleMs = 180;
   MapPreset preset = MapPreset::World;
   int control = 0, zoom = 0, east = 0, north = 0;
   bool borders = true, longPath = false;
   void nextControl();
   void adjust(int amount);
+  bool takeSettledRedraw(uint32_t now);
+  bool preview(uint32_t now);
   const char *label(bool czech = false) const;
+private:
+  uint32_t lastMotion = 0;
+  bool redrawDetail = false;
 };
 void drawDxMap(const char *title, Location origin, const Location *points, unsigned count,
-               Location selected, const MapView &view, bool drawPath = true);
-void dxMapCaption(const char *caption, const char *details, const char *controls);
+               Location selected, MapView &view, bool drawPath = true, int viewportWidth = 0);
+void dxMapCaption(const char *caption, const char *details, const char *controls, int viewportWidth = 0);
 void radarStations(Location origin, const Location *points, unsigned count, Location selected,
                    int x, int y, int radius, double scale);
 void drawWorldMap(const char *title, Location origin, const SolarPosition *sun = nullptr, bool zoom = false);

@@ -791,6 +791,12 @@ bool processRssiSnr()
 bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
 {
   if(!enc || (sleepOn() && sleepModeIdx == SLEEP_LOCKED)) return false;
+  if(contextMenu::active() && contextMenu::navigationOpen()) {
+    if(pressed) return false;
+    contextMenu::navigate(enc, false);
+    elapsedSleep = elapsedCommand = millis();
+    return true;
+  }
 #ifdef ATS_ADC1_MOD
   if(digitalContextActive()) {
     if(pressed) return false;
@@ -814,7 +820,6 @@ bool handleRotation(int16_t enc, int16_t accelerated, bool pressed)
 #ifdef ATS_UNIVERSAL
       case CMD_STREAM_DIAG:
 #ifdef ATS_LOCAL_FM_LAB
-      case CMD_LOCAL_FM_LAB:
       case CMD_LOCAL_FM_DEV:
 #endif
         changed = rotateInternetRadioHeld(enc);
@@ -873,6 +878,10 @@ bool handleClick(bool shortPress)
 {
   const uint16_t shortcut = dialVolume ? CMD_TUNE : CMD_VOLUME;
   elapsedSleep = elapsedCommand = millis();
+  if(contextMenu::active() && contextMenu::navigationOpen()) {
+    contextMenu::navigate(0, shortPress, shortPress ? contextMenu::Hold::Short : contextMenu::Hold::None);
+    return true;
+  }
 #ifdef ATS_ADC1_MOD
   if(digitalContextActive()) {
     digitalContextInput(0, 0, shortPress);
@@ -947,18 +956,50 @@ void loop()
   {
     using contextMenu::Action;
     auto action = Action::None;
-    if(encCount) {
-      if(!button.isPressed) action = contextMenu::radioState.rotate(encCount);
+    if(contextMenu::navigationOpen()) {
+      if(!button.isPressed)
+        contextMenu::navigate(encCount, button.wasShortPressed,
+                              button.wasShortPressed ? contextMenu::Hold::Short : contextMenu::Hold::None);
+    } else if(encCount) {
+      if(!button.isPressed) action = contextMenu::radioState.rotate(encCount, contextMenu::radioAvailability());
+      else if(contextMenu::radioState.tuning()) {
+        if(!contextMenu::radioState.digitTuning()) resetFreqInputPos();
+        contextMenu::radioState.selectDigit();
+        doSelectDigit(encCount);
+      }
     } else if(button.wasShortPressed) contextMenu::radioState.back();
     else action = contextMenu::radioState.click();
     const int16_t amount = encoderAcceleration ? encCountAccel : encCount;
     switch(action) {
       case Action::None: break;
-      case Action::Tune: doTune(amount ? amount : encCount); prefsRequestSave(SAVE_CUR_BAND); break;
+      case Action::Tune:
+        if(contextMenu::radioState.digitTuning()) {
+          if(doDigit(encCount)) prefsRequestSave(SAVE_CUR_BAND);
+        } else {
+          doTune(amount ? amount : encCount);
+          prefsRequestSave(SAVE_CUR_BAND);
+        }
+        break;
       case Action::Volume: doVolume(amount ? amount : encCount); break;
       case Action::Mute: muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN)); break;
-      case Action::Frequency: resetFreqInputPos(); currentCmd = CMD_FREQ; break;
-      case Action::Tools: currentCmd = CMD_MENU; break;
+      case Action::Agc: contextMenu::openNavigation(contextMenu::Page::Agc); break;
+      case Action::Bandwidth: contextMenu::openNavigation(contextMenu::Page::Bandwidth); break;
+      case Action::Avc: if(currentMode != FM) currentCmd = CMD_AVC; break;
+      case Action::Band: currentCmd = CMD_BAND; break;
+      case Action::Mode: currentCmd = CMD_MODE; break;
+      case Action::Squelch: currentCmd = CMD_SQUELCH; break;
+      case Action::SoftMute: if(currentMode != FM) currentCmd = CMD_SOFTMUTE; break;
+      case Action::Vfo: contextMenu::openNavigation(contextMenu::Page::Vfo); break;
+      case Action::Step: currentCmd = CMD_STEP; break;
+      case Action::Decoders:
+        if(contextMenu::radioAvailability() & contextMenu::radioItemBit(contextMenu::Item::Decoders))
+          contextMenu::openNavigation(contextMenu::Page::Decoders);
+        break;
+      case Action::Settings: contextMenu::openNavigation(contextMenu::Page::Settings); break;
+      case Action::InternetRadio:
+      case Action::Seek:
+      case Action::Scan:
+      case Action::Memory: contextMenu::openMainItem(action); break;
       case Action::Sleep: sleepOn(true); break;
     }
     elapsedSleep = elapsedCommand = millis();
@@ -969,7 +1010,13 @@ void loop()
   else if(!rotatedDuringPress && button.isLongPressed && !physicalLongHandled)
   {
     physicalLongHandled = true;
-    if(!sleepOn() && currentCmd == CMD_STATION_INFO && dx::controlStationMap()) needRedraw = true;
+    if(contextMenu::radioEditor()) {
+      currentCmd = CMD_NONE;
+      needRedraw = true;
+    } else if(contextMenu::active() && contextMenu::navigationOpen()) {
+      contextMenu::navigate(0, true, contextMenu::Hold::Long);
+      needRedraw = true;
+    } else if(!sleepOn() && currentCmd == CMD_STATION_INFO && dx::controlStationMap()) needRedraw = true;
     else
 #ifdef ATS_ADC1_MOD
     if(digitalContextActive()) {
@@ -1017,7 +1064,7 @@ void loop()
 #ifdef ATS_UNIVERSAL
   if((currentCmd != CMD_STREAM_DIAG
 #ifdef ATS_LOCAL_FM_LAB
-      && currentCmd != CMD_LOCAL_FM_LAB
+      && currentCmd != CMD_LOCAL_FM_DEV
 #endif
      ) || sleepOn())
   {
@@ -1049,7 +1096,7 @@ void loop()
   // Disable commands control
   if((currentTime - elapsedCommand) > ELAPSED_COMMAND)
   {
-    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN && currentCmd != CMD_MEMORY
+    if(currentCmd != CMD_NONE && currentCmd != CMD_SEEK && currentCmd != CMD_SCAN
        && currentCmd != CMD_ETM && currentCmd != CMD_STATION_INFO
        && currentCmd != CMD_WEATHER && currentCmd != CMD_HF_CONDITIONS
 #ifdef ATS_ADC1_MOD
@@ -1059,7 +1106,7 @@ void loop()
        && currentCmd != CMD_STREAM_DIAG
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-       && currentCmd != CMD_LOCAL_FM_LAB
+       && currentCmd != CMD_LOCAL_FM_DEV
 #endif
       )
     {
@@ -1142,6 +1189,8 @@ void loop()
 
   // Expire status messages even when no other display content changes.
   needRedraw |= statusTick(millis());
+  contextMenu::adoptLegacyMenu();
+  needRedraw |= contextMenu::tick(millis());
 
   // Redraw screen if necessary
   if(needRedraw) drawScreen();

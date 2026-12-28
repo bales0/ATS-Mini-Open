@@ -70,6 +70,7 @@ struct Session {
   std::atomic<uint32_t> generation{0};
   std::atomic<uint32_t> dial{0};
   std::atomic<uint16_t> cwUpper{2700};
+  std::atomic<uint32_t> cwFocusCommand{0}; // Tone and revision, written by the receiver loop.
   std::atomic<uint32_t> settleSince{0};
   std::array<int16_t *, StreamBuffers> buffers{};
   std::array<std::atomic<bool>, StreamBuffers> owned{};
@@ -1387,7 +1388,7 @@ struct CwFollowUp {
   std::unique_ptr<ats::CwRepairWorkspace, decltype(&std::free)> scratch;
   ats::CwRepair repair;
   std::unique_ptr<ats::CwAcquisition> acquisition;
-  const bool multiple;
+  bool multiple;
   struct Lane {
     CwChannelStatus status{};
     uint64_t published = 0;
@@ -1814,6 +1815,8 @@ void decoderTask(void *) {
   uint32_t previousGeneration = 0;
   bool havePrevious = false;
   bool cwNewLine = true;
+  uint32_t seenCwFocus = 0;
+  uint16_t activeCwFocus = 0;
   const auto overlap = isTextWindow(cfg.mode) ? ats::textWindowPlan(Rate, isPsk(cfg.mode)).overlap() : 0;
   try {
     if(isFt(cfg.mode)) {
@@ -2033,7 +2036,43 @@ void decoderTask(void *) {
           output.packetMalformed = stats.malformed;
           portEXIT_CRITICAL(&snapshotLock);
         } else if(cw) {
-          if(!continuous) {
+          const uint32_t focusCommand = session.cwFocusCommand.load();
+          bool focusChanged = false;
+          if(focusCommand != seenCwFocus) {
+            seenCwFocus = focusCommand;
+            const uint16_t focus = focusCommand;
+            const auto upper = session.cwUpper.load();
+            bool failed = focus && (focus < ats::CwAcquisition::minTone || focus > upper);
+            if(!failed && focus != activeCwFocus) {
+              const float tone = focus ? focus : cfg.cwTone;
+              try {
+                auto stream = std::make_unique<ats::CwStream>(Rate, tone, cfg.cwWpm,
+                                                               !focus && cfg.cwMultiple(), true, upper);
+                std::unique_ptr<ats::CwAcquisition> acquisition;
+                if(cwFollowUp && cwFollowUp->acquisition)
+                  acquisition = std::make_unique<ats::CwAcquisition>(tone, cfg.cwWpm, upper,
+                                                                     !focus && cfg.cwDeepMultiple());
+                cw = std::move(stream);
+                if(cwFollowUp) {
+                  cwFollowUp->repair.reset(window.generation, window.sampleIndex, tone != 0);
+                  cwFollowUp->multiple = !focus && cfg.cwDeepMultiple();
+                  cwFollowUp->acquisition = std::move(acquisition);
+                  cwFollowUp->latest = {};
+                }
+                activeCwFocus = focus;
+                focusChanged = true;
+              } catch(const std::bad_alloc &) {
+                failed = true;
+              }
+            }
+            portENTER_CRITICAL(&snapshotLock);
+            if(session.requested && window.generation == session.generation) {
+              output.cwFocusHz = activeCwFocus;
+              output.cwFocusFailed = failed;
+            }
+            portEXIT_CRITICAL(&snapshotLock);
+          }
+          if(!continuous || focusChanged) {
             const auto upper = session.cwUpper.load();
             cw->setUpperTone(upper);
             cw->reset(window.sampleIndex);
@@ -2092,7 +2131,7 @@ void decoderTask(void *) {
             if(result.text.empty()) continue;
             const auto time = window.sampleUs + (int64_t(result.end) - int64_t(window.sampleIndex)) * Microseconds / Rate;
             reportSignal(window.generation, Signal::Data, end, 450000);
-            const bool multi = cfg.cwMultiple();
+            const bool multi = !activeCwFocus && cfg.cwMultiple();
             publish(window, result.toneHz, 0, NAN, result.wpm, result.text, time, 18, false, NAN,
                     result.quality, NAN, multi ? !result.first : !cwNewLine, nullptr, multi ? i + 1 : 0);
             cwNewLine = false;
@@ -2331,6 +2370,7 @@ bool start(const Config &config) {
   clearResources();
   session.config = config;
   session.cwUpper = config.cwAcquireUpper;
+  session.cwFocusCommand = config.cwFocusHz;
   session.settleSince = millis();
   session.rfBusy = false;
   takeOverflow();
@@ -2439,6 +2479,14 @@ void setDial(uint32_t hz, int sideband) {
   session.dial = (hz << 2) | uint32_t(sideband + 1);
 }
 void setCwUpper(uint16_t hz) { session.cwUpper = hz; }
+
+bool setCwFocus(uint16_t hz) {
+  if(!session.requested || session.config.mode != Mode::Cw ||
+     (hz && (hz < ats::CwAcquisition::minTone || hz > session.cwUpper.load()))) return false;
+  const uint32_t revision = (session.cwFocusCommand.load() + 0x10000u) & 0xffff0000u;
+  session.cwFocusCommand = revision | hz;
+  return true;
+}
 
 bool digitalMonitoring() {
   if(!session.requested || session.rfBusy || !session.capturing) return false;

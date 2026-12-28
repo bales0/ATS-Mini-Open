@@ -268,7 +268,8 @@ void receiverAudioRefresh(bool reconfigured) {
   const bool hard = rfMute || (!audio.capture && (audio.manual || audio.squelch));
   const bool ampOff = rfMute || listenMute;
   if(ampOff || audio.hard != hard || reconfigured) digitalWrite(PIN_AMP_EN, !AMP_ENABLE_LEVEL);
-  const int level = audio.capture && volume == 0 ? 20 : volume;
+  // Keep the ADC level stable when the volume knob only mutes the speaker.
+  const int level = audio.capture && volume == 0 ? (audio.lastVolume > 0 ? audio.lastVolume : 20) : volume;
   if(reconfigured || audio.lastVolume != level) {
     if(audio.lastVolume >= 0 && audio.lastVolume != level) digitalDiscontinuity();
     rx.setVolume(level);

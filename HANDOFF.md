@@ -52,6 +52,74 @@ Obnova navazuje na zálohu `main` v commitu `c388f4ea74ebc658996464b300f9ac9c2a6
 - `verified` hostitelský test modelu panelu a geometrie, čtyři parsery, CTest 2/2 a replay existujících WAV přes referenční hostitelské dekodéry. Replay pokrývá dostupné sady včetně CW x3, FT, SSTV, WEFAX a datových dekodérů. SHA-256 všech 41 vytvořených rastrů souhlasí s etapou A. Log `build/context-ui-c-replay.log`.
 - `blocked` offline `prek` kvůli chybějícímu `furo`. Fyzická zkouška panelu, ztlumení a kontinuity ADC, obnova nominálního ladění WEFAX a provozní časování zůstávají k ověření na přijímači.
 
+## Kontextové ovládání, skupiny nabídek a výběr dekodérů
+
+- Lokální `main` navazuje na `3e496e05`. [Obsluha panelu](docs/source/manual.md#settings-menu)
+- `implemented-unverified` v režimu **Context menu**. Skupiny přijímače, zvuku, stanic a nastavení používají stejný postranní panel. Podnabídky se vracejí přes **Zpět** nebo podržení. Delší název se posouvá ve vybraném řádku, číslo či šipka zůstává na místě. **Decoders** otevírá seznam a výběr přejde na připravenou obrazovku dekodéru. Nastavení přijímače a výkonné akce používají dosavadní obsluhy.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 915 339 B a statickou RAM 100 532 B. N16R8 má ve slotu 3 917 603 B a statickou RAM 100 944 B. Log `build/context-ui-menu-platformio-final.log`.
+- `verified` stávající hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Na zařízení zbývá ověřit čitelnost posunu a návrat z editorů.
+
+## Kontextové ovládání, kompaktní panel a ladění po číslicích
+
+- `implemented-unverified` panel má šířku 100 px a jednotný font 6 × 8 px. Pracovní plocha má 220 px. Dlouhé názvy se posouvají ve vybraném řádku.
+- `implemented-unverified` nastavení zastaveného dekodéru se zobrazí v panelu. Nabízí parametry vybraného režimu a použitelné volby waterfallu. Volba jazyka je v obecných nastaveních. Při aktivním **Ladění** vybírá stisk s otočením číslici a běžné otočení ladí zobrazeným krokem. Samostatnou položku **Frekvence** nahradilo toto gesto.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 917 159 B a statickou RAM 100 556 B. N16R8 má ve slotu 3 919 447 B a statickou RAM 100 952 B. Log `build/context-ui-compact-platformio-final.log`.
+- `verified` stávající hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Na zařízení zbývá ověřit čitelnost a práci s enkodérem při výběru číslice v AM, SSB a FM.
+
+## Kontextové ovládání, editory a testovací tón
+
+- `implemented-unverified` AGC a šířka filtru jsou přímo v hlavním panelu. Běžné editory přijímače a systému používají postranní panel a stávající obsluhy hodnot. Dekodéry používají angličtinu bez přepínače jazyka.
+- `implemented-unverified` nástroj **1 kHz test tone** je v nastavení internetového rádia. Používá zvolený kanál nebo výběr volného kanálu v režimu Auto. Vyžaduje samostatné potvrzení startu a končí po třech sekundách. Původní volby FM LAB a samostatné preference jeho kanálů se už nepoužívají.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 913 351 B a statickou RAM 100 540 B. N16R8 má ve slotu 3 915 635 B a statickou RAM 100 952 B. Log `build/context-ui-settings-platformio-final.log`.
+- `verified` hostitelský test modelu panelu a CTest 2/2 včetně kontroly průběhu Local FM. `blocked` offline `prek` kvůli chybějícímu `furo`. Nahrávání do rádia a zkouška tónu na zařízení zůstávají k ověření.
+
+## Kontextové ovládání, volba filtru a kompaktní mapa
+
+- `implemented-unverified` AGC používá volby **On** a **Off**, s ručním útlumem pod **Off** v AM a FM. **Bandwidth** zobrazuje seznam filtrů aktuální modulace a nastavuje až potvrzenou hodnotu. AVC, pásmo, modulace, šumová brána, SoftMute, VFO a krok jsou přímo v hlavním posuvném panelu. Kopie VFO má vlastní potvrzení.
+- `implemented-unverified` panel má šířku 88 px. Zelená značí aplikovanou hodnotu nebo aktivní editaci. Mapa dekodéru má vedle panelu 216 × 84 px, na celé ploše 288 × 112 px. **View** přepíná pohled, **Map control** vybírá a nastavuje mapový nástroj. Databázové dohledání vybrané stanice se při otáčení odkládá do ustálení výběru. Hlasitost je v panelu viditelná a mění se po zastavení.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 915 895 B a statickou RAM 100 596 B. N16R8 má ve slotu 3 918 163 B a statickou RAM 101 008 B. Log `build/context-ui-map-platformio-final.log`.
+- `verified` hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Skutečná odezva, geometrie a ovládání mapy zůstávají k ověření na displeji.
+
+## Hlasitost při příjmu a výběr tónu CW
+
+- `implemented-unverified` v kontextovém panelu funguje **Volume** i za běhu. Panel ukáže požadovanou hodnotu okamžitě a změnu zisku sloučí po 180 ms bez otáčení. Při hlasitosti nula se vypne reproduktor a vstup ADC používá poslední nenulovou úroveň. Nenulová změna zisku používá původní signalizaci diskontinuity a může přerušit synchronizaci nebo rozpracovaný obraz.
+- `implemented-unverified` **CW focus** přidává posuvné okénko do spektra s krokem 10 Hz. Potvrzení přepne na jednokanálové dekódování vybraného tónu na hranici PCM bloku. AUTO DEEP se přizpůsobí vybranému tónu se stávajícím pracovním prostorem. **Clear focus** obnoví předchozí profil. Při změně výběru se neruší zachycený PCM kruh.
+- `verified` v hostitelské směsi 613 Hz a 913 Hz vybral pevný detektor při nastavení 610 Hz zprávu „CQ TEST“ a při 910 Hz zprávu „HELLO“. Kontrola pokrývá pevný detektor. Přepnutí při příjmu a zisk tuneru zbývá změřit na zařízení. `blocked` offline `prek` kvůli chybějícímu `furo`.
+- `verified` kompletní replay rozbalených WAV s nově sestaveným hostitelským dekodérem. Všech 41 obrazových výstupů se shoduje SHA-256 s etapou A. Prošel hostitelský test modelu panelu a CTest 2/2. Log `build/context-ui-cw-focus-replay.log`.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 917 927 B a statickou RAM 100 644 B. N16R8 má ve slotu 3 920 195 B a statickou RAM 101 056 B. Log `build/context-ui-cw-focus-platformio-final.log`.
+
+## Kontextové ovládání, volby ze seznamu
+
+- `implemented-unverified` pásmo, modulace, krok, systémové volby, FM kanál a výčtové parametry dekodérů se vybírají ze seznamu. Otočení vybírá a klik aplikuje. Číselné editory mění hodnotu přímo.
+- `implemented-unverified` **View** v režimech FT a dalších staničních dekodérech má vlastní seznam. **Map control** nabízí Auto Fit, pevné pohledy, zoom a posun, hranice a délku trasy. Auto Fit zohledňuje přijaté polohy a známou polohu přijímače. Spodní nápovědy a opakovaný popis režimu byly z kontextových dekodérů odebrány.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 921 559 B a statickou RAM 100 692 B. N16R8 má ve slotu 3 923 823 B a statickou RAM 101 104 B. Log `build/context-ui-lists-platformio.log`.
+- `verified` hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Na přijímači zbývá ověřit čitelnost seznamů, potvrzování hodnot a kreslení Auto Fit.
+
+## Hlavní panel, odezva mapy a akcelerace CW Focus
+
+- `implemented-unverified` v hlavním panelu jsou přímo **Decoders**, **Internet radio**, **Seek**, **Scan**, **Memory** a **Settings**. Dostupnost dekodérů a internetového rádia odpovídá variantě sestavení a audio zapojení.
+- `implemented-unverified` při změně měřítka nebo polohy používá mapa rychlý náhled s podkladem a body. Hranice a trasa se dokreslí po 180 ms bez změny. CW Focus používá akcelerované kroky enkodéru, pokud je akcelerace zapnutá. Hodnota kroku je 10 Hz při pomalém otáčení.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 922 015 B a statickou RAM 100 708 B. N16R8 má ve slotu 3 924 299 B a statickou RAM 101 120 B. Log `build/context-ui-map-preview-platformio.log`.
+- `verified` hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Skutečná latence vykreslení a otáčení enkodéru zbývají změřit na přijímači.
+
+## Jediné rozložení přijímače
+
+- `implemented-unverified` přijímač používá hlavní obrazovku s kontextovým panelem. Volba rozložení byla odebrána z panelu a webu. Dříve uložený klíč `UILayout` se při startu ignoruje. Seek, Scan a Memory používají postranní panel. Graf Scan se přepočítá na šířku pracovní plochy.
+- `implemented-unverified` výběr má větší obrys a editace dvojitý zelený obrys. **Mode** ukazuje aktuální modulaci pro FM, AM, USB i LSB.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 916 547 B a statickou RAM 100 700 B. N16R8 má ve slotu 3 918 811 B a statickou RAM 101 112 B. Log `build/context-ui-single-platformio-final.log`.
+- `verified` hostitelský test modelu panelu a CTest 2/2. `blocked` offline `prek` kvůli chybějícímu `furo`. Zobrazení a fyzické ovládání zbývají ověřit na přijímači.
+
+## Paměti v hlavním panelu
+
+- `implemented-unverified` seznam 99 slotů používá kontextový panel. Otáčení pouze vybírá slot. Klik naladí obsazený slot nebo uloží aktuální stanici do prázdného slotu. Podržení na obsazeném slotu otevře mazání s výchozí volbou **Back**.
+- `implemented-unverified` podmíněný zápis pod zámkem pamětí chrání slot při změně z webu nebo dálkového ovládání mezi výběrem a potvrzením. Formát uložených pamětí zůstává stejný. Fyzické ovládání zbývá ověřit na přijímači.
+- `verified` PlatformIO `universal-n8r2` a `universal-n16r8`. N8R2 má ve slotu 3 916 771 B a statickou RAM 100 732 B. N16R8 má ve slotu 3 919 191 B a statickou RAM 101 144 B. Prošly také hostitelský test modelu panelu a CTest 2/2. Log `build/context-ui-memory-platformio.log`. `blocked` offline `prek` kvůli chybějícímu `furo`.
+
+### Automatický poslech při procházení pamětí
+
+- `implemented-unverified` otočení ladí obsazený slot a prázdný slot obnoví výchozí stanici. Klik zavře seznam. Podržení 0,5 až 2 s uloží výchozí stanici do zvoleného slotu. Podržení přes 2 s otevře potvrzení výmazu s výchozí volbou **Back**. Používají se stávající zápisové ochrany pamětí.
+- `verified` oba profily PlatformIO, hostitelský test modelu panelu a CTest 2/2. Flash N8R2 3 917 099 B, N16R8 3 919 519 B. Log `build/context-ui-memory-preview-platformio.log`. `blocked` offline `prek` kvůli chybějícímu `furo`.
+
 ## Online katalog internetových rádií
 
 - `implemented-unverified` na zařízení. Online výpis TFT má sedm řádků, stav načítání, baterii a Wi‑Fi v hlavičce a pozici vpravo dole. Číslo používá serverové pořadí i při skrytí duplicit. Předběžný počet pro celý seznam země, žánru nebo jazyka pochází z `stationcount` a je označen `~`. Po dočtení poslední stránky se použije zjištěný počet. Při změně dotazu se uvolní staré stránky, při stránkování téhož dotazu zůstávají viditelné.

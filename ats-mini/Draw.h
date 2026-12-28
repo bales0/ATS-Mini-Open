@@ -34,7 +34,7 @@
 
 void drawMessage(const char *msg);
 void drawZoomedMenu(const char *text);
-void drawScanGraphs(uint32_t freq); // Hz
+void drawScanGraphs(uint32_t freq, int width); // Hz
 void drawScreen();
 
 void drawWiFiIndicator(int x, int y);
@@ -49,9 +49,6 @@ void drawStereoIndicator(int x, int y, bool stereo = true);
 bool drawStatus(int x, int y, bool compact = false);
 void drawRadioText(int y, int ymax, int center = 160, bool compact = false);
 void drawScale(uint32_t freq, int width = 320); // Hz
-
-void drawLayoutDefault();
-void drawLayoutSmeter();
 
 void drawAbout();
 void drawAboutHelp(uint8_t arrow);

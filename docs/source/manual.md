@@ -2,67 +2,36 @@
 
 ## Main screen
 
-![](_static/screenshot-main.png)
+The main screen shows the tuned frequency, signal meter and tuning scale beside the right-hand menu. The top bar shows the band, modulation and active VFO, along with settings save, Bluetooth, Wi-Fi and battery indicators. The hardware LED at the bottom of the receiver indicates charging.
 
-* **RSSI meter** (top left corner), also serves as a mono/stereo indicator in FM mode (one/two rows).
-* **Settings save icon** (right after the RSSI meter). The settings are saved to non-volatile memory after 10 seconds of inactivity.
-* **Bluetooth icon** (right after the save icon). Different colors indicate the connection status.
-* **Wi-Fi icon** (top right area near the battery). Different colors indicate the connection status.
-* **Battery status** (top right corner). It doesn't show the voltage when charged, see [#36](https://github.com/esp32-si4732/ats-mini/issues/36#issuecomment-2778356143). The only indication that the battery is charging is the hardware LED on the bottom of the receiver, which turns ON during charging.
-* **Band name and modulation** (VHF & FM, top center). The rounded **A** or **B** indicator after the mode shows the active VFO slot. See the [Bands table](#bands-table) for more details.
-* **Info panel** (the box on the left side), also **Menu**. The parameters are explained in the [Menu](#menu) section. It can also show the current time, or the date and time after a successful synchronization. When Off Timer is enabled, this row alternates with the remaining time as **Zzz: hh:mm**. If the clock is not set, only the countdown is shown.
-* **Frequency** (center of the screen).
-* **FM station name** (RDS PS) or **frequency name** (right below the frequency). A frequency name appears for some popular frequencies like FT8, SSTV, CB channels, or a shortwave [schedule](#schedule). Can also display current **menu option** using a bigger font when the Zoom Menu setting is enabled.
-* **Tuning scale** (bottom of the screen). Can be replaced with additional RDS fields (RT, PTY) when extended RDS is enabled, or RSSI/SNR graphs in Scan mode.
+The FM tuning scale follows **FM Range**. **OIRT/CCIR** shows the two ranges with a short gap between them. In **Scan**, RSSI and SNR graphs use the tuning scale area.
 
-In both layouts, the FM tuning scale follows **FM Range**. **OIRT/CCIR** shows the two ranges with a short gap between them.
-
-FM station names and RadioText support European accents, Greek and Cyrillic at their regular text sizes. Unsupported characters display as a question mark.
-
-## Alternative UI
-
-![](_static/screenshot-smeter.png)
-
-The differences are:
-
-* **Stereo indicator** is on the right side of the VFO indicator.
-* **Tuning scale** (right under the station name). Numbers on the left & right sides are the band limits.
-* **S/N Meter** (in dB). The range is 0...127 and the visual indicator linearly displays this range.
-* **RSSI & S-Meter** (the number is in dBµV, the meter is in S-points). Please note that the RSSI range is also 0...127 (no negative values) and according to [these tables](https://dl4zao.de/_downloads/Dezibel.pdf) any values below S4 on HF (rssi < 4) and below S7 on VHF (rssi < 2) are bogus. Thus it is very far from being precise, and also depends on the antenna impedance.
-
-Both meters can be replaced with additional RDS fields (RT, PTY) when extended RDS is enabled, or RSSI/SNR graphs in Scan mode.
+FM station names and RadioText support European accents, Greek and Cyrillic. Unsupported characters display as a question mark.
 
 ## Controls
 
-Controls are implemented through the encoder knob:
+| Gesture | Result |
+| --- | --- |
+| Turn | Tune, move the menu cursor or adjust an active value. |
+| Click (under 0.5 s) | Switch from tuning to the menu, open an item or confirm a choice. |
+| Hold for 0.5 to 2 s | Go back or perform the action shown by the current tool. |
+| Hold for more than 2 s | Sleep or wake from the main screen. |
+| Hold and turn while tuning | Select a frequency digit. Release and turn to tune at the displayed step. |
 
-| Gesture                | Result                                                                |
-|------------------------|-----------------------------------------------------------------------|
-| Rotate                 | Tunes frequency or adjusts volume in VFO mode, navigates menus, adjusts parameters.                  |
-| Click (<0.5 sec)       | Opens menu, selects.                                                  |
-| Short press (>0.5 sec) | Selects the other dial function in VFO mode, context-dependent action in other modes. |
-| Long press (>2 sec)    | Sleep on/off.                                                         |
-| Press and rotate       | Direct frequency input mode, fine tuning in Seek mode.                |
-
-### Direct frequency input mode
-
-* Press and rotate the encoder to select the step (digit or "half-digit").
-* Rotate the encoder to adjust the frequency.
-* Use short press to align frequency to the current step.
-* To exit the mode, click the encoder or wait for a couple of seconds.
+**Fullscreen** expands the tuning display. Click to restore the panel.
 
 ## Menu
 
-The menu can be invoked by clicking the encoder button and is closed automatically after a couple of seconds.
+Click the encoder to select an item in the right-hand panel.
 
 * **Mode** - FM (only available on the VHF band); LSB, USB, AM (available on other bands). The receiver doesn't support the NFM mode (on any band, including the CB) due to limitations of the SI4732 chip.
 * **Band** - List of [Bands](#bands-table).
-* **Volume** - Hold the highlighted menu item for half a second to switch the main dial between frequency (default) and volume. The radio confirms and remembers the choice. An inverted **Vol:** label means the dial controls volume. A short press on the main screen selects the other function until you click or it times out. Click the Volume menu item to adjust volume from 0 (silent) to 63 (max). The headphone volume level can be low (compared to the built-in speaker) due to limitation of the initial hardware design. Use short press to mute/unmute.
-* **VFO A/B** - Click to switch between two tuning slots, or short press (>0.5 sec) to copy the active slot into the inactive slot without switching. Both actions return to the main screen. Each slot remembers its frequency (including SSB fine tuning), band, mode, step, and bandwidth. Tuning and memory recall affect only the active slot; other settings and memory slots are shared. Both slots and the active selection are saved after 10 seconds of inactivity. Initially, both slots contain the current tuning position.
+* **Volume** - Click to adjust volume from 0 to 63. Use **Mute** to silence the speaker.
+* **VFO A/B** - Choose a tuning slot or select **Copy VFO** and confirm the copy. Each slot remembers its frequency, band, mode, step and bandwidth. Other settings and memory slots are shared.
 * **Step** - Tuning step (not every step is available on every band and mode).
 * **Seek** - Seek up or down on AM/FM, normal tuning on LSB/USB (hardware seek function is not supported by SI4732 on SSB). Rotate or click the encoder to stop the seek. Use short press to switch between the seek and [schedule](#schedule) modes. Use press and rotate for manual fine tuning.
 * **Scan** - Scan a frequency range and plot the RSSI (S) and SNR (N) graphs (unfortunately, these metrics are almost meaningless in SSB modes due to SI4732 patch limitations). Both graphs are normalized to 0.0 - 1.0 range. While the Scan mode is active, short press the encoder for 0.5 seconds to rescan. To abort a running scan process click or rotate the encoder.
-* **Memory** - 99 slots to store favorite frequencies. Named slots show their name instead of the frequency and mode in the menu. A matching name also appears below the tuned frequency; a received RDS station name takes priority. Short press (>0.5 sec) on an empty slot to store the current frequency, short press to erase a slot, switch between stored slots by rotating the encoder, click to exit the menu. Edit memory slots using the receiver's **Memory** page over [Wi-Fi](#wi-fi) or via [remote control](remote.md). For older firmware, use the [legacy USB memory editor](memory.md).
+* **Memory** - Turn to tune through 99 slots in the right-hand panel. Empty slots return to the station tuned when you opened the list. Click a slot to return to the main panel. Hold the encoder for 0.5 to 2 seconds to save the opening station into the selected slot. To erase an occupied slot, hold for over 2 seconds, select **Delete**, and click to confirm. Edit slot names on the receiver's **Memory** page over [Wi-Fi](#wi-fi) or via [remote control](remote.md).
 * **Squelch** - mute the speaker when the selected RSSI (dBuV) or SNR (dB) level is lower than the defined threshold. The setting is saved separately for each mode (FM, LSB, USB, AM). When Off, short press the encoder button to switch between RSSI and SNR. When enabled, short press turns squelch Off. Unlikely to work in SSB mode.
 * **Bandwidth** - Selects the bandwidth of the channel filter.
 * **AGC/ATTN** - Automatic Gain Control (on/off) or Attenuation level. The attenuator is not applicable to SSB mode.
@@ -79,11 +48,14 @@ The menu can be invoked by clicking the encoder button and is closed automatical
 * **Sleep Mode** - Locked - lock the encoder rotation during sleep; Unlocked - allow the selected dial function while the screen is off; CPU Sleep - the maximum power saving mode. With the display being on, default brightness, and Wi-Fi the power consumption is about 170mA, without Wi-Fi 100mA, Locked/Unlocked modes draw about 70mA, CPU sleep mode draws about 40mA.
 * **Off Timer** - Short press the menu entry to shut down immediately into deep sleep, or click to adjust the timer (5–240 minutes, in 5-minute steps). While adjusting, turn the encoder to start or restart the timer; short press to disable it (Off). The remaining time alternates with the date and time in the info panel. The timer works during sleep and restarts on each power-up. After shutdown, cycle the power switch or press reset to restart the receiver. This is not a true power-off state: the receiver still draws some current.
 * **Theme** - Color theme.
-* **UI Layout** - Select **Default**, **S-Meter**, or **Context menu**. The context layout adds a right-hand panel to the main radio screen. Turn the encoder to tune. Click to switch to the panel, then turn to select an item and click to open it. **Tune** and **Volume** stay active until you click or go back. **Frequency** and **Tools** open the existing frequency editor and main menu. **Fullscreen** restores the panel on a click. **Sleep** puts the receiver to sleep.
 
-On the **Digital audio** screen, the context panel provides **Start**, **Stop**, **Decoder**, and **Settings**. Click **Tune** for 10 Hz steps in CW with USB or LSB. Use **History** to browse the received results and **CW channel** to focus on one of the three colored channels. **View** cycles through the available spectrum and station views. **Fullscreen** expands text, maps, and image previews. Click to return to the panel. When the map is open, turn to use the current map tool. Return to the panel and select **Next map tool** to switch tools.
+**AGC**, **Bandwidth**, **AVC**, **Band**, **Mode**, **Squelch**, **SoftMute**, **VFO A/B** and **Step** open directly from the main panel. For a list of values, turn to highlight an option and click to apply it. **Back** closes the list. Numeric settings adjust as you turn. **AGC** offers **On** and **Off**. With AGC off in AM or FM, open **Manual attenuation** to set the gain separately. AVC and SoftMute are available in AM and SSB. **Settings** contains system options such as USB, TCP and calibration.
 
-During reception you can mute the speaker and change views. Set **Volume** and decoder parameters before starting or after stopping. This avoids interrupting the audio fed to the decoder. WEFAX shows the nominal RF frequency and the dial after automatic offset, and **Save and stop** keeps the received image. Use **Back** from a stopped decoder to return to the receiver.
+Open **Decoders** and select a decoder from the list. Click **Start** when ready to receive. While stopped, **Decoders** opens the list again and **Settings** shows the selected decoder's options in the same panel. Click a setting to open its choice list or numeric editor. Click **Tune** for 10 Hz steps in CW with USB or LSB. Use **History** to browse received results and **CW channel** to select a colored channel. **View** lists the spectrum, station list and map when available. The map appears beside the panel. **Map control** lists presets, zoom and pan, borders and path. **Auto Fit** adjusts the map to show the received locations and the receiver's position when known. The map redraws borders and the path after you stop turning. **Fullscreen** expands text, maps and image previews. Click to return to the panel.
+
+During reception you can mute the speaker, adjust **Volume** and change views. The receiver applies the volume after a short pause in turning. A gain change can interrupt synchronization or an image. Set the other decoder parameters before starting or after stopping. WEFAX shows the nominal RF frequency and the dial after automatic offset, and **Save and stop** keeps the received image. Use **Back** from a stopped decoder to return to the receiver.
+
+In CW, select **CW focus** and turn to move the box on the audio spectrum in 10 Hz steps. With **Enc. Accel.** enabled, turning quickly moves the box farther. Align it with the station's tone and click to decode that tone. **Clear focus** restores the decoder's previous tone selection. The receiver frequency and the audio sent to the speaker are unaffected by the box.
 * **Zoom Menu** - Enlarge the selected item and show menu and info panel text in uppercase. Memory slot names keep their original spelling.
 * **Scroll Dir.** - Menu scroll direction for clockwise encoder turn.
 * **Enc. Accel.** - Increase tuning and adjustment speed when turning the encoder quickly (On by default). Disable for a constant step per click.
@@ -104,15 +76,17 @@ During reception you can mute the speaker and change views. Set **Volume** and d
 
 ## SSTV reception
 
-Open **Digital audio → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. Set **SSTV without VIS** to **AUTO** to start receiving a partial image after several consistent lines. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
+Open **Decoders → SSTV**. **AUTO DEEP** can recognize weak VIS headers and recover missing or uncertain image data while reception continues. Set **SSTV without VIS** to **AUTO** to start receiving a partial image after several consistent lines. If Robot or PD color information is unreliable, **Gray** indicates that some blocks show the received brightness with neutral color. The panel shows the applied frequency correction and counts missing, uncertain and repaired rows. **NORMAL (PSRAM)** appears if there is insufficient memory for AUTO DEEP.
 
 ## WEFAX tuning
 
-Tune to the transmitter’s nominal frequency and open **Digital audio → WEFAX**. **WEFAX Auto offset** moves the dial down 1,900 Hz in USB or up 1,900 Hz in LSB during reception and restores the original tuning afterward. Use **OFF** if you have already tuned for a 1,900 Hz audio center. **Auto** polarity reverses the image tones in LSB. You can also select the polarity manually.
+Tune to the transmitter’s nominal frequency and open **Decoders → WEFAX**. **WEFAX Auto offset** moves the dial down 1,900 Hz in USB or up 1,900 Hz in LSB during reception and restores the original tuning afterward. Use **OFF** if you have already tuned for a 1,900 Hz audio center. **Auto** polarity reverses the image tones in LSB. You can also select the polarity manually.
 
 ## Internet radio catalog
 
 Open the **Internet radio** screen and hold the encoder while turning it to browse the Radio Browser catalog. During playback, use a short press. Browse all stations or open a list by country, genre or language. Turn past the edge of a list to change pages. Choose **Play** or **Save preset**. The authenticated web page has separate catalog navigation, playlist import and export, playback diagnostics and a **Load station logo** button for the playing station.
+
+In the Radio Browser, **Settings** opens Local FM deviation, channel and a three-second **1 kHz test tone**. You can also reach this screen through **Settings → Internet radio settings**. In the context panel, turn to select a setting and click to open it. **FM channel** lists Auto and compatible frequencies. Select the tone, click once to arm and again within 15 seconds to start. Click during playback to stop. The test uses the selected channel or searches for a free channel in **Auto**.
 
 ## Wi-Fi
 

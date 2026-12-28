@@ -1,8 +1,5 @@
 #include "Common.h"
 #include "InternetRadio.h"
-#ifdef ATS_LOCAL_FM_LAB
-#include "../dsp/local_fm/model/fm_channels.h"
-#endif
 #include "Storage.h"
 #include "Themes.h"
 #include "Utils.h"
@@ -227,9 +224,6 @@ void prefsSave(uint32_t items)
     prefs.putUChar("Band",     bandIdx);           // Current band
     prefs.putUChar("WiFiMode", wifiModeIdx);       // WiFi connection mode
 #ifdef ATS_LOCAL_FM_LAB
-    prefs.putUInt("LocalFmHz", internetRadio::labChannel(false));
-    prefs.putUInt("LocalFmOirtHz", internetRadio::labChannel(true));
-    prefs.putBool("LocalFmOirt", internetRadio::labOirt());
     prefs.putUChar("LocalFmDev", internetRadio::localFmDeviationKhz());
 #endif
 
@@ -265,7 +259,6 @@ void prefsSave(uint32_t items)
     prefs.putBool("AudioClamp",   audioClamp);     // Hardware audio clamp present
     prefs.putBool("AutoAntCap", autoAntennaCapacitor);
     prefs.putUChar("DSPPatchset", dspPatchesIdx);  // DSP patches
-    prefs.putUChar("UILayout",    uiLayoutIdx);    // UI Layout
     prefs.putChar("WiFiPower", wifiPowerDbm.load());
     prefs.putChar("BLEPower", blePowerDbm);
     prefs.putUChar("BLEMode",     bleModeIdx);     // Bluetooth mode
@@ -328,12 +321,6 @@ bool prefsLoad(uint32_t items)
     bandIdx        = prefs.getUChar("Band", bandIdx);           // Current band
     wifiModeIdx    = prefs.getUChar("WiFiMode", wifiModeIdx);   // WiFi connection mode
 #ifdef ATS_LOCAL_FM_LAB
-    using ats::localfm::defaultChannel;
-    if(!internetRadio::setLabChannel(prefs.getUInt("LocalFmHz", defaultChannel(false)), false))
-      internetRadio::setLabChannel(defaultChannel(false), false);
-    const bool validOirt = internetRadio::setLabChannel(prefs.getUInt("LocalFmOirtHz", 0), true);
-    if(!validOirt) internetRadio::setLabChannel(defaultChannel(true), true);
-    internetRadio::setLabBand(validOirt && prefs.getBool("LocalFmOirt", false));
     internetRadio::setLocalFmDeviationKhz(prefs.getUChar("LocalFmDev", 25));
 #endif
     currentBrt     = prefs.getUShort("Brightness", currentBrt); // Brightness
@@ -373,7 +360,6 @@ bool prefsLoad(uint32_t items)
     audioClamp     = prefs.getBool("AudioClamp", AUDIO_MUTE >= 0);        // Hardware audio clamp present
     autoAntennaCapacitor = prefs.getBool("AutoAntCap", false);
     dspPatchesIdx  = prefs.getUChar("DSPPatchset", DSP_PATCHES_DEFAULT); // Uploaded patch set
-    uiLayoutIdx    = prefs.getUChar("UILayout", uiLayoutIdx);   // UI Layout
     int8_t savedWiFiPowerDbm = prefs.getChar("WiFiPower", WIFI_POWER_DEFAULT_DBM);
     int8_t savedBlePowerDbm = prefs.getChar("BLEPower", BLE_POWER_DEFAULT_DBM);
     wifiPowerDbm = wifiPowerValid(savedWiFiPowerDbm) ? savedWiFiPowerDbm : WIFI_POWER_DEFAULT_DBM;

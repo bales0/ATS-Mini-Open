@@ -43,6 +43,18 @@ void setMemory(uint8_t slot, const Memory &memory)
   indexDirty = true;
 }
 
+bool replaceMemoryIfUnchanged(uint8_t slot, const Memory &expected, const Memory &replacement)
+{
+  if(slot >= MEMORY_COUNT) return false;
+  MemoryLock lock;
+  const auto &current = memories[slot];
+  if(current.freq != expected.freq || current.band != expected.band || current.mode != expected.mode ||
+     memcmp(current.name, expected.name, sizeof(current.name))) return false;
+  memories[slot] = replacement;
+  indexDirty = true;
+  return true;
+}
+
 void setMemories(const Memory *replacement)
 {
   MemoryLock lock;

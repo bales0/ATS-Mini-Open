@@ -1,5 +1,6 @@
 #include "math.h"
 #include "Common.h"
+#include "ContextMenu.h"
 #include "Digital.h"
 #include "InternetRadio.h"
 #include "RadioCatalog.h"
@@ -161,7 +162,7 @@ static const char *menu[] =
   "Internet radio",
 #endif
 #ifdef ATS_ADC1_MOD
-  "Digital audio",
+  "Decoders",
 #endif
 };
 
@@ -169,38 +170,19 @@ static const char *menu[] =
 // Settings Menu
 //
 
-#define MENU_BRIGHTNESS   0
-#define MENU_DATETIME     1
-#define MENU_UTCOFFSET    2
-#define MENU_SLEEP        3
-#define MENU_SLEEPMODE    4
-#define MENU_OFFTIMER     5
-#define MENU_THEME        6
-#define MENU_UI           7
-#define MENU_ZOOM         8
-#define MENU_SCROLL       9
-#define MENU_ENC_ACCEL    10
-#define MENU_RDS          11
-#define MENU_FM_STEREO    12
-#define MENU_FM_REGION    13
-#define MENU_ANTCAP       14
-#define MENU_AMP_CLASS    15
-#define MENU_CALIBRATION  16
-#define MENU_DSP_PATCHES  17
-#define MENU_LOADEIBI     18
-#define MENU_STATION_INFO 19
-#define MENU_USBMODE      20
-#define MENU_TCPMODE      21
-#define MENU_BLEMODE      22
-#define MENU_WIFIMODE     23
-#define MENU_ABOUT        24
+enum {
+  MENU_BRIGHTNESS, MENU_DATETIME, MENU_UTCOFFSET, MENU_SLEEP, MENU_SLEEPMODE,
+  MENU_OFFTIMER, MENU_THEME, MENU_ZOOM, MENU_SCROLL, MENU_ENC_ACCEL, MENU_RDS,
+  MENU_FM_STEREO, MENU_FM_REGION, MENU_ANTCAP, MENU_AMP_CLASS, MENU_CALIBRATION,
+  MENU_DSP_PATCHES, MENU_LOADEIBI, MENU_STATION_INFO, MENU_USBMODE, MENU_TCPMODE,
+  MENU_BLEMODE, MENU_WIFIMODE, MENU_ABOUT,
 #ifdef ATS_UNIVERSAL
-#define MENU_HW_WIRING    25
+  MENU_HW_WIRING,
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-#define MENU_LOCAL_FM_LAB  26
-#define MENU_LOCAL_FM_DEV  27
+  MENU_LOCAL_FM_DEV,
 #endif
+};
 
 
 
@@ -215,7 +197,6 @@ static const char *settings[] =
   "Sleep Mode",
   "Off Timer",
   "Theme",
-  "UI Layout",
   "Zoom Menu",
   "Scroll Dir.",
   "Enc. Accel.",
@@ -237,8 +218,7 @@ static const char *settings[] =
   "HW wiring",
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-  "Local FM LAB",
-  "Local FM",
+  "Internet radio settings",
 #endif
   "FM Range",
   "ETM",
@@ -320,7 +300,6 @@ uint8_t dspPatchesIdx = DSP_PATCHES_DEFAULT;
 //
 
 uint8_t memoryIdx = 0;
-Memory newMemory;
 
 //
 // RDS Menu
@@ -428,15 +407,6 @@ static uint8_t dateTimeDay;
 static uint8_t dateTimeHour;
 static uint8_t dateTimeMinute;
 static uint8_t dateTimeSecond;
-
-//
-// UI Layout Menu
-//
-uint8_t uiLayoutIdx = 0;
-const char *const uiLayoutDesc[] =
-{ "Default", "S-Meter", "Context menu" };
-
-int getTotalUILayouts() { return(ITEM_COUNT(uiLayoutDesc)); }
 
 //
 // USB Port Mode Menu
@@ -931,12 +901,6 @@ static void doTheme(int16_t enc)
   prefsRequestSave(SAVE_SETTINGS);
 }
 
-static void doUILayout(int16_t enc)
-{
-  uiLayoutIdx = uiLayoutIdx > LAST_ITEM(uiLayoutDesc) ? UI_DEFAULT : wrap_range(uiLayoutIdx, enc, 0, LAST_ITEM(uiLayoutDesc));
-  prefsRequestSave(SAVE_SETTINGS);
-}
-
 void doAvc(int16_t enc)
 {
   // Only allow for AM and SSB modes
@@ -1339,32 +1303,6 @@ static void clickVfo(bool shortPress)
   else selectVfo(vfoIdx ^ 1);
 }
 
-static void doMemory(int16_t enc)
-{
-  memoryIdx = wrap_range(memoryIdx, enc, 0, getTotalMemories() - 1);
-  Memory memory = getMemory(memoryIdx);
-  if(!tuneToMemory(&memory)) tuneToMemory(&newMemory);
-}
-
-static void clickMemory(uint8_t idx, bool shortPress)
-{
-  // Must have a valid index
-  if(idx>=getTotalMemories()) return;
-
-  if(shortPress)
-  {
-    // If clicking on an empty memory slot, save to it
-    Memory memory = getMemory(idx);
-    if(!memory.freq) memory = newMemory;
-    // Otherwise, delete memory slot contents
-    else memory.freq = 0;
-    setMemory(idx, memory);
-    prefsRequestSave(SAVE_MEMORIES);
-  }
-  // On a click, do nothing, slot already activated in doMemory()
-  else currentCmd = CMD_NONE;
-}
-
 void doStep(int16_t enc)
 {
   uint8_t idx = bands[bandIdx].currentStepIdx;
@@ -1470,7 +1408,7 @@ void doBandwidth(int16_t enc)
 static int mainMenuCount()
 {
 #ifdef ATS_ADC1_MOD
-  // Digital audio is the last entry.
+  // Decoders is the last entry.
   return ITEM_COUNT(menu) - !usesAdc1Audio();
 #else
   return ITEM_COUNT(menu);
@@ -1514,11 +1452,7 @@ static void clickMenu(int cmd, bool shortPress)
     case MENU_VFO:      clickVfo(shortPress);       break;
 
     case MENU_MEMORY:
-      currentCmd = CMD_MEMORY;
-      newMemory.freq  = currentFrequency;
-      newMemory.mode  = currentMode;
-      newMemory.band  = bandIdx;
-      doMemory(0);
+      contextMenu::openNavigation(contextMenu::Page::Memory);
       break;
 
     case MENU_SOFTMUTE:
@@ -1552,6 +1486,7 @@ static bool wiringSaveFailed;
 static uint8_t internetStation;
 #ifdef ATS_LOCAL_FM_LAB
 enum class CatalogView { Closed, Filters, Edit, Results, Recent, Actions, Presets, PresetGroup, PresetFilter, PresetDelete };
+static void openLocalFmSettings(bool fromRadio);
 static CatalogView catalogView;
 static radioCatalog::Filter catalogFilter;
 static unsigned catalogItem, categoryOffset, categoryItem;
@@ -1640,7 +1575,7 @@ static void rotateCatalog(int delta)
         if(radioCatalog::page(delta > 0)) catalogPageDirection = delta > 0 ? 1 : -1;
       } else catalogItem = std::clamp(item, 0, ready && rows ? rows - 1 : int(status.count));
     } else {
-      const unsigned last = catalogView == CatalogView::Recent ? radioCatalog::recentCount() : 8;
+      const unsigned last = catalogView == CatalogView::Recent ? radioCatalog::recentCount() : 9;
       catalogItem = wrap_range(catalogItem, delta % int(last + 1), 0, last);
     }
   }
@@ -1679,6 +1614,10 @@ static void clickCatalog(bool back)
     return;
   }
   if(catalogView == CatalogView::Filters) {
+    if(catalogItem == 9) {
+      if(!internetRadio::busy() && !internetRadio::ownsRadio()) openLocalFmSettings(true);
+      return;
+    }
     if(catalogItem == 5) {
       selectInternetStation(0);
       presetAction = 0;
@@ -1755,13 +1694,30 @@ static uint8_t internetTestDuration;
 static internetRadio::StationList internetStations;
 static unsigned internetStationRevision = UINT_MAX;
 static char internetPresetName[65];
-static bool internetLabArmed;
-enum LabMenuItem { LabTone, LabStream, LabBand };
-static bool localFmChannelRow, localFmSaveFailed;
+enum class LocalFmRow { Deviation, Channel, Tone, Back };
+static LocalFmRow localFmRow;
+static bool localFmSaveFailed, localFmFromRadio;
+static bool localFmEditing, localFmChoosingChannel;
+static int localFmChannelCursor;
 static unsigned localFmChoice;
-static int internetLabItem;
-static bool internetLabAttempted;
-static uint32_t internetLabArmedAt;
+static uint32_t toneArmedAt;
+static bool toneArmed, toneAttempted;
+
+static void openLocalFmSettings(bool fromRadio)
+{
+  localFmFromRadio = fromRadio;
+  localFmRow = LocalFmRow::Deviation;
+  localFmEditing = localFmChoosingChannel = false;
+  localFmSaveFailed = toneArmed = toneAttempted = false;
+  localFmChoice = 0;
+  const auto fixed = internetRadio::fixedPlaybackChannel();
+  for(unsigned i = 1; fixed && i < internetRadio::playbackChoiceCount(); ++i)
+    if(internetRadio::playbackChoice(i) == fixed) {
+      localFmChoice = i;
+      break;
+    }
+  currentCmd = CMD_LOCAL_FM_DEV;
+}
 
 static void selectInternetStation(int advance)
 {
@@ -1857,9 +1813,9 @@ static void clickPresets(bool back)
   }
 }
 
-static bool labArmed()
+static bool toneConfirmed()
 {
-  return internetLabArmed && millis() - internetLabArmedAt < 15000;
+  return toneArmed && millis() - toneArmedAt < 15000;
 }
 
 bool internetRadioPhysical(bool shortPress)
@@ -1870,27 +1826,10 @@ bool internetRadioPhysical(bool shortPress)
     else internetRadio::stop();
     return true;
   }
-  if(currentCmd != CMD_LOCAL_FM_LAB || sleepOn()) return false;
-  if(shortPress && !internetRadio::busy() && !internetRadio::ownsRadio()) {
-    if(labArmed()) {
-      internetLabArmed = false;
-      return false;
-    }
-    if(internetLabItem == LabBand) return true;
-    internetLabArmed = true;
-    internetLabArmedAt = millis();
-    return true;
-  }
-  if(!shortPress && labArmed()) {
-    internetLabArmed = false;
-    internetLabAttempted = true;
-    internetRadio::startLab(internetStation, internetLabItem == LabTone);
-    return true;
-  }
   return false;
 }
 
-void internetRadioDisarm() { internetLabArmed = false; }
+void internetRadioDisarm() { toneArmed = false; }
 
 bool configureLocalFmBand(int index, uint8_t mode, uint32_t hz)
 {
@@ -1913,7 +1852,7 @@ bool rotateInternetRadioHeld(int16_t enc)
 #ifdef ATS_LOCAL_FM_LAB
   if(currentCmd == CMD_LOCAL_FM_DEV)
   {
-    if(enc % 2) localFmChannelRow = !localFmChannelRow;
+    internetRadioDisarm();
     return true;
   }
   if(currentCmd == CMD_STREAM_DIAG)
@@ -1932,25 +1871,7 @@ bool rotateInternetRadioHeld(int16_t enc)
   }
 #endif
   if(internetRadio::busy()) return false;
-#ifdef ATS_LOCAL_FM_LAB
-  if(currentCmd == CMD_LOCAL_FM_LAB)
-  {
-    const bool oirt = internetRadio::labOirt();
-    if(internetLabItem == LabBand) {
-      if(enc % 2 == 0 || !internetRadio::setLabBand(!oirt)) return false;
-    } else {
-      const auto grid = ats::localfm::channelGrid(oirt);
-      const int lastChannel = (grid.last - grid.first) / grid.step;
-      const int selected = (internetRadio::labChannel() - grid.first) / grid.step;
-      const int channel = wrap_range(selected, scrollDirection * enc, 0, lastChannel);
-      if(!internetRadio::setLabChannel(grid.first + channel * grid.step, oirt)) return false;
-    }
-    prefsRequestSave(SAVE_SETTINGS);
-    internetLabAttempted = false;
-    internetRadioDisarm();
-    return true;
-  }
-#else
+#ifndef ATS_LOCAL_FM_LAB
   internetTestDuration = wrap_range(internetTestDuration, scrollDirection * enc, 0,
                                     ITEM_COUNT(internetTestSeconds) - 1);
 #endif
@@ -1994,7 +1915,6 @@ static void clickSettings(int cmd, bool shortPress)
       if(isSSB()) currentCmd = CMD_CAL;
       break;
     case MENU_THEME:      currentCmd = CMD_THEME;      break;
-    case MENU_UI:         currentCmd = CMD_UI;         break;
     case MENU_RDS:        currentCmd = CMD_RDS;        break;
     case MENU_DATETIME:
       dateTimeInit();
@@ -2032,18 +1952,8 @@ static void clickSettings(int cmd, bool shortPress)
       break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-    case MENU_LOCAL_FM_LAB:
-      internetLabArmed = internetLabAttempted = false;
-      internetLabItem = LabTone;
-      currentCmd = CMD_LOCAL_FM_LAB;
-      break;
     case MENU_LOCAL_FM_DEV:
-      localFmChannelRow = localFmSaveFailed = false;
-      localFmChoice = 0;
-      if(const auto fixed = internetRadio::fixedPlaybackChannel())
-        for(unsigned i = 1; i < internetRadio::playbackChoiceCount(); ++i)
-          if(internetRadio::playbackChoice(i) == fixed) { localFmChoice = i; break; }
-      currentCmd = CMD_LOCAL_FM_DEV;
+      openLocalFmSettings(false);
       break;
 #endif
     case MENU_STATION_INFO:
@@ -2064,6 +1974,239 @@ static void clickSettings(int cmd, bool shortPress)
       break;
   }
 }
+
+namespace contextMenu {
+namespace {
+constexpr const char *settingsCzech[] = {
+  "Jas", "Datum a čas", "Posun UTC", "Časovač spánku", "Režim spánku", "Časovač vypnutí", "Motiv",
+  "Zvětšit nabídku", "Směr posuvu", "Zrychlení enkodéru", "RDS", "FM stereo", "Oblast FM",
+  "Kapacita antény", "Třída zesilovače", "Kalibrace", "Opravy DSP", "Aktualizovat EiBi", "Informace o stanici",
+  "Port USB", "Port TCP", "Bluetooth", "Wi-Fi", "O zařízení",
+#ifdef ATS_UNIVERSAL
+  "Zapojení přijímače",
+#endif
+#ifdef ATS_LOCAL_FM_LAB
+  "Nastavení internetového rádia",
+#endif
+  "Rozsah FM", "ETM", "Počasí", "HF podmínky", "Deník příjmu DX"
+};
+static_assert(ITEM_COUNT(settingsCzech) == ITEM_COUNT(settings));
+}
+
+int receiverPageCount(Page page)
+{
+  switch(page) {
+    case Page::Agc: return agcIdx && !isSSB() ? 3 : 2;
+    case Page::Attenuation: return isSSB() || !agcIdx ? 0 : currentMode == FM ? 27 : 37;
+    case Page::Bandwidth: return getLastBandwidth(currentMode) + 1;
+    case Page::Vfo: return 3;
+    case Page::VfoCopy: return 1;
+    case Page::Settings: return ITEM_COUNT(settings);
+    default: return 0;
+  }
+}
+
+int receiverPageSelection(Page page)
+{
+  switch(page) {
+    case Page::Agc: return agcIdx ? 1 : 0;
+    case Page::Attenuation: return agcNdx;
+    case Page::Bandwidth: return getCurrentBandwidthIdx();
+    case Page::Vfo: return vfoIdx;
+    default: return -1;
+  }
+}
+
+const char *receiverPageLabel(Page page, int row, bool czech)
+{
+  if(page == Page::Settings) return czech ? settingsCzech[row] : settings[row];
+  if(page == Page::Agc) return row == 0 ? "On" : row == 1 ? "Off" : czech ? "Ruční útlum" : "Manual attenuation";
+  if(page == Page::Bandwidth) return bandwidths[currentMode][row].desc;
+  if(page == Page::Vfo) return row == 0 ? "VFO A" : row == 1 ? "VFO B" : czech ? "Kopírovat VFO" : "Copy VFO";
+  if(page == Page::VfoCopy) return vfoIdx ? "Copy B to A" : "Copy A to B";
+  static char level[20];
+  snprintf(level, sizeof(level), "%s %d", czech ? "Úroveň" : "Level", row);
+  return level;
+}
+
+void openReceiverPageItem(Page page, int row)
+{
+  if(row < 0 || row >= receiverPageCount(page)) return;
+  switch(page) {
+    case Page::Settings: clickSettings(row, false); break;
+    case Page::Agc:
+      if(row == 0 && agcIdx) doAgc(-agcIdx);
+      if(row == 1 && !agcIdx) doAgc(1);
+      break;
+    case Page::Attenuation:
+      if(row != agcNdx) doAgc(row - agcNdx);
+      break;
+    case Page::Bandwidth:
+      setBandwidthHz(bandwidths[currentMode][row].hz);
+      break;
+    case Page::Vfo:
+      if(row != vfoIdx) selectVfo(row);
+      break;
+    case Page::VfoCopy: copyVfo(); break;
+    default: break;
+  }
+}
+
+void openMainItem(Action action)
+{
+  switch(action) {
+#ifdef ATS_UNIVERSAL
+    case Action::InternetRadio: clickMenu(MENU_INET_RADIO, false); break;
+#endif
+    case Action::Seek: clickMenu(MENU_SEEK, false); break;
+    case Action::Scan: clickMenu(MENU_SCAN, false); break;
+    case Action::Memory: clickMenu(MENU_MEMORY, false); break;
+    default: break;
+  }
+}
+
+Options receiverOptions(uint16_t command, int row)
+{
+  const auto choices = [row](const char *const *labels, int count, int active) {
+    return Options{count, active, row >= 0 && row < count ? labels[row] : nullptr};
+  };
+  static const char *const offOn[] = {"Off", "On"};
+  static const char *const direction[] = {"Normal", "Reverse"};
+  static const char *const capacitor[] = {"Manual", "Auto"};
+  static const char *const ampClasses[] = {"AB", "D"};
+  switch(command) {
+    case CMD_BAND:
+      return {getTotalBands(), bandIdx, row >= 0 && row < getTotalBands() ? bands[row].bandName : nullptr};
+    case CMD_MODE:
+      if(currentMode == FM) return choices(bandModeDesc, 1, 0);
+      return choices(bandModeDesc + 1, ITEM_COUNT(bandModeDesc) - 1, currentMode - 1);
+    case CMD_STEP:
+      return {getLastStep(currentMode) + 1, getCurrentBand()->currentStepIdx,
+              row >= 0 && row <= getLastStep(currentMode) ? steps[currentMode][row].desc : nullptr};
+    case CMD_USBMODE: return choices(usbModeDesc, ITEM_COUNT(usbModeDesc), usbModeIdx);
+    case CMD_TCPMODE: return choices(tcpModeDesc, ITEM_COUNT(tcpModeDesc), tcpModeIdx);
+    case CMD_BLEMODE: return choices(bleModeDesc, ITEM_COUNT(bleModeDesc), bleModeIdx);
+    case CMD_WIFIMODE: return choices(wifiModeDesc, ITEM_COUNT(wifiModeDesc), wifiModeIdx);
+    case CMD_THEME: return {getTotalThemes(), themeIdx, row >= 0 && row < getTotalThemes() ? theme[row].name : nullptr};
+    case CMD_RDS:
+      return {ITEM_COUNT(rdsMode), rdsModeIdx, row >= 0 && row < ITEM_COUNT(rdsMode) ? rdsMode[row].desc : nullptr};
+    case CMD_UTCOFFSET:
+      return {ITEM_COUNT(utcOffsets), utcOffsetIdx, row >= 0 && row < ITEM_COUNT(utcOffsets) ? utcOffsets[row].desc : nullptr};
+    case CMD_FM_REGION:
+      return {ITEM_COUNT(fmRegions), FmRegionIdx, row >= 0 && row < ITEM_COUNT(fmRegions) ? fmRegions[row].desc : nullptr};
+    case CMD_FM_RANGE: return choices(fmRangeNames, ITEM_COUNT(fmRangeNames), int(fmReception.load()));
+    case CMD_FM_STEREO: return choices(fmStereoDesc, ITEM_COUNT(fmStereoDesc), fmStereoIdx);
+    case CMD_SLEEPMODE: return choices(sleepModeDesc, ITEM_COUNT(sleepModeDesc), sleepModeIdx);
+    case CMD_ZOOM: return choices(offOn, 2, zoomMenu);
+    case CMD_ENC_ACCEL: return choices(offOn, 2, encoderAcceleration);
+    case CMD_SCROLL: return choices(direction, 2, scrollDirection < 0);
+    case CMD_ANTCAP: return choices(capacitor, 2, autoAntennaCapacitor);
+    case CMD_AMP_CLASS:
+      return ampClassFixedD ? choices(ampClasses + 1, 1, 0) : choices(ampClasses, 2, ampClassD);
+    case CMD_DSP_PATCHES: {
+      uint8_t slots[PATCH_SET_COUNT + 1], selected;
+      const auto count = dspPatchSlots(slots, selected);
+      return {count, selected, row >= 0 && row < count ? patchSetNames[slots[row]] : nullptr};
+    }
+#ifdef ATS_UNIVERSAL
+    case CMD_HW_WIRING: {
+      if(wiringConfirmed || wiringSaveFailed) return {};
+      static const char *const wiring[] = {"STOCK", "ADC1_MOD"};
+      return choices(wiring, 2, usesAdc1Audio());
+    }
+#endif
+    default: return {};
+  }
+}
+
+void applyReceiverOption(uint16_t command, int row)
+{
+  const auto options = receiverOptions(command);
+  if(row < 0 || row >= options.count || row == options.active) return;
+  switch(command) {
+    case CMD_MODE: setMode(row + 1); return;
+    case CMD_BLEMODE: clickBleMode(row, false); return;
+    case CMD_WIFIMODE:
+      doWiFiMode(row - options.active);
+      clickWiFiMode(wifiModeIdx, false);
+      return;
+#ifdef ATS_UNIVERSAL
+    case CMD_HW_WIRING:
+      pendingModifiedWiring = row != 0;
+      currentCmd = command;
+      clickHardwareWiring(false);
+      return;
+#endif
+  }
+  const int16_t amount = (row - options.active) * scrollDirection;
+  doSideBar(command, amount, amount);
+}
+
+const char *editorValue(uint16_t command, char *value, unsigned capacity)
+{
+  const char *label = nullptr;
+  const char *text = nullptr;
+  int number = 0;
+  switch(command) {
+    case CMD_MODE: label = "Mode"; text = bandModeDesc[currentMode]; break;
+    case CMD_BAND: label = "Band"; text = bands[bandIdx].bandName; break;
+    case CMD_STEP: label = "Step"; text = getCurrentStep()->desc; break;
+    case CMD_BANDWIDTH: label = "Bandwidth"; text = getCurrentBandwidth()->desc; break;
+    case CMD_AGC: label = "AGC"; text = agcIdx ? "Off" : "On"; break;
+    case CMD_VOLUME: label = "Volume"; number = volume; break;
+    case CMD_SQUELCH: label = "Squelch"; number = currentSquelch[currentMode] & 0x7f; break;
+    case CMD_SOFTMUTE: label = "Soft mute (dB)"; number = softMuteMaxAttIdx; break;
+    case CMD_AVC: label = "AVC (dB)"; text = isSSB() && ssbAvcHold ? "Hold" : nullptr;
+      number = isSSB() ? SsbAvcIdx : AmAvcIdx; break;
+    case CMD_CAL: label = currentMode == USB ? "USB cal. (Hz)" : "LSB cal. (Hz)";
+      number = currentMode == USB ? getCurrentBand()->usbCal : getCurrentBand()->lsbCal; break;
+    case CMD_USBMODE: label = "USB Port"; text = usbModeDesc[usbModeIdx]; break;
+    case CMD_TCPMODE: label = "TCP Port"; text = tcpModeDesc[tcpModeIdx]; break;
+    case CMD_BLEMODE: label = "Bluetooth"; text = bleModeDesc[bleModeMenuIdx]; break;
+    case CMD_WIFIMODE: label = "Wi-Fi"; text = wifiModeDesc[wifiModeIdx]; break;
+    case CMD_BRT: label = "Brightness"; number = currentBrt; break;
+    case CMD_THEME: label = "Theme"; text = theme[themeIdx].name; break;
+    case CMD_RDS: label = "RDS"; text = rdsMode[rdsModeIdx].desc; break;
+    case CMD_UTCOFFSET: label = "UTC Offset"; text = utcOffsets[utcOffsetIdx].desc; break;
+    case CMD_FM_REGION: label = "FM Region"; text = fmRegions[FmRegionIdx].desc; break;
+    case CMD_FM_RANGE: label = "FM Range"; text = fmRangeNames[int(fmReception.load())]; break;
+    case CMD_FM_STEREO: label = "FM Stereo"; text = fmStereoDesc[fmStereoIdx]; break;
+    case CMD_SLEEPMODE: label = "Sleep Mode"; text = sleepModeDesc[sleepModeIdx]; break;
+    case CMD_SLEEP: label = "Sleep (min)"; number = currentSleep; break;
+    case CMD_OFFTIMER: label = "Off timer (min)"; number = offTimerMinutes; break;
+    case CMD_ZOOM: label = "Zoom Menu"; text = zoomMenu ? "On" : "Off"; break;
+    case CMD_ENC_ACCEL: label = "Acceleration"; text = encoderAcceleration ? "On" : "Off"; break;
+    case CMD_SCROLL: label = "Scroll direction"; text = scrollDirection > 0 ? "Normal" : "Reverse"; break;
+    case CMD_ANTCAP: label = "Antenna cap."; text = autoAntennaCapacitor ? "Auto" : "Manual"; break;
+    case CMD_AMP_CLASS: label = "Amp Class"; text = ampClassD ? "D" : "AB"; break;
+    case CMD_DSP_PATCHES: {
+      uint8_t slots[PATCH_SET_COUNT + 1], selected;
+      dspPatchSlots(slots, selected);
+      label = "DSP Patches";
+      text = patchSetNames[slots[selected]];
+      break;
+    }
+#ifdef ATS_UNIVERSAL
+    case CMD_HW_WIRING:
+      label = wiringSaveFailed ? "Save failed" : wiringConfirmed ? "Hold to save" :
+              pendingModifiedWiring == usesAdc1Audio() ? "Active wiring" : "Click to arm";
+      text = pendingModifiedWiring ? "ADC1 BAT12 AF4" : "STOCK BAT4";
+      break;
+#endif
+    case CMD_DATETIME: {
+      static const char *const labels[] = {"UTC year", "UTC month", "UTC day", "UTC hour", "UTC minute", "UTC second"};
+      const int numbers[] = {dateTimeYear, dateTimeMonth, dateTimeDay, dateTimeHour, dateTimeMinute, dateTimeSecond};
+      label = labels[dateTimeField];
+      number = numbers[dateTimeField];
+      break;
+    }
+    default: return nullptr;
+  }
+  if(text) strlcpy(value, text, capacity);
+  else snprintf(value, capacity, "%d", number);
+  return label;
+}
+} // namespace contextMenu
 
 bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
 {
@@ -2092,19 +2235,22 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
       break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-    case CMD_LOCAL_FM_LAB:
-      if(!internetRadio::busy() && !internetRadio::ownsRadio()) {
-        internetLabItem = wrap_range(internetLabItem, scrollDirection * enc, LabTone, LabBand);
-        internetLabAttempted = false;
-        internetRadioDisarm();
-      }
-      break;
     case CMD_LOCAL_FM_DEV:
       localFmSaveFailed = false;
-      if(localFmChannelRow) {
+      internetRadioDisarm();
+      if(localFmChoosingChannel) {
+        localFmChannelCursor = std::clamp(localFmChannelCursor + scrollDirection * int(enc), 0,
+                                          int(internetRadio::playbackChoiceCount()));
+        break;
+      }
+      if(!localFmEditing) {
+        localFmRow = LocalFmRow(std::clamp(int(localFmRow) + scrollDirection * int(enc), 0, int(LocalFmRow::Back)));
+        break;
+      }
+      if(localFmRow == LocalFmRow::Channel) {
         const int count = internetRadio::playbackChoiceCount();
         localFmChoice = wrap_range(int(localFmChoice), scrollDirection * (enc % count), 0, count - 1);
-      } else if(internetRadio::setLocalFmDeviationKhz(wrap_range(
+      } else if(localFmRow == LocalFmRow::Deviation && internetRadio::setLocalFmDeviationKhz(wrap_range(
         (internetRadio::localFmDeviationKhz() - 25) / 10, scrollDirection * (enc % 3), 0, 2) * 10 + 25))
         prefsRequestSave(SAVE_SETTINGS);
       break;
@@ -2133,9 +2279,7 @@ bool doSideBar(uint16_t cmd, int16_t enc, int16_t enca)
     case CMD_BRT:        doBrt(enca);break;
     case CMD_CAL:        doCal(enca);break;
     case CMD_THEME:      doTheme(scrollDirection * enc);break;
-    case CMD_UI:         doUILayout(scrollDirection * enc);break;
     case CMD_RDS:        doRDSMode(scrollDirection * enc);break;
-    case CMD_MEMORY:     doMemory(scrollDirection * enca);break;
     case CMD_OFFTIMER:   doOffTimer(enca);break;
     case CMD_SLEEP:      doSleep(enca);break;
     case CMD_SLEEPMODE:  doSleepMode(scrollDirection * enc);break;
@@ -2218,21 +2362,49 @@ bool clickHandler(uint16_t cmd, bool shortPress)
       break;
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-    case CMD_LOCAL_FM_LAB:
-      if(internetRadio::busy()) internetRadio::stop();
-      else currentCmd = CMD_SETTINGS;
-      break;
     case CMD_LOCAL_FM_DEV:
     {
+      if(internetRadio::labRestoreFailed()) { internetRadio::retryLabRestore(); break; }
+      if(internetRadio::ownsRadio() || internetRadio::busy()) { internetRadio::stop(); break; }
+      {
+        if(localFmChoosingChannel) {
+          if(!shortPress && localFmChannelCursor < int(internetRadio::playbackChoiceCount())) {
+            const auto hz = internetRadio::playbackChoice(localFmChannelCursor);
+            if(hz == internetRadio::fixedPlaybackChannel() || internetRadio::setPlaybackChannel(hz) == internetRadio::Save::Ok)
+              localFmChoice = localFmChannelCursor;
+            else localFmSaveFailed = true;
+          }
+          localFmChoosingChannel = false;
+          break;
+        }
+        if(localFmEditing) { localFmEditing = false; break; }
+        if(!shortPress && localFmRow == LocalFmRow::Channel) {
+          localFmChoosingChannel = true;
+          localFmChannelCursor = localFmChoice;
+          break;
+        }
+        if(!shortPress && localFmRow == LocalFmRow::Deviation) { localFmEditing = true; break; }
+      }
+      if(localFmRow == LocalFmRow::Tone && !shortPress) {
+        if(toneConfirmed()) {
+          toneArmed = false;
+          toneAttempted = true;
+          internetRadio::startTestTone(internetRadio::playbackChoice(localFmChoice));
+        } else {
+          toneArmed = true;
+          toneArmedAt = millis();
+        }
+        break;
+      }
+      internetRadioDisarm();
       const auto hz = internetRadio::playbackChoice(localFmChoice);
       if(hz != internetRadio::fixedPlaybackChannel() &&
          internetRadio::setPlaybackChannel(hz) != internetRadio::Save::Ok)
         localFmSaveFailed = true;
-      else currentCmd = CMD_SETTINGS;
+      else currentCmd = localFmFromRadio ? CMD_STREAM_DIAG : CMD_SETTINGS;
       break;
     }
 #endif
-    case CMD_MEMORY:   clickMemory(memoryIdx, shortPress);break;
     case CMD_BLEMODE:  clickBleMode(bleModeMenuIdx, shortPress);break;
     case CMD_WIFIMODE: clickWiFiMode(wifiModeIdx, shortPress);break;
     case CMD_OFFTIMER:
@@ -2486,7 +2658,8 @@ static void drawCatalog(bool czech)
                             czech ? "Země" : "Countries",
                             czech ? "Zanr" : "Genre", czech ? "Jazyk" : "Language",
                             czech ? "Predvolby" : "Presets", czech ? "Naposledy hrane" : "Recently played",
-                            czech ? "Vlastni URL" : "Custom URL", czech ? "Všechny stanice" : "All stations"};
+                            czech ? "Vlastni URL" : "Custom URL", czech ? "Všechny stanice" : "All stations",
+                            "Settings"};
     const unsigned start = catalogWindowStart(catalogItem, std::size(names), visibleRows);
     for(unsigned i = start; i < start + visibleRows; ++i)
       draw(names[i], firstRow + (i - start) * rowHeight, FONT_SMALL, catalogItem == i);
@@ -2765,74 +2938,63 @@ void drawInternetRadioScreen()
 static void drawLocalFmDeviation(int x, int y)
 {
   const bool czech = digitalCzech();
-  drawCommon("Local FM", x, y);
+  drawCommon("Internet radio", x, y);
   char line[34];
   const int center = x + MENU_WIDTH / 2;
-  snprintf(line, sizeof(line), "%c %s +/-%u kHz", !localFmChannelRow ? '>' : ' ',
+  snprintf(line, sizeof(line), "%c %s +/-%u kHz", localFmRow == LocalFmRow::Deviation ? '>' : ' ',
            czech ? "Zdvih" : "Deviation", internetRadio::localFmDeviationKhz());
   drawMenuText(line, center, y + 31, FONT_DEFAULT);
   const auto hz = internetRadio::playbackChoice(localFmChoice);
-  if(hz) snprintf(line, sizeof(line), "%c %s %lu.%02lu MHz", localFmChannelRow ? '>' : ' ',
+  if(hz) snprintf(line, sizeof(line), "%c %s %lu.%02lu MHz", localFmRow == LocalFmRow::Channel ? '>' : ' ',
                   hz < 75000000 ? "OIRT" : "CCIR",
                   static_cast<unsigned long>(hz / 1000000), static_cast<unsigned long>((hz / 10000) % 100));
-  else snprintf(line, sizeof(line), "%c %s", localFmChannelRow ? '>' : ' ',
+  else snprintf(line, sizeof(line), "%c %s", localFmRow == LocalFmRow::Channel ? '>' : ' ',
                 czech ? "Kanal: Auto" : "Channel: Auto");
   drawMenuText(line, center, y + 48, FONT_DEFAULT);
-  drawMenuText(czech ? "Stisk+otoc: pole" : "Hold+turn: field", center, y + 70, FONT_DEFAULT);
-  drawMenuText(localFmSaveFailed ? (czech ? "Ulozeni selhalo" : "Save failed") :
-               (czech ? "Klik: ulozit" : "Click: save"), center, y + 86, FONT_DEFAULT);
+  drawMenuText(localFmRow == LocalFmRow::Tone ? "> 1 kHz test (3 s)" : "  1 kHz test (3 s)",
+               center, y + 63, FONT_DEFAULT);
+  const char *action = internetRadio::labRestoreFailed() ? "Click: retry restore" :
+                       internetRadio::ownsRadio() ? "Click: stop" :
+                       localFmSaveFailed ? "Save failed" :
+                       localFmRow != LocalFmRow::Tone ? "Click: save" :
+                       toneConfirmed() ? "Click: confirm start" :
+                       toneAttempted ? internetRadio::description(false) : "Click: arm tone";
+  drawMenuText(action, center, y + 82, FONT_DEFAULT);
+  drawMenuText("Hold+turn: field", center, y + 99, FONT_DEFAULT);
 }
 
-static void drawLocalFmLab(int x, int y)
+void contextMenu::drawInternetSettings(const Rect &panel)
 {
-  const bool czech = digitalCzech();
-  drawCommon("Local FM LAB", x, y);
-  const int center = x + MENU_WIDTH / 2;
-  char line[32];
-  const bool busy = internetRadio::busy();
-  const bool owns = internetRadio::ownsRadio();
-  const bool restoreFailed = internetRadio::labRestoreFailed();
-  const auto tune = internetRadio::labTuning();
-  const bool confirmed = owns && tune.confirmed && millis() - tune.measuredAt < 1200;
-  const auto khz = (confirmed ? tune.confirmed : internetRadio::labChannel()) / 1000;
-  snprintf(line, sizeof(line), "%s %lu.%02lu MHz", internetRadio::labOirt() ? "OIRT" : "CCIR",
-           static_cast<unsigned long>(khz / 1000),
-           static_cast<unsigned long>((khz % 1000) / 10));
-  drawMenuText(line, center, y + 27, FONT_DEFAULT);
-
-  if(restoreFailed)
-    drawMenuText(czech ? "Chyba obnovy" : "Restore failed", center, y + 49, FONT_DEFAULT);
-  else if(busy || (internetLabAttempted && !labArmed()))
-    drawMenuText(internetRadio::description(czech), center, y + 49, FONT_DEFAULT);
-  else if(internetLabItem == LabBand)
-    drawMenuText(czech ? "Stisk+otoc: pasmo" : "Hold+turn: band", center, y + 49, FONT_DEFAULT);
-  else
-    drawMenuText(czech ? "Stisk+otoc: kanal" : "Hold+turn: channel", center, y + 49, FONT_DEFAULT);
-
-  const auto audio = internetRadio::labAudioStatus();
-  char timeLabel[16];
-  if(internetLabItem == LabStream)
-  {
-    const char *clock = clockGet();
-    snprintf(timeLabel, sizeof(timeLabel), "%s", clock ? clock : "--:--");
+  if(localFmChoosingChannel) {
+    drawOptionList(panel, internetRadio::playbackChoiceCount(), localFmChannelCursor, localFmChoice,
+      [](int row) -> const char * {
+        const auto hz = internetRadio::playbackChoice(row);
+        if(!hz) return "Auto";
+        static char channel[19];
+        snprintf(channel, sizeof(channel), "%lu.%02lu MHz", (unsigned long)(hz / 1000000),
+                 (unsigned long)((hz / 10000) % 100));
+        return channel;
+      });
+    return;
   }
-  else snprintf(timeLabel, sizeof(timeLabel), "%lu s", static_cast<unsigned long>(internetRadio::secondsDecoded()));
-  if(audio.measured && ((busy && confirmed) || (!owns && internetLabAttempted && !labArmed())))
-    snprintf(line, sizeof(line), "%s R%u S%u%s", timeLabel, audio.rssi, audio.snr, audio.muted ? " MUTE" : "");
-  else if(busy)
-    snprintf(line, sizeof(line), "%s", timeLabel);
-  else if(internetLabItem == LabBand) snprintf(line, sizeof(line), czech ? "Volba pasma" : "Select band");
-  else if(internetLabItem == LabTone) snprintf(line, sizeof(line), czech ? "Ton 1 kHz" : "1 kHz tone");
-  else snprintf(line, sizeof(line), czech ? "Stream / Stanice %u" : "Stream / Station %u",
-                static_cast<unsigned>(internetStation + 1));
-  drawMenuText(line, center, y + 68, FONT_DEFAULT);
-
-  const char* action = restoreFailed ? (czech ? "Klik: obnovit" : "Click: retry")
-                     : busy ? (czech ? "Klik: Stop" : "Click: Stop")
-                     : internetLabItem == LabBand ? (czech ? "Otoc: zdroj" : "Turn: source")
-                     : labArmed() ? (czech ? "Klik: FM start" : "Click: FM start")
-                                  : (czech ? "Podrzet: LAB" : "Hold: arm LAB");
-  drawMenuText(action, center, y + 89, FONT_DEFAULT);
+  int top = panel.y + 3;
+  char value[24];
+  snprintf(value, sizeof(value), "+/-%u kHz", internetRadio::localFmDeviationKhz());
+  drawPanelRow(panel, top, "FM deviation", value, localFmRow == LocalFmRow::Deviation, localFmEditing, true);
+  top += Layout::rowHeight;
+  const auto hz = internetRadio::playbackChoice(localFmChoice);
+  if(hz) snprintf(value, sizeof(value), "%lu.%02lu MHz", (unsigned long)(hz / 1000000),
+                  (unsigned long)((hz / 10000) % 100));
+  else strlcpy(value, "Auto", sizeof(value));
+  drawPanelRow(panel, top, "FM channel", value, localFmRow == LocalFmRow::Channel, false, true);
+  top += Layout::rowHeight;
+  drawPanelRow(panel, top, "1 kHz test tone", toneConfirmed() ? "Confirm" : "3 s", localFmRow == LocalFmRow::Tone, false, true);
+  top += Layout::rowHeight;
+  drawPanelRow(panel, top, "Back", "", localFmRow == LocalFmRow::Back, false);
+  const char *status = internetRadio::labRestoreFailed() ? "Restore failed" :
+                       localFmSaveFailed ? "Save failed" :
+                       toneAttempted && !toneConfirmed() ? internetRadio::description(false) : nullptr;
+  if(status) drawPanelRow(panel, top + Layout::rowHeight, status, "", false, false);
 }
 #endif
 
@@ -3010,22 +3172,6 @@ static void drawTheme(int x, int y)
   }
 }
 
-static void drawUILayout(int x, int y)
-{
-  drawCommon(settings[MENU_UI], x, y, true);
-
-  int count = ITEM_COUNT(uiLayoutDesc);
-  for(int i=-2 ; i<3 ; i++)
-  {
-    // Prevent repeats for short menus
-    if (count < 5 && ((uiLayoutIdx+i) < 0 || (uiLayoutIdx+i) >= count)) {
-      continue;
-    }
-
-    drawOptionRow(uiLayoutDesc[abs((uiLayoutIdx+count+i)%count)], x, y, i);
-  }
-}
-
 static void drawRDSMode(int x, int y)
 {
   drawCommon(settings[MENU_RDS], x, y, true);
@@ -3096,33 +3242,6 @@ static void drawDateTime(int x, int y)
   );
 }
 
-static void drawMemory(int x, int y)
-{
-  char label_memory[16];
-  sprintf(label_memory, "%s %2.2d", menu[MENU_MEMORY], memoryIdx + 1);
-  drawCommon(label_memory, x, y, true);
-
-  int count = getTotalMemories();
-  for(int i=-2 ; i<3 ; i++)
-  {
-    int j = abs((memoryIdx+count+i)%count);
-    const Memory memory = getMemory(j);
-    char buf[16];
-    const char *text = buf;
-
-    if(!memory.freq)
-      text = "- - -";
-    else if(memory.name[0])
-      text = memory.name;
-    else if(memory.mode==FM)
-      sprintf(buf, "%3.2f %s", memory.freq / 1000000.0, bandModeDesc[memory.mode]);
-    else
-      sprintf(buf, "%5lu %s", memory.freq / 1000, bandModeDesc[memory.mode]);
-
-    const auto font = spr.textWidth(text, FONT_SMALL) > MENU_WIDTH - 2 ? FONT_DEFAULT : FONT_SMALL;
-    drawMenuRow(text, x, y, i, font);
-  }
-}
 
 static void drawVolume(int x, int y)
 {
@@ -3493,7 +3612,6 @@ void drawSideBar(uint16_t cmd, int x, int y)
 #endif
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-    case CMD_LOCAL_FM_LAB: drawLocalFmLab(x, y); break;
     case CMD_LOCAL_FM_DEV: drawLocalFmDeviation(x, y); break;
 #endif
     case CMD_MODE:       drawMode(x, y);       break;
@@ -3503,7 +3621,6 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_BAND:       drawBand(x, y);       break;
     case CMD_BANDWIDTH:  drawBandwidth(x, y);  break;
     case CMD_THEME:      drawTheme(x, y);      break;
-    case CMD_UI:         drawUILayout(x, y);   break;
     case CMD_VOLUME:     drawVolume(x, y);     break;
     case CMD_AGC:        drawAgc(x, y);        break;
     case CMD_SOFTMUTE:   drawSoftMuteMaxAtt(x, y);break;
@@ -3517,7 +3634,6 @@ void drawSideBar(uint16_t cmd, int x, int y)
     case CMD_DSP_PATCHES: drawDspPatches(x, y); break;
     case CMD_BRT:        drawBrt(x, y);        break;
     case CMD_RDS:        drawRDSMode(x, y);    break;
-    case CMD_MEMORY:     drawMemory(x, y);     break;
     case CMD_OFFTIMER:   drawOffTimer(x, y);   break;
     case CMD_SLEEP:      drawSleep(x, y);      break;
     case CMD_SLEEPMODE:  drawSleepMode(x, y);  break;

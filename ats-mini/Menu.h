@@ -22,7 +22,6 @@
 #define CMD_MENU       0x1600 // |
 #define CMD_SOFTMUTE   0x1700 // |
 #define CMD_AVC        0x1800 // |
-#define CMD_MEMORY     0x1900 // |
 #define CMD_SEEK       0x1A00 // |
 #define CMD_SCAN       0x1B00 // |
 #define CMD_SQUELCH    0x1C00 //-+
@@ -36,7 +35,6 @@
 #define CMD_UTCOFFSET  0x2400 // |
 #define CMD_FM_REGION  0x2500 // |
 #define CMD_THEME      0x2600 // |
-#define CMD_UI         0x2700 // |
 #define CMD_ZOOM       0x2800 // |
 #define CMD_SCROLL     0x2900 // |
 #define CMD_SLEEP      0x2A00 // |
@@ -60,7 +58,6 @@
 #define CMD_STREAM_DIAG 0x3B00
 #endif
 #ifdef ATS_LOCAL_FM_LAB
-#define CMD_LOCAL_FM_LAB 0x3C00
 #define CMD_LOCAL_FM_DEV 0x4100
 #endif
 #define CMD_ETM          0x3D00
@@ -70,9 +67,6 @@
 #define CMD_FM_RANGE     0x4200
 
 // UI Layouts
-#define UI_DEFAULT  0
-#define UI_SMETER   1
-#define UI_CONTEXT  2
 
 // Seek modes
 #define SEEK_DEFAULT  0
@@ -117,12 +111,12 @@ typedef struct
 
 extern Band bands[];
 extern uint8_t memoryIdx;
+bool tuneToMemory(const Memory *memory);
 extern const UTCOffset utcOffsets[];
 extern const char *bandModeDesc[];
 extern const FMRegion fmRegions[];
 extern const char *const fmStereoDesc[];
 extern const char *const sleepModeDesc[];
-extern const char *const uiLayoutDesc[];
 extern const char *const usbModeDesc[];
 extern const char *const tcpModeDesc[];
 extern const char *const bleModeDesc[];
@@ -158,7 +152,6 @@ int getTotalModes();
 int getTotalFMRegions();
 int getTotalFMStereoModes();
 int getTotalSleepModes();
-int getTotalUILayouts();
 int getTotalUSBModes();
 int getTotalTCPModes();
 int getTotalBluetoothModes();

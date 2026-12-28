@@ -90,9 +90,6 @@ std::atomic<int> labFlash{0};
 std::atomic<State> labFailure{State::Idle};
 std::atomic<bool> labStarted{false};
 std::atomic<std::uint32_t> labFrequency{0};
-std::uint32_t labCcirFrequency = defaultChannel(false);
-std::uint32_t labOirtFrequency = defaultChannel(true);
-bool labUseOirt;
 unsigned deviationKhz = 25;
 struct LabReceiver {
   int band;
@@ -1154,24 +1151,26 @@ bool requestStationLogo() {
 int httpStatus() { return responseCode.load(); }
 
 #ifdef ATS_LOCAL_FM_LAB
-void startLab(unsigned slot, bool tone)
+void startTestTone(uint32_t channel)
 {
   if(busy() || ownsRadio()) return;
+  const uint32_t hz = channel ? channel : rankedChannel(0, playbackOrder());
+  if(!hz) return;
 #ifdef ATS_LOCAL_FM_DIAG
   static unsigned session;
   labTrace = {};
   labTrace.id = ++session;
-  labTrace.requested = labChannel();
+  labTrace.requested = hz;
   labTrace.previous = currentFrequency;
   labTrace.mode = currentMode;
-  labTrace.tone = tone;
-  labTrace.oirt = labUseOirt;
+  labTrace.tone = true;
+  labTrace.oirt = hz < 75000000;
   labTrace.started = esp_timer_get_time();
   FmOutput::resetDiagnostics();
 #endif
-  labReportFrequency = labChannel();
+  labReportFrequency = hz;
   labReportReadback = 0;
-  startSession(slot, 0, labChannel(), tone);
+  startSession(0, 0, hz, true, false, !channel);
 }
 
 uint32_t fixedPlaybackChannel()
@@ -1356,26 +1355,11 @@ void cancelCatalogPlayback()
   manualRefreshSlot = stationCount;
   stop();
 }
-std::uint32_t labChannel(bool oirt) { return oirt ? labOirtFrequency : labCcirFrequency; }
-std::uint32_t labChannel() { return labChannel(labUseOirt); }
-bool setLabChannel(std::uint32_t hz, bool oirt)
-{
-  if(ownsRadio() || !channelGrid(oirt).contains(hz)) return false;
-  (oirt ? labOirtFrequency : labCcirFrequency) = hz;
-  return true;
-}
-bool labOirt() { return labUseOirt; }
 unsigned localFmDeviationKhz() { return deviationKhz; }
 bool setLocalFmDeviationKhz(unsigned khz)
 {
   if(ownsRadio() || busy() || (khz != 25 && khz != 35 && khz != 45)) return false;
   deviationKhz = khz;
-  return true;
-}
-bool setLabBand(bool oirt)
-{
-  if(ownsRadio() || busy()) return false;
-  labUseOirt = oirt;
   return true;
 }
 LabAudioStatus labAudioStatus() { return labAudio; }

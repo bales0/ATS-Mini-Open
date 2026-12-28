@@ -563,6 +563,9 @@ void MapView::nextControl() { control = (control + 1) % 6; }
 
 void MapView::adjust(int amount)
 {
+  if(!amount) return;
+  const auto previousPreset = preset;
+  const int previousZoom = zoom, previousEast = east, previousNorth = north;
   switch(control)
   {
     case 0:
@@ -575,6 +578,23 @@ void MapView::adjust(int amount)
     case 4: borders = !borders; break;
     case 5: longPath = !longPath; break;
   }
+  if(preset != previousPreset || zoom != previousZoom || east != previousEast || north != previousNorth) {
+    lastMotion = millis();
+    redrawDetail = true;
+  }
+}
+
+bool MapView::takeSettledRedraw(uint32_t now)
+{
+  if(!redrawDetail || now - lastMotion < settleMs) return false;
+  redrawDetail = false;
+  return true;
+}
+
+bool MapView::preview(uint32_t now)
+{
+  takeSettledRedraw(now);
+  return redrawDetail;
 }
 
 const char *MapView::label(bool czech) const
@@ -598,7 +618,16 @@ const char *MapView::label(bool czech) const
 }
 
 namespace {
-constexpr int MapX = (DISPLAY_WIDTH - WorldWidth) / 2;
+int mapWidth = WorldWidth, mapHeight = WorldHeight;
+int mapX = (DISPLAY_WIDTH - WorldWidth) / 2;
+
+void setMapViewport(int width)
+{
+  if(width <= 0) width = DISPLAY_WIDTH;
+  mapWidth = std::clamp(width - 16, 1, WorldWidth);
+  mapHeight = std::max(1, WorldHeight * mapWidth / WorldWidth);
+  mapX = (width - mapWidth) / 2;
+}
 constexpr int MapY = 19;
 double viewLon, viewLat, viewScale = 1;
 int sourceX[WorldWidth];
@@ -611,12 +640,12 @@ int worldX(int32_t longitude)
 {
   const double lon = longitude / 1e6 - viewLon;
   const double delta = std::remainder(lon, 360);
-  return MapX + int(std::floor((180 + delta * viewScale) * (WorldWidth - 1) / 360));
+  return mapX + int(std::floor((180 + delta * viewScale) * (mapWidth - 1) / 360));
 }
 
 int worldY(int32_t latitude)
 {
-  return MapY + int(std::floor((90 - (latitude / 1e6 - viewLat) * viewScale) * (WorldHeight - 1) / 180));
+  return MapY + int(std::floor((90 - (latitude / 1e6 - viewLat) * viewScale) * (mapHeight - 1) / 180));
 }
 
 bool mapPixel(Location point, int &x, int &y)
@@ -635,29 +664,31 @@ bool mapPixel(Location point, int &x, int &y)
     const double cross = std::sqrt(east * east + north * north);
     const double radius = std::atan2(cross, dot) * (azimuthRadius * azimuthScale / Pi);
     const double scale = cross < 1e-12 ? 0 : radius / cross;
-    x = MapX + WorldWidth / 2 + lround(east * scale);
+    x = mapX + mapWidth / 2 + lround(east * scale);
     // At an antipode there is no unique azimuth. Mark it on the south rim.
-    y = MapY + WorldHeight / 2 + (cross < 1e-12 ? lround(radius) : -lround(north * scale));
+    y = MapY + mapHeight / 2 + (cross < 1e-12 ? lround(radius) : -lround(north * scale));
   }
   else
   {
     x = worldX(point.longitude);
     y = worldY(point.latitude);
   }
-  return x >= MapX && x < MapX + WorldWidth && y >= MapY && y < MapY + WorldHeight;
+  return x >= mapX && x < mapX + mapWidth && y >= MapY && y < MapY + mapHeight;
 }
 
 void mapTitle(const char *title)
 {
+  if(!title) return;
   spr.setTextDatum(MC_DATUM);
   spr.setTextColor(TH.menu_hdr);
-  spr.drawString(title, DISPLAY_WIDTH / 2, 9, FONT_SMALL);
+  spr.drawString(title, mapX + mapWidth / 2, 9, FONT_SMALL);
 }
 
 // Cache the background only. Markers, the selected path and captions are drawn on top.
 struct BackdropCache {
   uint16_t *pixels = static_cast<uint16_t *>(ps_malloc(WorldWidth * WorldHeight * sizeof(uint16_t)));
   std::array<double, 7> key{};
+  int width = 0;
   bool valid = false;
 };
 
@@ -673,33 +704,37 @@ void mapBackdrop(const std::array<double, 7> &key, Draw draw)
   auto &cache = backdropCache();
   auto *screen = static_cast<uint16_t *>(spr.getBuffer());
   if(!cache.pixels || !screen) { draw(); return; }
-  const bool hit = cache.valid && key == cache.key;
+  const bool hit = cache.valid && cache.width == mapWidth && key == cache.key;
   if(!hit) draw();
-  for(int y = 0; y < WorldHeight; ++y)
+  for(int y = 0; y < mapHeight; ++y)
   {
-    auto *row = screen + (y + MapY) * DISPLAY_WIDTH + MapX;
-    auto *saved = cache.pixels + y * WorldWidth;
-    if(hit) memcpy(row, saved, WorldWidth * sizeof(*row));
-    else memcpy(saved, row, WorldWidth * sizeof(*row));
+    auto *row = screen + (y + MapY) * DISPLAY_WIDTH + mapX;
+    auto *saved = cache.pixels + y * mapWidth;
+    if(hit) memcpy(row, saved, mapWidth * sizeof(*row));
+    else memcpy(saved, row, mapWidth * sizeof(*row));
   }
   cache.key = key;
+  cache.width = mapWidth;
   cache.valid = true;
 }
 }
 
-static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
+static void drawRectangularBackdrop(const SolarPosition *sun, bool borders, bool preview)
 {
   static float hourCos[WorldWidth];
+  static int cachedWidth;
   static double cachedLongitude = NAN;
   static double cachedViewLon = NAN, cachedScale = NAN;
-  if(cachedViewLon != viewLon || cachedScale != viewScale || (sun && cachedLongitude != sun->longitude))
+  if(cachedWidth != mapWidth || cachedViewLon != viewLon || cachedScale != viewScale ||
+     (sun && cachedLongitude != sun->longitude))
   {
     cachedLongitude = sun ? sun->longitude : NAN;
     cachedViewLon = viewLon;
+    cachedWidth = mapWidth;
     cachedScale = viewScale;
-    for(int x = 0; x < WorldWidth; ++x)
+    for(int x = 0; x < mapWidth; ++x)
     {
-      const auto lon = viewLon + (360.0 * (x + .5) / WorldWidth - 180) / viewScale;
+      const auto lon = viewLon + (360.0 * (x + .5) / mapWidth - 180) / viewScale;
       sourceX[x] = int(std::floor((lon + 540) * LandWidth / 360)) % LandWidth;
       if(sun) hourCos[x] = std::cos((lon - sun->longitude) * Degree);
     }
@@ -707,17 +742,17 @@ static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
   const double sinDecl = sun ? std::sin(sun->latitude * Degree) : 0;
   const double cosDecl = sun ? std::cos(sun->latitude * Degree) : 0;
   constexpr uint16_t colors[] = {0x0926, 0x4bce, 0x0044, 0x2129, 0x3230, 0x7450};
-  for(int y = 0; y < WorldHeight; ++y)
+  for(int y = 0; y < mapHeight; ++y)
   {
-    const double lat = viewLat + (90 - 180.0 * (y + .5) / WorldHeight) / viewScale;
+    const double lat = viewLat + (90 - 180.0 * (y + .5) / mapHeight) / viewScale;
     const double latitude = lat * Degree;
     const int row = int((90 - lat) * LandHeight / 180);
     const float vertical = std::sin(latitude) * sinDecl, horizontal = std::cos(latitude) * cosDecl;
     int start = 0, previous = -1;
-    for(int x = 0; x <= WorldWidth; ++x)
+    for(int x = 0; x <= mapWidth; ++x)
     {
       int color = -1;
-      if(x < WorldWidth)
+      if(x < mapWidth)
       {
         const int col = sourceX[x];
         const bool land = WorldLand[row][col / 8] & (0x80 >> (col % 8));
@@ -726,7 +761,7 @@ static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
       }
       if(color != previous)
       {
-        if(previous >= 0) spr.drawFastHLine(MapX + start, MapY + y, x - start, colors[previous]);
+        if(previous >= 0) spr.drawFastHLine(mapX + start, MapY + y, x - start, colors[previous]);
         start = x;
         previous = color;
       }
@@ -735,16 +770,16 @@ static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
   for(int lon = -120; lon <= 120; lon += 60)
   {
     const auto x = worldX(lon * 1000000);
-    if(x >= MapX && x < MapX + WorldWidth) spr.drawFastVLine(x, MapY, WorldHeight, 0x3a6a);
+    if(x >= mapX && x < mapX + mapWidth) spr.drawFastVLine(x, MapY, mapHeight, 0x3a6a);
   }
   for(int lat = -60; lat <= 60; lat += 30)
   {
     const auto y = worldY(lat * 1000000);
-    if(y >= MapY && y < MapY + WorldHeight) spr.drawFastHLine(MapX, y, WorldWidth, 0x3a6a);
+    if(y >= MapY && y < MapY + mapHeight) spr.drawFastHLine(mapX, y, mapWidth, 0x3a6a);
   }
-  if(viewScale > 1 || borders)
+  if(!preview && (viewScale > 1 || borders))
   {
-    spr.setClipRect(MapX, MapY, WorldWidth, WorldHeight);
+    spr.setClipRect(mapX, MapY, mapWidth, mapHeight);
     const auto lines = [](const auto &coast, uint16_t color) {
       int lastX = 0, lastY = 0;
       bool connected = false;
@@ -752,9 +787,9 @@ static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
       {
         if(point.lon == 32767) { connected = false; continue; }
         const auto x = worldX(point.lon * 10000), y = worldY(point.lat * 10000);
-        if(connected && std::abs(x - lastX) < WorldWidth * viewScale / 2 &&
-           (x >= MapX || lastX >= MapX) && (x < MapX + WorldWidth || lastX < MapX + WorldWidth) &&
-           (y >= MapY || lastY >= MapY) && (y < MapY + WorldHeight || lastY < MapY + WorldHeight))
+        if(connected && std::abs(x - lastX) < mapWidth * viewScale / 2 &&
+           (x >= mapX || lastX >= mapX) && (x < mapX + mapWidth || lastX < mapX + mapWidth) &&
+           (y >= MapY || lastY >= MapY) && (y < MapY + mapHeight || lastY < MapY + mapHeight))
           spr.drawLine(lastX, lastY, x, y, color);
         lastX = x;
         lastY = y;
@@ -768,7 +803,7 @@ static void drawRectangularBackdrop(const SolarPosition *sun, bool borders)
 }
 
 static void drawRectangularMap(const char *title, Location origin, const SolarPosition *sun, MapExtent extent,
-                               bool borders = false)
+                               bool borders = false, bool preview = false)
 {
   azimuthOrigin = {};
   viewScale = extent.scale;
@@ -776,7 +811,7 @@ static void drawRectangularMap(const char *title, Location origin, const SolarPo
   viewLat = std::clamp(extent.latitude, -90 + 90 / viewScale, 90 - 90 / viewScale);
   mapTitle(title);
   mapBackdrop({0, viewLon, viewLat, viewScale, sun ? sun->longitude : 999, sun ? sun->latitude : 999,
-               double(borders)}, [&] { drawRectangularBackdrop(sun, borders); });
+               double(borders * 2 + preview)}, [&] { drawRectangularBackdrop(sun, borders, preview); });
   int x, y;
   if(mapPixel(origin, x, y))
   {
@@ -787,6 +822,7 @@ static void drawRectangularMap(const char *title, Location origin, const SolarPo
 
 void drawWorldMap(const char *title, Location origin, const SolarPosition *sun, bool zoom)
 {
+  setMapViewport(DISPLAY_WIDTH);
   const bool local = zoom && origin.valid();
   drawRectangularMap(title, origin, sun, local ? MapExtent{origin.longitude / 1e6, origin.latitude / 1e6, 2}
                                                : MapExtent{0, 0, 1});
@@ -807,14 +843,18 @@ void worldCaption(const char *caption, const char *controls)
   spr.drawString(controls, DISPLAY_WIDTH / 2, 160, FONT_DEFAULT);
 }
 
-void dxMapCaption(const char *caption, const char *details, const char *controls)
+void dxMapCaption(const char *caption, const char *details, const char *controls, int viewportWidth)
 {
+  const int width = viewportWidth > 0 ? viewportWidth : DISPLAY_WIDTH;
+  const int top = viewportWidth > 0 ? MapY + mapHeight + 10 : 137;
+  spr.setClipRect(0, top - 5, width, DISPLAY_HEIGHT - top + 5);
   spr.setTextDatum(MC_DATUM);
   spr.setTextColor(TH.text);
-  spr.drawString(caption, DISPLAY_WIDTH / 2, 137, FONT_DEFAULT);
-  spr.drawString(details, DISPLAY_WIDTH / 2, 150, FONT_DEFAULT);
+  spr.drawString(caption, width / 2, top, FONT_DEFAULT);
+  spr.drawString(details, width / 2, top + 13, FONT_DEFAULT);
   spr.setTextColor(TH.text_muted);
-  spr.drawString(controls, DISPLAY_WIDTH / 2, 163, FONT_DEFAULT);
+  if(controls) spr.drawString(controls, width / 2, top + 26, FONT_DEFAULT);
+  spr.clearClipRect();
 }
 
 namespace {
@@ -862,8 +902,8 @@ void drawMapPath(Location origin, Location selected, bool longPath)
     const auto point = destination(origin, bearing, length * i / 40);
     int x, y;
     const bool visible = mapPixel(point, x, y);
-    if(visible && previousVisible && std::abs(x - previousX) < WorldWidth / 3 &&
-       std::abs(y - previousY) < WorldHeight / 3)
+    if(visible && previousVisible && std::abs(x - previousX) < mapWidth / 3 &&
+       std::abs(y - previousY) < mapHeight / 3)
       spr.drawLine(previousX, previousY, x, y, 0x07d0);
     if(visible) { previousX = x; previousY = y; }
     previousVisible = visible;
@@ -872,14 +912,16 @@ void drawMapPath(Location origin, Location selected, bool longPath)
 }
 
 void drawDxMap(const char *title, Location origin, const Location *points, unsigned count,
-               Location selected, const MapView &view, bool drawPath)
+               Location selected, MapView &view, bool drawPath, int viewportWidth)
 {
+  setMapViewport(viewportWidth);
+  const bool preview = view.preview(millis());
   const auto preset = view.preset;
   const Location anchor = selected.valid() ? selected : origin;
   if(preset == MapPreset::Azimuthal && origin.valid())
   {
     azimuthOrigin = origin;
-    azimuthRadius = WorldHeight / 2 - 2;
+    azimuthRadius = mapHeight / 2 - 2;
     const auto selectedPath = direction(origin, selected);
     const double maxZoom = std::isfinite(selectedPath.kilometres) && selectedPath.kilometres > 0 ?
                            Pi * EarthRadiusKm / selectedPath.kilometres : 8.;
@@ -890,17 +932,19 @@ void drawDxMap(const char *title, Location origin, const Location *points, unsig
     azimuthMinDot = std::cos(std::min(Pi, Pi * (1 + .01 / azimuthRadius) / azimuthScale));
     mapTitle(title);
     mapBackdrop({1, double(origin.latitude), double(origin.longitude), azimuthScale,
-                 double(view.borders), double(TH.bg), 0}, [&] {
-      const int x = MapX + WorldWidth / 2, y = MapY + WorldHeight / 2;
+                 double(view.borders), double(TH.bg), double(preview)}, [&] {
+      const int x = mapX + mapWidth / 2, y = MapY + mapHeight / 2;
       spr.fillCircle(x, y, azimuthRadius, 0x0926);
       spr.drawCircle(x, y, azimuthRadius, 0x636c);
       for(int r = 1; r <= 3; ++r) spr.drawCircle(x, y, azimuthRadius * r / 4, 0x3a6a);
-      const auto lines = [](const auto &linework, uint16_t color) {
+      const auto lines = [preview](const auto &linework, uint16_t color) {
         int lastX = 0, lastY = 0;
         bool connected = false;
+        unsigned vertex = 0;
         for(const auto point : linework)
         {
-          if(point.lon == 32767) { connected = false; continue; }
+          if(point.lon == 32767) { connected = false; vertex = 0; continue; }
+          if(preview && vertex++ % 4) continue;
           int px, py;
           if(!mapPixel({point.lat * 10000, point.lon * 10000}, px, py)) { connected = false; continue; }
           if(connected && std::abs(lastX - px) + std::abs(lastY - py) < azimuthRadius / 2)
@@ -911,7 +955,7 @@ void drawDxMap(const char *title, Location origin, const Location *points, unsig
         }
       };
       lines(WorldCoast, 0x6d53);
-      if(view.borders) lines(WorldBorders, 0x8c71);
+      if(view.borders && !preview) lines(WorldBorders, 0x8c71);
       spr.drawFastHLine(x - 4, y, 9, TFT_CYAN);
       spr.drawFastVLine(x, y - 4, 9, TFT_CYAN);
     });
@@ -919,14 +963,14 @@ void drawDxMap(const char *title, Location origin, const Location *points, unsig
   else
   {
     MapExtent extent{0, 0, 1};
-    if(preset == MapPreset::Fit) extent = fitMap(points, count, anchor);
+    if(preset == MapPreset::Fit) extent = fitMap(points, count, origin.valid() ? origin : anchor);
     if(preset == MapPreset::Detail && anchor.valid())
       extent = {anchor.longitude / 1e6, anchor.latitude / 1e6, 5};
     if(preset == MapPreset::Europe) extent = {15, 52, 4};
     extent.scale = std::clamp(extent.scale * std::pow(1.2, view.zoom), 1., 16.);
     extent.longitude += view.east;
     extent.latitude += view.north;
-    if(selected.valid())
+    if(selected.valid() && !view.east && !view.north)
     {
       const auto dx = std::remainder(selected.longitude / 1e6 - extent.longitude, 360.);
       const auto dy = selected.latitude / 1e6 - extent.latitude;
@@ -944,9 +988,10 @@ void drawDxMap(const char *title, Location origin, const Location *points, unsig
       const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
       sun = sunPosition(leap ? 366 : 365, utc.tm_yday, utc.tm_hour + utc.tm_min / 60.);
     }
-    drawRectangularMap(title, origin, dated ? &sun : nullptr, extent, view.borders);
+    drawRectangularMap(title, origin, dated ? &sun : nullptr, extent, view.borders, preview);
   }
-  if(drawPath) drawMapPath(origin, selected, view.longPath);
+  spr.setClipRect(mapX, MapY, mapWidth, mapHeight);
+  if(drawPath && !preview) drawMapPath(origin, selected, view.longPath);
   MapCluster clusters[24]{};
   unsigned used = 0;
   for(unsigned i = 0; i < count; ++i)
@@ -956,6 +1001,7 @@ void drawDxMap(const char *title, Location origin, const Location *points, unsig
   }
   drawClusters(clusters, used);
   worldMarker(selected, true);
+  spr.clearClipRect();
 }
 
 void drawStationMap()
@@ -1063,6 +1109,7 @@ void radarStations(Location origin, const Location *points, unsigned count, Loca
 bool tick(bool visible)
 {
   tickDatabaseUpdate();
+  if(visible && stationMapVisible() && stationMap.takeSettledRedraw(millis())) return true;
   if(!diskAvailable() || streaming()) return false;
 #ifdef ATS_ADC1_MOD
   if(digitalRunning()) return false;

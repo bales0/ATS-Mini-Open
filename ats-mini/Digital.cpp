@@ -41,9 +41,10 @@ int activityMode(Mode mode)
   }
 }
 digital::Config settings;
-bool czech = false;
+constexpr bool czech = false;
 bool setupMenu = false;
 bool editing = false;
+int setupRow = 0;
 bool monochrome = false;
 bool cwBrowse = false;
 int option = 0;
@@ -56,10 +57,22 @@ enum class StationView { Waterfall, List, Radar, World };
 StationView stationView = StationView::Waterfall;
 int visibleHistoryCount;
 dx::MapView stationMap;
+bool mapLookupPending;
+enum class Choice { Closed, View, Map, Borders, Path, Channel, Setting };
+Choice choice = Choice::Closed;
+int choiceRow;
+uint32_t mapInteractionAt;
 using contextMenu::DecoderItem;
 using contextMenu::Focus;
 contextMenu::DecoderState decoderPanel;
 unsigned cwChannel = 0;
+int cwFocusCursor = 0;
+uint16_t cwFocusHz = 0;
+uint16_t observedCwFocusHz = 0;
+float cwSuggestedTone = 1000;
+bool cwFocusError = false;
+int pendingVolume = -1;
+uint32_t volumeEditedAt;
 bool digitalScreenOpen = false;
 
 std::atomic<bool> faxAutoOffset{true};
@@ -244,7 +257,6 @@ void drawSignal(digital::Signal signal, int x, int y) {
 
 const char *fieldName(int index) {
   switch(index) {
-    case 0: return tr("Language", "Jazyk");
     case 1: return tr("CW tone", "Ton CW");
     case 2: return tr("CW speed", "Rychlost CW");
     case 3: return tr("PSK tone", "Ton PSK");
@@ -288,7 +300,6 @@ void fieldValue(int index, char *out, size_t size) {
   constexpr const char *syncModes[] = {"AUTO", "SIGNAL", "UTC"};
   constexpr const char *depths[] = {"FAST", "NORMAL", "DEEP", "AUTO DEEP"};
   switch(index) {
-    case 0: snprintf(out, size, "%s", czech ? "CZ" : "EN"); break;
     case 1: {
       const auto tone = settings.cwRepair && settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
       if(tone) snprintf(out, size, "%u Hz", tone);
@@ -351,7 +362,6 @@ void fieldValue(int index, char *out, size_t size) {
 
 void adjust(int amount) {
   switch(option) {
-    case 0: czech = !czech; break;
     case 1: {
       if(settings.cwRepair) {
         const auto tone = settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
@@ -808,7 +818,7 @@ void drawHell(const digital::Snapshot &data, int viewport = DISPLAY_WIDTH, bool 
 
 void drawSetup() {
   char line[56];
-  const int first = std::clamp(option - 4, 0, LastField - 6);
+  const int first = std::clamp(option - 4, 1, LastField - 6);
   for(int i = first; i <= first + 6; ++i) {
     char value[22];
     fieldValue(i, value, sizeof(value));
@@ -816,8 +826,7 @@ void drawSetup() {
              fieldName(i), value);
     drawText(line, ChartX, 30 + (i - first) * 16);
   }
-  drawText(uiLayoutIdx == UI_CONTEXT ? tr("Click: edit/apply   Hold: panel", "Klik: upravit/uložit   Podržet: panel") :
-           tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
+  drawText(tr("Click: edit/apply   Short: back", "Klik: upravit/ulozit   Kratky: zpet"), ChartX, 152);
 }
 
 void openSetup() {
@@ -828,7 +837,7 @@ void openSetup() {
            settings.mode == Mode::Cw ? CwRepairField :
            settings.mode == Mode::Js8 ? Js8RateField : digital::isTunedDecoder(settings.mode) ? FramedToneField :
            settings.mode == Mode::FeldHell ? HellToneField :
-           settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? FaxOffsetField : 0;
+           settings.mode == Mode::Sstv ? SstvFormatField : settings.mode == Mode::Wefax ? FaxOffsetField : 9;
 }
 
 } // namespace
@@ -861,9 +870,24 @@ void digitalSetRfBusy(bool busy) {
   digital::setRfBusy(rfDepth != 0);
 }
 
+static int cwFocusUpper()
+{
+  return isSSB() ? std::min(int(getCurrentBandwidth()->hz), ats::CwAcquisition::maxTone) :
+                   ats::CwAcquisition::maxTone;
+}
+
+static void applyPendingVolume()
+{
+  if(pendingVolume < 0) return;
+  const int change = pendingVolume - volume;
+  pendingVolume = -1;
+  if(change) doVolume(change);
+}
+
 void digitalStop() {
   digital::stop();
   receiverCaptureAudio(false);
+  applyPendingVolume();
   restoreFaxTune();
 }
 
@@ -904,6 +928,9 @@ bool digitalTick() {
     receiverCaptureAudio(false);
     restoreFaxTune();
   }
+  const bool volumeApplied = pendingVolume >= 0 &&
+                             (!digitalRunning() || millis() - volumeEditedAt >= 180);
+  if(volumeApplied) applyPendingVolume();
   static uint32_t logAt, logSequence, logOptInSequence;
   static bool autoWasEnabled = false;
   const bool autoEnabled = dx::autoLog();
@@ -935,17 +962,21 @@ bool digitalTick() {
   static uint32_t lastDraw;
   static uint32_t lastMapSequence;
   if(currentCmd != CMD_DIGITAL) {
-    if(digitalScreenOpen && uiLayoutIdx == UI_CONTEXT) {
+    choice = Choice::Closed;
+    if(digitalScreenOpen) {
       decoderPanel.focus = Focus::Select;
       setupMenu = editing = false;
     }
     digitalScreenOpen = false;
-    return false;
+    return volumeApplied;
   }
   digitalScreenOpen = true;
+  if(volumeApplied) return true;
   const bool world = stationView == StationView::World;
   const bool ftMap = world && digital::isFt(settings.mode) && digitalRunning();
   const uint32_t now = millis();
+  if(world && (stationMap.takeSettledRedraw(now) ||
+               (mapLookupPending && now - mapInteractionAt >= dx::MapView::settleMs))) return true;
   if(now - lastDraw < (world && !ftMap ? 1000 : 180)) return false;
   if(ftMap && lastMapSequence == logSequence && now - lastDraw < 10000) return false;
   lastMapSequence = logSequence;
@@ -967,7 +998,7 @@ void digitalRotate(int16_t amount) {
       tuneCw(amount);
     } else if(!digital::isImage(settings.mode)) row = std::clamp(row + amount, 0, std::max(0, visibleHistoryCount - 1));
   } else if(setupMenu && editing) adjust(amount);
-  else if(setupMenu) option = std::clamp(option + amount, 0, LastField);
+  else if(setupMenu) option = std::clamp(option + amount, 1, LastField);
   else {
     const int modes = int(Mode::Back) + 1;
     settings.mode = Mode(((int(settings.mode) + amount) % modes + modes) % modes);
@@ -1010,9 +1041,12 @@ bool digitalClick(bool shortPress) {
     if(active.mode == Mode::Wefax && !active.faxLpm && (!active.faxRepair || !active.faxAutoPhase)) active.faxLpm = 120;
     if(active.mode == Mode::Wefax && !prepareFaxTune(active)) return true;
     if(active.mode == Mode::Cw) {
+      cwFocusError = false;
+      observedCwFocusHz = 0;
       if(active.cwRepair && active.cwDeepTone != UINT16_MAX) active.cwTone = active.cwDeepTone;
       if(isSSB()) active.cwAcquireUpper = std::min(unsigned(getCurrentBandwidth()->hz), unsigned(ats::CwAcquisition::maxTone));
       if(active.cwTone > active.cwAcquireUpper) active.cwTone = 0;
+      if(cwFocusHz <= active.cwAcquireUpper) active.cwFocusHz = cwFocusHz;
     }
     if(digital::start(active)) receiverCaptureAudio(true);
     else restoreFaxTune();
@@ -1046,21 +1080,44 @@ bool digitalContextActive()
 #ifdef ATS_LOCAL_FM_LAB
   if(internetRadio::ownsRadio()) return false;
 #endif
-  return currentCmd == CMD_DIGITAL && uiLayoutIdx == UI_CONTEXT && usesAdc1Audio() && !sleepOn();
+  return currentCmd == CMD_DIGITAL && usesAdc1Audio() && !sleepOn();
+}
+
+int digitalDecoderCount() { return int(Mode::Back); }
+const char *digitalDecoderName(int index) { return modeName(Mode(index)); }
+int digitalDecoderIndex() { return std::min(int(settings.mode), digitalDecoderCount() - 1); }
+
+void digitalSelectDecoder(int index)
+{
+  if(digitalRunning() || !usesAdc1Audio() || index < 0 || index >= digitalDecoderCount()) return;
+  if(settings.mode != Mode(index)) {
+    settings.mode = Mode(index);
+    stationView = StationView::Waterfall;
+    visibleHistoryCount = row = cwChannel = 0;
+    cwFocusHz = observedCwFocusHz = cwFocusCursor = 0;
+    cwFocusError = false;
+  }
+  decoderPanel.focus = Focus::Select;
+  decoderPanel.selected = DecoderItem::Run;
+  currentCmd = CMD_DIGITAL;
 }
 
 static unsigned decoderItems(bool running, bool history)
 {
   using contextMenu::decoderBit;
-  unsigned items = decoderBit(DecoderItem::Mute) |
+  unsigned items = decoderBit(DecoderItem::Mute) | decoderBit(DecoderItem::Volume) |
                    decoderBit(DecoderItem::Fullscreen) | decoderBit(DecoderItem::Back);
   if(settings.mode != Mode::Back) items |= decoderBit(DecoderItem::Run);
   // Changing tuner gain invalidates the ADC stream. Only the speaker mute is safe during capture.
-  if(!running) items |= decoderBit(DecoderItem::Mode) | decoderBit(DecoderItem::Settings) | decoderBit(DecoderItem::Volume);
+  if(!running) items |= decoderBit(DecoderItem::Mode) | decoderBit(DecoderItem::Settings);
   if(!running || (settings.mode == Mode::Cw && isSSB())) items |= decoderBit(DecoderItem::Tune);
   if(history && !digital::isImage(settings.mode) && settings.mode != Mode::FeldHell)
     items |= decoderBit(DecoderItem::History);
-  if(settings.mode == Mode::Cw && settings.cwMultiple()) items |= decoderBit(DecoderItem::Channel);
+  if(settings.mode == Mode::Cw) {
+    if(cwFocusUpper() >= ats::CwAcquisition::minTone) items |= decoderBit(DecoderItem::FocusTone);
+    if(cwFocusHz || (running && observedCwFocusHz)) items |= decoderBit(DecoderItem::AutoTone);
+    else if(settings.cwMultiple()) items |= decoderBit(DecoderItem::Channel);
+  }
   if(digital::hasStationFields(settings.mode) && (running || history)) {
     items |= decoderBit(DecoderItem::View);
     if(stationView == StationView::World) items |= decoderBit(DecoderItem::Map);
@@ -1073,70 +1130,372 @@ static void scrollResults(int amount)
   row = std::clamp(row + amount, 0, std::max(0, visibleHistoryCount - 1));
 }
 
+static void setContextCwFocus(uint16_t hz)
+{
+  cwFocusError = digitalRunning() && !digital::setCwFocus(hz);
+  if(cwFocusError) return;
+  cwFocusHz = hz;
+  cwChannel = row = 0;
+}
+
+static int decoderSetupFields(int *fields)
+{
+  int count = 0;
+  const auto add = [&](std::initializer_list<int> items) {
+    for(int field : items) fields[count++] = field;
+  };
+  const auto mode = settings.mode;
+  switch(mode) {
+    case Mode::Cw: add({CwRepairField, 1, 2}); break;
+    case Mode::Psk31: case Mode::Psk63: case Mode::Psk125: case Mode::Psk250: add({3}); break;
+    case Mode::Rtty: add({4, 5, 6, 7, 8}); break;
+    case Mode::RttyDwd: add({4, 6, DwdShiftField, 8}); break;
+    case Mode::Navtex: add({12, 13, 14, 15}); break;
+    case Mode::Wefax: add({16, 17, FaxOffsetField, 18, 19, FaxHorizontalField, FaxRepairField}); break;
+    case Mode::Sstv: add({SstvFormatField, SstvAfcField, SstvRepairField}); break;
+    case Mode::FeldHell: add({HellToneField}); break;
+    case Mode::Js8: add({Js8RateField, Js8CompressionField}); break;
+    default: break;
+  }
+  if(digital::isTunedDecoder(mode)) add({FramedToneField});
+  if(digital::isKeyboardFsk(mode)) add({KeyboardPolarityField});
+  if(digital::usesTimeSync(mode)) add({TimeSyncField});
+  if(digital::isFt(mode)) add({DepthField});
+  if(!digital::isImage(mode) && mode != Mode::FeldHell) add({9, 10, 11});
+  return count;
+}
+
+static int configuredCwTone()
+{
+  return settings.cwRepair && settings.cwDeepTone != UINT16_MAX ? settings.cwDeepTone : settings.cwTone;
+}
+
+static void setConfiguredCwTone(uint16_t tone)
+{
+  if(settings.cwRepair) settings.cwDeepTone = tone;
+  else settings.cwTone = tone;
+}
+
+static contextMenu::Options decoderSettingOptions(int field, int row = -1)
+{
+  const auto choices = [row](const char *const *labels, int count, int active) {
+    return contextMenu::Options{count, active, row >= 0 && row < count ? labels[row] : nullptr};
+  };
+  static const char *const polarity[] = {"Normal", "Reverse"};
+  static const char *const onOff[] = {"Off", "On"};
+  static const char *const depth[] = {"NORMAL", "AUTO DEEP"};
+  static const char *const cwToneOptions[] = {"Auto x1", "Auto x3", "Manual"};
+  static const char *const baud[] = {"45.45 Bd", "50 Bd", "75 Bd", "100 Bd"};
+  static const char *const palette[] = {"Color", "Gray"};
+  static const char *const faxPolarityLabels[] = {"Auto", "Normal", "Reverse"};
+  static const char *const faxStart[] = {"Manual", "Phasing"};
+  static const char *const sync[] = {"AUTO", "SIGNAL", "UTC"};
+  static const char *const ftDepth[] = {"FAST", "NORMAL", "AUTO DEEP", "DEEP"};
+  static const char *const shift[] = {"85 Hz", "450 Hz"};
+  static const char *const js8Text[] = {"Frame code", "Decoded text"};
+  switch(field) {
+    case 1: return choices(cwToneOptions, 3, configuredCwTone() ? 2 : int(settings.cwMultiple()));
+    case 5: return choices(baud, 4, settings.baud);
+    case 6: return choices(polarity, 2, settings.reverse);
+    case 9: return choices(palette, 2, monochrome);
+    case 13: return choices(polarity, 2, settings.navtexReverse);
+    case 14: case 15: {
+      static char letter[2];
+      letter[0] = char('A' + row - 1);
+      const auto filter = field == 14 ? settings.navtexStation : settings.navtexSubject;
+      return {27, filter ? filter - 'A' + 1 : 0, row > 0 && row <= 26 ? letter : "All"};
+    }
+    case 16: {
+      static char rate[12];
+      const int count = std::size(faxRates);
+      const int active = std::find(std::begin(faxRates), std::end(faxRates), settings.faxLpm) - faxRates;
+      if(row > 0 && row < count) snprintf(rate, sizeof(rate), "%u LPM", faxRates[row]);
+      return {count, active < count ? active : 0, row > 0 && row < count ? rate : "AUTO"};
+    }
+    case 17: return choices(faxStart, 2, settings.faxAutoPhase);
+    case 18: return choices(faxPolarityLabels, 3, int(faxPolarity));
+    case FaxOffsetField: return choices(onOff, 2, faxAutoOffset);
+    case TimeSyncField: return choices(sync, 3, int(settings.timeSync));
+    case DepthField: return choices(ftDepth, 4, settings.depth == digital::Depth::AutoDeep ? 2 :
+                                                settings.depth == digital::Depth::Deep ? 3 : int(settings.depth));
+    case CwRepairField: return choices(depth, 2, settings.cwRepair);
+    case SstvFormatField: {
+      const int count = std::size(sstvFormats);
+      const int active = std::find(std::begin(sstvFormats), std::end(sstvFormats), settings.sstvMidFrameVis) - sstvFormats;
+      return {count, active < count ? active : 0, row == 0 ? "Off" : row == 1 ? "AUTO" :
+              row > 1 && row < count ? ats::sstvName(sstvFormats[row]) : nullptr};
+    }
+    case SstvAfcField: return choices(onOff, 2, settings.sstvAfc);
+    case SstvRepairField: return choices(depth, 2, settings.sstvRepair);
+    case FaxRepairField: return choices(depth, 2, settings.faxRepair);
+    case DwdShiftField: return choices(shift, 2, settings.dwdShift == 450);
+    case Js8RateField: return choices(js8Rates, std::size(js8Rates), settings.js8Rate);
+    case KeyboardPolarityField: return choices(polarity, 2, settings.keyboardReverse);
+    case Js8CompressionField: return choices(js8Text, 2, settings.expandJs8);
+    default: return {};
+  }
+}
+
+static void applySettingOption(int value)
+{
+  if(option == 1) {
+    if(value == 2) {
+      if(!configuredCwTone())
+        setConfiguredCwTone(std::clamp(1000, ats::CwAcquisition::minTone,
+                                      std::max(ats::CwAcquisition::minTone, cwFocusUpper())));
+      editing = true;
+    } else {
+      setConfiguredCwTone(0);
+      if(settings.cwRepair) settings.cwDeepMulti = value == 1;
+      else settings.cwMulti = value == 1;
+    }
+    return;
+  }
+  const auto options = decoderSettingOptions(option);
+  if(value != options.active) adjust(value - options.active);
+}
+
+constexpr dx::MapPreset mapPresets[] = {dx::MapPreset::Fit, dx::MapPreset::World, dx::MapPreset::Detail,
+                                       dx::MapPreset::Europe, dx::MapPreset::Azimuthal};
+constexpr const char *mapOptions[] = {"Auto Fit", "World", "Selected", "Europe", "Azimuthal",
+                                      "Zoom", "Pan E/W", "Pan N/S", "Borders", "Path"};
+
+static int mapPresetSelection()
+{
+  return std::find(std::begin(mapPresets), std::end(mapPresets), stationMap.preset) - std::begin(mapPresets);
+}
+
+static StationView viewChoice(int row)
+{
+  return digital::isFt(settings.mode) && row >= int(StationView::Radar) ? StationView::World : StationView(row);
+}
+
+static contextMenu::Options decoderChoices(int row = -1)
+{
+  constexpr const char *views[] = {"Spectrum", "Stations", "Radar", "World map"};
+  constexpr const char *channels[] = {"All", "CW 1", "CW 2", "CW 3"};
+  switch(choice) {
+    case Choice::View: {
+      const bool ft = digital::isFt(settings.mode);
+      const int count = ft ? 3 : 4;
+      const int active = ft && stationView == StationView::World ? 2 : int(stationView);
+      return {count, active, row >= 0 && row < count ? views[int(viewChoice(row))] : nullptr};
+    }
+    case Choice::Map:
+      return {int(std::size(mapOptions)), mapPresetSelection(),
+              row >= 0 && row < int(std::size(mapOptions)) ? mapOptions[row] : nullptr};
+    case Choice::Borders: return {2, stationMap.borders, row == 0 ? "Off" : "On"};
+    case Choice::Path: return {2, stationMap.longPath, row == 0 ? "Short path" : "Long path"};
+    case Choice::Channel:
+      return {int(std::size(channels)), int(cwChannel), row >= 0 && row < int(std::size(channels)) ? channels[row] : nullptr};
+    case Choice::Setting: return decoderSettingOptions(option, row);
+    default: return {};
+  }
+}
+
+static void openChoice(Choice next)
+{
+  choice = next;
+  choiceRow = std::max(0, decoderChoices().active);
+}
+
+static void chooseDecoderOption(int amount, bool back)
+{
+  const int count = decoderChoices().count;
+  choiceRow = std::clamp(choiceRow + amount, 0, count);
+  if(amount) return;
+  const auto previous = choice;
+  const int selected = choiceRow;
+  openChoice(previous == Choice::Borders || previous == Choice::Path ? Choice::Map : Choice::Closed);
+  if(back || selected == count) return;
+  switch(previous) {
+    case Choice::View:
+      stationView = viewChoice(selected);
+      mapLookupPending = false;
+      break;
+    case Choice::Map:
+      if(selected < int(std::size(mapPresets))) {
+        stationMap.preset = mapPresets[selected];
+        stationMap.zoom = stationMap.east = stationMap.north = 0;
+        stationMap.control = 1;
+      } else if(selected <= 7) {
+        stationMap.control = selected - 4;
+        decoderPanel.focus = Focus::Edit;
+      } else openChoice(selected == 8 ? Choice::Borders : Choice::Path);
+      break;
+    case Choice::Borders: stationMap.borders = selected != 0; break;
+    case Choice::Path: stationMap.longPath = selected != 0; break;
+    case Choice::Channel: cwChannel = selected; break;
+    case Choice::Setting: applySettingOption(selected); break;
+    default: break;
+  }
+}
+
+static void contextSetupInput(int amount, bool back)
+{
+  if(digitalRunning()) {
+    setupMenu = editing = false;
+    return;
+  }
+  int fields[LastField + 1];
+  const int count = decoderSetupFields(fields);
+  setupRow = std::clamp(setupRow, 0, count);
+  if(setupRow == count) editing = false;
+  if(back || (!amount && setupRow == count)) {
+    if(editing) editing = false;
+    else setupMenu = false;
+  } else if(!amount) {
+    if(editing) editing = false;
+    else {
+      option = fields[setupRow];
+      if(decoderSettingOptions(option).count) openChoice(Choice::Setting);
+      else editing = true;
+    }
+  }
+  else if(editing) {
+    option = fields[setupRow];
+    if(option == 1) setConfiguredCwTone(std::clamp(configuredCwTone() + 10 * amount,
+      ats::CwAcquisition::minTone, std::max(ats::CwAcquisition::minTone, cwFocusUpper())));
+    else adjust(amount);
+  } else setupRow = std::clamp(setupRow + amount, 0, count);
+}
+
 void digitalContextInput(int16_t amount, int16_t accelerated, bool back)
 {
+  if(contextMenu::navigationOpen()) {
+    contextMenu::navigate(amount, back);
+    return;
+  }
   const bool running = digitalRunning();
   const unsigned items = decoderItems(running, visibleHistoryCount != 0);
   decoderPanel.update(items);
   const int scroll = scrollDirection * int(amount);
   const auto item = decoderPanel.selected;
+  if(amount && stationView == StationView::World) mapInteractionAt = millis();
+  if(choice != Choice::Closed) {
+    if(choice == Choice::Setting && running) {
+      choice = Choice::Closed;
+      setupMenu = editing = false;
+    } else chooseDecoderOption(scroll, back);
+    return;
+  }
   const auto leave = [running] {
     if(running) decoderPanel.selected = DecoderItem::Run;
     else if(restoreFaxTune()) currentCmd = CMD_NONE;
   };
   if(setupMenu) {
-    if(running || back) setupMenu = editing = false;
-    else if(amount) digitalRotate(scroll);
-    else editing = !editing;
+    contextSetupInput(scroll, back);
   } else if(back) {
-    if(!decoderPanel.back()) leave();
+    if(decoderPanel.focus == Focus::Edit && item == DecoderItem::Volume) applyPendingVolume();
+    if(decoderPanel.focus == Focus::Edit && item == DecoderItem::Map) {
+      decoderPanel.back();
+      openChoice(Choice::Map);
+    } else if(!decoderPanel.back()) leave();
   } else if(decoderPanel.focus == Focus::Fullscreen) {
     if(!amount) decoderPanel.back();
-    else if(stationView == StationView::World && digital::hasStationFields(settings.mode)) stationMap.adjust(amount);
+    else if(stationView == StationView::World && digital::hasStationFields(settings.mode) &&
+            stationMap.control >= 1 && stationMap.control <= 3) stationMap.adjust(amount);
     else scrollResults(scroll);
   } else if(decoderPanel.focus == Focus::Edit) {
-    if(!amount) decoderPanel.back();
+    if(!amount) {
+      if(item == DecoderItem::Volume) applyPendingVolume();
+      if(item == DecoderItem::FocusTone) setContextCwFocus(cwFocusCursor);
+      decoderPanel.back();
+      if(item == DecoderItem::Map) openChoice(Choice::Map);
+    }
     else switch(item) {
-      case DecoderItem::Mode:
-        settings.mode = Mode(((int(settings.mode) + scroll) % int(Mode::Back) + int(Mode::Back)) % int(Mode::Back));
-        stationView = StationView::Waterfall;
-        visibleHistoryCount = row = cwChannel = 0;
-        break;
       case DecoderItem::Tune:
         if(settings.mode == Mode::Cw && isSSB()) tuneCw(amount);
         else if(doTune(amount)) prefsRequestSave(SAVE_CUR_BAND);
         break;
-      case DecoderItem::Volume: doVolume(encoderAcceleration && accelerated ? accelerated : amount); break;
+      case DecoderItem::Volume:
+        if(running) {
+          const int value = pendingVolume < 0 ? volume : pendingVolume;
+          const int delta = encoderAcceleration && accelerated ? accelerated : amount;
+          pendingVolume = std::clamp(value + delta, 0, 63);
+          volumeEditedAt = millis();
+        } else doVolume(encoderAcceleration && accelerated ? accelerated : amount);
+        break;
+      case DecoderItem::FocusTone: {
+        const int steps = encoderAcceleration && accelerated ? accelerated : amount;
+        cwFocusCursor = std::clamp(cwFocusCursor + 10 * scrollDirection * steps,
+                                   ats::CwAcquisition::minTone, cwFocusUpper());
+        break;
+      }
       case DecoderItem::History: scrollResults(scroll); break;
-      case DecoderItem::Channel: cwChannel = std::clamp(int(cwChannel) + scroll, 0, int(digital::CwChannels)); break;
+      case DecoderItem::Map: stationMap.adjust(scroll); break;
       default: break;
     }
   } else if(amount) decoderPanel.move(scroll, items);
   else switch(item) {
     case DecoderItem::Run: digitalClick(false); break;
+    case DecoderItem::Mode: contextMenu::openNavigation(contextMenu::Page::Decoders); break;
     case DecoderItem::Mute: muteOn(MUTE_MAIN, !muteOn(MUTE_MAIN)); break;
-    case DecoderItem::Settings: openSetup(); break;
-    case DecoderItem::View:
-      stationView = StationView((int(stationView) + 1) % 4);
-      if(stationView == StationView::Radar && digital::isFt(settings.mode)) stationView = StationView::World;
-      if(stationView == StationView::World) decoderPanel.focus = Focus::Fullscreen;
+    case DecoderItem::Settings:
+      openSetup();
+      setupRow = 0;
       break;
-    case DecoderItem::Map:
-      stationMap.nextControl();
-      decoderPanel.focus = Focus::Fullscreen;
+    case DecoderItem::View: openChoice(Choice::View); break;
+    case DecoderItem::Map: openChoice(Choice::Map); break;
+    case DecoderItem::Channel: openChoice(Choice::Channel); break;
+    case DecoderItem::Volume:
+      decoderPanel.focus = Focus::Edit;
       break;
+    case DecoderItem::FocusTone:
+      cwFocusCursor = std::clamp(cwFocusHz ? int(cwFocusHz) : int(std::lround(cwSuggestedTone / 10)) * 10,
+                                ats::CwAcquisition::minTone, cwFocusUpper());
+      decoderPanel.focus = Focus::Edit;
+      break;
+    case DecoderItem::AutoTone: setContextCwFocus(0); break;
     case DecoderItem::Fullscreen: decoderPanel.focus = Focus::Fullscreen; break;
     case DecoderItem::Back: leave(); break;
     default: decoderPanel.focus = Focus::Edit; break;
   }
 }
 
+static void drawContextSetup(const contextMenu::Rect &panel)
+{
+  int fields[LastField + 1];
+  const int count = decoderSetupFields(fields);
+  const int selected = std::clamp(setupRow, 0, count);
+  const int visible = panel.height / contextMenu::Layout::rowHeight;
+  const int first = contextMenu::firstRow(selected, count + 1, visible);
+  spr.setClipRect(panel.x, panel.y, panel.width, panel.height);
+  spr.drawFastVLine(panel.x, panel.y, panel.height, TH.menu_border);
+  for(int row = first; row <= count && row < first + visible; ++row) {
+    char value[22] = "";
+    if(row < count) fieldValue(fields[row], value, sizeof(value));
+    const char *label = row < count ? fieldName(fields[row]) : tr("Back", "Zpět");
+    contextMenu::drawPanelRow(panel, panel.y + 3 + (row - first) * contextMenu::Layout::rowHeight,
+                              label, value, row == selected, editing, row < count);
+  }
+  const int x = panel.x + panel.width - 4;
+  if(first) spr.fillTriangle(x - 2, panel.y + 4, x + 2, panel.y + 4, x, panel.y + 1, TH.text_muted);
+  if(first + visible <= count) {
+    const int y = panel.y + panel.height - 2;
+    spr.fillTriangle(x - 2, y - 3, x + 2, y - 3, x, y, TH.text_muted);
+  }
+  spr.clearClipRect();
+}
+
 static void drawDecoderPanel(const contextMenu::Rect &panel, bool running, bool history)
 {
+  if(choice != Choice::Closed) {
+    const auto options = decoderChoices();
+    contextMenu::drawOptionList(panel, options.count, std::min(choiceRow, options.count), options.active,
+      [](int row) { return decoderChoices(row).label; }, tr("Back", "Zpět"));
+    return;
+  }
+  if(setupMenu && !running) {
+    drawContextSetup(panel);
+    return;
+  }
+  if(contextMenu::drawNavigation(panel, czech)) return;
   static constexpr const char *names[][2] = {
-    {"Start", "Spustit"}, {"Decoder", "Dekodér"}, {"Tune", "Ladění"}, {"Volume", "Hlasitost"},
-    {"Mute", "Ztlumit"}, {"Settings", "Nastavení"}, {"History", "Historie"}, {"CW channel", "CW kanál"},
-    {"View", "Pohled"}, {"Next map tool", "Další nástroj"}, {"Fullscreen", "Celá plocha"}, {"Back", "Zpět"}
+    {"Start", "Spustit"}, {"Decoders", "Dekodéry"}, {"Tune", "Ladění"}, {"Volume", "Hlasitost"},
+    {"Mute", "Ztlumit"}, {"CW focus", "Výběr tónu"}, {"Clear focus", "Zrušit výběr"},
+    {"Settings", "Nastavení"}, {"History", "Historie"}, {"CW channel", "CW kanál"},
+    {"View", "Pohled"}, {"Map control", "Ovládání mapy"}, {"Fullscreen", "Celá plocha"}, {"Back", "Zpět"}
   };
   constexpr int size = int(DecoderItem::Count);
   static_assert(std::size(names) == size);
@@ -1163,17 +1522,46 @@ static void drawDecoderPanel(const contextMenu::Rect &panel, bool running, bool 
         if(running) label = settings.mode == Mode::Wefax ? tr("Save and stop", "Uložit a stop") : "Stop";
         break;
       case DecoderItem::Tune: if(settings.mode == Mode::Cw && isSSB()) value = "10Hz"; break;
-      case DecoderItem::Volume: snprintf(number, sizeof(number), "%u", unsigned(volume)); value = number; break;
+      case DecoderItem::Volume:
+        snprintf(number, sizeof(number), "%d%s", pendingVolume < 0 ? int(volume) : pendingVolume,
+                 pendingVolume < 0 ? "" : "*");
+        value = number;
+        break;
+      case DecoderItem::FocusTone:
+        if(decoderPanel.focus == Focus::Edit && decoderPanel.selected == item)
+          snprintf(number, sizeof(number), "%d Hz", cwFocusCursor);
+        else if(cwFocusHz) snprintf(number, sizeof(number), "%u Hz", cwFocusHz);
+        else snprintf(number, sizeof(number), "%s", tr("Select", "Vybrat"));
+        value = number;
+        break;
       case DecoderItem::Mute: if(muteOn(MUTE_MAIN)) value = tr("On", "Ano"); break;
       case DecoderItem::History: snprintf(number, sizeof(number), "%d", row + 1); value = number; break;
       case DecoderItem::Channel:
         if(cwChannel) { snprintf(number, sizeof(number), "%u", cwChannel); value = number; }
         else value = tr("All", "Vše");
         break;
+      case DecoderItem::View:
+        switch(stationView) {
+          case StationView::Waterfall: value = tr("Spectrum", "Spektrum"); break;
+          case StationView::List: value = tr("Stations", "Stanice"); break;
+          case StationView::Radar: value = "Radar"; break;
+          case StationView::World: value = tr("World map", "Mapa světa"); break;
+        }
+        break;
+      case DecoderItem::Map: {
+        if(decoderPanel.focus == Focus::Edit && decoderPanel.selected == item) {
+          if(stationMap.control == 1) snprintf(number, sizeof(number), "Zoom %+d", stationMap.zoom);
+          else if(stationMap.control == 2) snprintf(number, sizeof(number), "E/W %+d", stationMap.east);
+          else snprintf(number, sizeof(number), "N/S %+d", stationMap.north);
+          value = number;
+        } else value = mapOptions[mapPresetSelection()];
+        break;
+      }
       default: break;
     }
     contextMenu::drawPanelRow(panel, panel.y + 3 + (i - first) * contextMenu::Layout::rowHeight,
-                              label, value, i == selected, decoderPanel.focus == Focus::Edit);
+                              label, value, i == selected, decoderPanel.focus == Focus::Edit,
+                              item == DecoderItem::Map || item == DecoderItem::View || item == DecoderItem::FocusTone);
   }
   const int x = panel.x + panel.width - 4;
   if(first) spr.fillTriangle(x - 2, panel.y + 4, x + 2, panel.y + 4, x, panel.y + 1, TH.text_muted);
@@ -1200,9 +1588,9 @@ static int spectrumX(float hz, int width)
   return ChartX + lroundf(hz * width / (digital::SpectrumBins * digital::SpectrumBinHz));
 }
 
-static void drawSpectrum(const digital::Snapshot &data, int width)
+static void drawSpectrum(const digital::Snapshot &data, int width, bool showSamples = true)
 {
-  for(int i = 0; i < digital::SpectrumBins; ++i) {
+  for(int i = 0; showSamples && i < digital::SpectrumBins; ++i) {
     const int x = ChartX + i * width / digital::SpectrumBins;
     const int pixels = ChartX + (i + 1) * width / digital::SpectrumBins - x;
     const uint8_t level = data.waterfall[0][i];
@@ -1218,6 +1606,25 @@ static void drawSpectrum(const digital::Snapshot &data, int width)
     snprintf(label, sizeof(label), "%d", hz);
     const int x = std::min(spectrumX(hz, width), ChartX + width - 24);
     drawText(label, x, ChartY + 46, FONT_DEFAULT);
+  }
+}
+
+static bool editingCwFocus()
+{
+  return decoderPanel.focus == Focus::Edit && decoderPanel.selected == DecoderItem::FocusTone;
+}
+
+constexpr int CwFocusHalfWidth = 45;
+
+static void drawCwFocus(const digital::Snapshot &data, int width)
+{
+  const bool selecting = editingCwFocus();
+  const int hz = selecting ? cwFocusCursor : digitalRunning() && data.cwFocusHz ? data.cwFocusHz : cwFocusHz;
+  if(hz) {
+    const int left = spectrumX(hz - CwFocusHalfWidth, width);
+    const int right = spectrumX(hz + CwFocusHalfWidth, width);
+    spr.drawRect(left, ChartY - 1, right - left + 1, digital::SpectrumRows + 24,
+                 selecting ? TFT_YELLOW : cwFocusError || data.cwFocusFailed ? TFT_RED : TFT_GREEN);
   }
 }
 
@@ -1243,7 +1650,8 @@ static void drawResultText(const char *source, int x, int y, int width, int line
 static void drawContextCw(const digital::Snapshot &data, int width)
 {
   constexpr uint16_t colors[] = {TFT_YELLOW, TFT_CYAN, TFT_PINK};
-  const bool multiple = settings.cwMultiple();
+  const uint16_t focus = digitalRunning() ? data.cwFocusHz : cwFocusHz;
+  const bool multiple = !focus && settings.cwMultiple();
   const int channels = multiple ? digital::CwChannels : 1;
   int y = 96;
   for(int i = 0; i < channels; ++i) {
@@ -1259,6 +1667,7 @@ static void drawContextCw(const digital::Snapshot &data, int width)
     const digital::Result *entry = nullptr;
     for(int j = row; j < data.count && !entry; ++j) {
       const auto &candidate = historyAt(data, j);
+      if(focus && fabsf(candidate.hz - focus) > CwFocusHalfWidth) continue;
       if(!multiple || (candidate.cwChannel == i + 1 &&
          (row > 0 || !data.cwAcquireAvailable || candidate.cwChannelGeneration == lane.generation) &&
          (row > 0 || !tone || fabsf(candidate.hz - tone) < 55))) entry = &candidate;
@@ -1337,10 +1746,10 @@ static void drawCompactDecoder(const digital::Snapshot &data)
   if(running && data.signal != digital::Signal::None) drawSignal(data.signal, 110, 20);
   if(digital::isImage(settings.mode)) drawContextImage(data);
   else if(settings.mode == Mode::FeldHell) drawHell(data, area.content.width, true);
-  else if(matching && (running || data.count)) {
+  else if((matching && (running || data.count)) || (settings.mode == Mode::Cw && (editingCwFocus() || cwFocusHz))) {
     const bool spectrum = stationView == StationView::Waterfall;
     if(running && settings.mode == Mode::Cw) {
-      const char *depth = settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
+      const char *depth = !data.cwFocusHz && settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
                           settings.cwRepair ? (data.deepAvailable ? "AUTO DEEP" : "NORMAL (PSRAM)") : "NORMAL";
       drawText(depth, ChartX, 28, FONT_DEFAULT);
     } else if(running && digital::usesTimeSync(settings.mode)) {
@@ -1353,8 +1762,11 @@ static void drawCompactDecoder(const digital::Snapshot &data)
                "AUTO DEEP" : "");
       drawText(label, ChartX, 28, FONT_DEFAULT);
     }
-    if(spectrum) drawSpectrum(data, width);
-    if(settings.mode == Mode::Cw) drawContextCw(data, width);
+    if(spectrum) drawSpectrum(data, width, matching);
+    if(settings.mode == Mode::Cw) {
+      if(matching) drawContextCw(data, width);
+      drawCwFocus(data, width);
+    }
     else {
       const int y = spectrum ? 96 : 45;
       const int selected = data.count ? std::min(row, int(data.count) - 1) : 0;
@@ -1384,8 +1796,8 @@ static void drawCompactDecoder(const digital::Snapshot &data)
       }
     }
   }
-  if(running)
-    drawText(tr("Volume / settings after Stop", "Hlasitost / nastavení po Stop"), ChartX, 158, FONT_DEFAULT);
+  if(settings.mode == Mode::Cw && (cwFocusError || (matching && data.cwFocusFailed)))
+    drawText(tr("CW focus unavailable", "Výběr tónu se nezdařil"), ChartX, 158, FONT_DEFAULT);
   spr.clearClipRect();
   drawDecoderPanel(area.panel, running, matching && data.count);
 }
@@ -1396,34 +1808,59 @@ void digitalDraw() {
   const bool contextual = digitalContextActive();
   const bool matching = data.mode == settings.mode;
   visibleHistoryCount = !contextual || matching ? data.count : 0;
-  if(contextual && !setupMenu && decoderPanel.focus != Focus::Fullscreen) {
+  if(contextual && matching && settings.mode == Mode::Cw) observedCwFocusHz = data.cwFocusHz;
+  if(contextual && matching && settings.mode == Mode::Cw && data.spectrumValid) {
+    if(data.cwToneHz > 0) cwSuggestedTone = data.cwToneHz;
+    else {
+      const int first = std::ceil(ats::CwAcquisition::minTone / digital::SpectrumBinHz);
+      const int last = std::min(int(cwFocusUpper() / digital::SpectrumBinHz), digital::SpectrumBins - 1);
+      if(first <= last) {
+        const auto *bins = data.waterfall[0];
+        const auto peak = std::max_element(bins + first, bins + last + 1);
+        if(*peak) cwSuggestedTone = (peak - bins) * digital::SpectrumBinHz;
+      }
+    }
+  }
+  const bool running = digitalRunning();
+  const bool world = !setupMenu && (running || (contextual && matching && data.count)) &&
+                     digital::hasStationFields(settings.mode) && stationView == StationView::World;
+  if(!world) mapLookupPending = false;
+  const bool compact = contextual && decoderPanel.focus != Focus::Fullscreen;
+  if(compact && !world) {
     drawCompactDecoder(data);
     return;
   }
-  const auto panelHint = tr("Click: panel", "Klik: panel");
   char line[65];
-  if(!setupMenu && (digitalRunning() || (contextual && matching && data.count)) &&
-     digital::hasStationFields(settings.mode) && stationView == StationView::World) {
+  if(world) {
+    const auto area = contextMenu::layout(DISPLAY_WIDTH, DISPLAY_HEIGHT);
+    const int viewportWidth = compact ? area.content.width : 0;
+    if(compact) drawDecoderStatus();
     const int selected = data.count ? std::min(row, int(data.count) - 1) : -1;
     static ResultLocation locations[digital::HistoryRows];
     static unsigned mapCount, mapHead;
     static uint32_t mapRefresh, mapSequence;
+    static Mode mapMode = Mode::Back;
     const uint32_t now = millis();
     const uint32_t sequence = data.count ? historyAt(data, 0).sequence : 0;
-    if(!digital::isFt(data.mode) || mapCount != data.count || mapHead != data.head ||
+    if(mapMode != data.mode || mapCount != data.count || mapHead != data.head ||
        mapSequence != sequence || now - mapRefresh >= 10000) {
       mapCount = data.count;
+      mapMode = data.mode;
       mapHead = data.head;
       mapSequence = sequence;
       mapRefresh = now;
       for(int i = 0; i < data.count; ++i) locations[i] = resultLocation(data, historyAt(data, i), false);
     }
     ResultLocation position = selected >= 0 ? locations[selected] : ResultLocation{};
-    if(selected >= 0 && !position.point.valid()) position = resultLocation(data, historyAt(data, selected), true);
+    mapLookupPending = selected >= 0 && !position.point.valid() && contextual &&
+                       now - mapInteractionAt < dx::MapView::settleMs;
+    if(selected >= 0 && !position.point.valid() && !mapLookupPending)
+      position = resultLocation(data, historyAt(data, selected), true);
     dx::Location points[digital::HistoryRows];
     for(int i = 0; i < data.count; ++i) points[i] = i == selected ? position.point : locations[i].point;
     snprintf(line, sizeof(line), "%s / %s", modeName(settings.mode), tr("World map", "Mapa sveta"));
-    dx::drawDxMap(line, dxHome, points, data.count, position.point, stationMap, !position.entity);
+    dx::drawDxMap(compact ? nullptr : line, dxHome, points, data.count, position.point, stationMap,
+                  !position.entity, viewportWidth);
     char details[64] = "";
     if(selected >= 0) {
       const auto &entry = historyAt(data, selected);
@@ -1447,9 +1884,11 @@ void digitalDraw() {
       snprintf(details, sizeof(details), "%.28s%s%s%s", measured, frequency, clock, level);
     } else strlcpy(line, tr("Waiting for signals", "Cekam na signal"), sizeof(line));
     char controls[64];
-    snprintf(controls, sizeof(controls), "%s | %s", stationMap.label(czech),
-             contextual ? panelHint : tr("Hold adjust  2s spectrum", "Drzet uprava  2s spektrum"));
-    dx::dxMapCaption(line, details, controls);
+    if(!contextual)
+      snprintf(controls, sizeof(controls), "%s | %s", stationMap.label(czech),
+               tr("Hold adjust  2s spectrum", "Drzet uprava  2s spektrum"));
+    dx::dxMapCaption(line, details, contextual ? nullptr : controls, viewportWidth);
+    if(compact) drawDecoderPanel(area.panel, running, matching && data.count);
     return;
   }
   if(contextual) drawDecoderStatus();
@@ -1462,15 +1901,11 @@ void digitalDraw() {
   if(setupMenu) { drawSetup(); return; }
   if(settings.mode == Mode::FeldHell) {
     drawHell(data, DISPLAY_WIDTH, contextual);
-    if(contextual) {
-      drawText(stateName(data.state), ChartX, 21, FONT_DEFAULT);
-      drawText(panelHint, ChartX, 158, FONT_DEFAULT);
-    }
+    if(contextual) drawText(stateName(data.state), ChartX, 21, FONT_DEFAULT);
     return;
   }
   if(digital::isImage(settings.mode)) {
     drawImage(data, contextual);
-    if(contextual) drawText(panelHint, ChartX, 158, FONT_DEFAULT);
     return;
   }
 
@@ -1478,7 +1913,6 @@ void digitalDraw() {
     if(contextual) {
       drawText(matching && data.state == State::Error ? stateName(data.state) : tr("Stopped", "Zastaveno"),
                ChartX, 24, FONT_DEFAULT);
-      drawText(panelHint, ChartX, 158, FONT_DEFAULT);
       return;
     }
     drawText(tr("Turn to select decoder or Back", "Otacenim vyberte dekoder nebo Zpet"), ChartX, 39);
@@ -1500,8 +1934,8 @@ void digitalDraw() {
   char recovered[24] = "";
   if(cwDeep && data.cwAcquireRecovered) snprintf(recovered, sizeof(recovered), "AUTO DEEP +%lu",
                                                (unsigned long)data.cwAcquireRecovered);
-  const char *depthLabel = cwDeep && settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
-                           settings.mode == Mode::Cw && settings.cwMultiple() ? tr("Up to 3 tones", "Az 3 tony") :
+  const char *depthLabel = cwDeep && !data.cwFocusHz && settings.cwDeepMultiple() ? (data.cwAcquireAvailable ? "Auto x3 DEEP" : "Auto x3 NORMAL") :
+                           settings.mode == Mode::Cw && !data.cwFocusHz && settings.cwMultiple() ? tr("Up to 3 tones", "Az 3 tony") :
                            !autoDeep ? "" : recovered[0] ? recovered : data.deepAvailable ? "AUTO DEEP" :
                            cwDeep ? tr("NORMAL (no DEEP)", "NORMAL (bez DEEP)") : "NORMAL";
   char wsprLabel[24] = "";
@@ -1525,8 +1959,9 @@ void digitalDraw() {
       drawText(line, ChartX, 39 + 11 * (i - first), FONT_DEFAULT);
     }
     drawResults(data);
-    drawText(contextual ? panelHint : digital::isFt(settings.mode) ? tr("Hold 2s: world map", "Drzet 2s: mapa sveta") :
-                                           tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
+    if(!contextual)
+      drawText(digital::isFt(settings.mode) ? tr("Hold 2s: world map", "Drzet 2s: mapa sveta") :
+               tr("Hold 2s: radar", "Drzet 2s: radar"), ChartX, 155, FONT_DEFAULT);
     return;
   }
   if(digital::hasStationFields(settings.mode) && stationView == StationView::Radar) {
@@ -1542,15 +1977,16 @@ void digitalDraw() {
                         RadarX, RadarY, Radius, ScaleKm);
     } else drawText(tr("Set location on DX web page", "Nastavte polohu na webu DX"), ChartX, 63, FONT_DEFAULT);
     drawResults(data);
-    if(contextual) drawText(panelHint, ChartX, 155, FONT_DEFAULT);
     return;
   }
   if(contextual) {
     const int width = DISPLAY_WIDTH - 2 * ChartX;
     drawSpectrum(data, width);
-    if(settings.mode == Mode::Cw) drawContextCw(data, width);
+    if(settings.mode == Mode::Cw) {
+      drawContextCw(data, width);
+      drawCwFocus(data, width);
+    }
     else drawResults(data, width);
-    drawText(panelHint, ChartX, 162, FONT_DEFAULT);
     return;
   }
   for(int i = 0; i < digital::SpectrumBins; ++i) {

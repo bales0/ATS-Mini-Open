@@ -453,23 +453,25 @@ void drawLongStationName(const char *name, int x, int y)
 //
 // Draw scan graphs
 //
-void drawScanGraphs(uint32_t freq)
+void drawScanGraphs(uint32_t freq, int width)
 {
   // Scale offset
   const uint32_t step = currentMode == FM ? 100000 : 10000;
   int16_t offset = (uint64_t)(freq % step) * 8 / step;
 
   // Start drawing frequencies from the left
-  int64_t tickFreq = ((int64_t)(freq / step) - 20) * step;
+  const int center = width / 2;
+  const int halfTicks = (center + 7) / 8;
+  int64_t tickFreq = ((int64_t)(freq / step) - halfTicks) * step;
 
   // Get band edges
   const Band *band = getCurrentBand();
   uint32_t minFreq = band->minimumFreq;
   uint32_t maxFreq = band->maximumFreq;
 
-  for(int i=0 ; i<41 ; i++, tickFreq+=step)
+  for(int i = -halfTicks; i <= halfTicks; ++i, tickFreq += step)
   {
-    int16_t x = i * 8 - offset;
+    int16_t x = center + i * 8 - offset;
 
     if(tickFreq >= minFreq && tickFreq <= maxFreq)
     {
@@ -497,8 +499,8 @@ void drawScanGraphs(uint32_t freq)
     }
   }
   // Scale pointer
-  spr.fillTriangle(156, 125, 160, 130, 164, 125, TH.scale_pointer);
-  spr.drawLine(160, 130, 160, 169, TH.scale_pointer);
+  spr.fillTriangle(center - 4, 125, center, 130, center + 4, 125, TH.scale_pointer);
+  spr.drawLine(center, 130, center, 169, TH.scale_pointer);
 }
 
 //
@@ -507,6 +509,7 @@ void drawScanGraphs(uint32_t freq)
 void drawScreen()
 {
   if(sleepOn()) return;
+  contextMenu::beginPanelFrame();
 
   // Clear screen buffer
   spr.fillSprite(TH.bg);
@@ -526,7 +529,7 @@ void drawScreen()
     drawBattery(BATT_OFFSET_X, BATT_OFFSET_Y);
     spr.setTextDatum(MC_DATUM);
     spr.setTextColor(TH.freq_text);
-    spr.drawString(internetRadio::labOirt() ? "LOCAL FM OIRT" : "LOCAL FM CCIR", 221, 35, FONT_DEFAULT);
+    spr.drawString(tune.requested < 75000000 ? "LOCAL FM OIRT" : "LOCAL FM CCIR", 221, 35, FONT_DEFAULT);
     const auto khz = (confirmed ? tune.confirmed : tune.requested) / 1000;
     snprintf(line, sizeof(line), "%s%lu.%02lu MHz", confirmed ? "" : (czech ? "Cil " : "Target "),
              static_cast<unsigned long>(khz / 1000), static_cast<unsigned long>((khz % 1000) / 10));
@@ -545,7 +548,7 @@ void drawScreen()
     else if(!confirmed && internetRadio::busy())
       spr.drawString(czech ? "Ladim" : "Tuning", 221, 130, FONT_SMALL);
     spr.drawString(internetRadio::description(czech), 221, 155, FONT_SMALL);
-    drawSideBar(CMD_LOCAL_FM_LAB, MENU_OFFSET_X, MENU_OFFSET_Y);
+    if(currentCmd == CMD_LOCAL_FM_DEV) drawSideBar(CMD_LOCAL_FM_DEV, MENU_OFFSET_X, MENU_OFFSET_Y);
     spr.pushSprite(0, 0);
     return;
   }
@@ -575,22 +578,6 @@ void drawScreen()
     return;
   }
 
-  if(contextMenu::active())
-  {
-    contextMenu::drawRadio();
-    spr.pushSprite(0, 0);
-    return;
-  }
-
-  switch(uiLayoutIdx)
-  {
-    case UI_SMETER:
-      drawLayoutSmeter();
-      break;
-    default:
-      drawLayoutDefault();
-      break;
-  }
-
+  contextMenu::drawRadio();
   spr.pushSprite(0, 0);
 }

@@ -268,7 +268,7 @@ static struct
 {
   std::mutex mutex;
   bool pending = false;
-  int layout, region, stereo, brightness, sleepTimer, sleepMode, offTimer;
+  int region, stereo, brightness, sleepTimer, sleepMode, offTimer;
   int usbMode, tcpMode, bleMode, rds, wifiPowerDbm, blePowerDbm;
   int utcOffset, themeIndex;
   bool clamp, reverseScroll, halfStep, acceleration, zoom, autoCapacitor;
@@ -377,7 +377,6 @@ bool webTick()
     zoomMenu = configSettings.zoom;
     setEncoderHalfStep(configSettings.halfStep);
     encoderAcceleration = configSettings.acceleration;
-    uiLayoutIdx = configSettings.layout;
     if(FmRegionIdx != configSettings.region)
       doFmRegion(configSettings.region - FmRegionIdx);
     if(fmStereoIdx != configSettings.stereo)
@@ -2154,15 +2153,14 @@ void webSetConfig(AsyncWebServerRequest *request)
   if(!flash) return request->send(409, "text/plain", "Local FM is active.");
 #endif
 
-  int layout, region, stereo, brightness, sleepTimer, sleepMode, offTimer;
+  int region, stereo, brightness, sleepTimer, sleepMode, offTimer;
   int usbMode, tcpMode, bleMode, rds, wifiPowerDbm, blePowerDbm;
   int utcOffset, themeIndex;
   int ampClass = -1;
   if(request->hasParam("ampclass", true) && !webConfigNumber(request, "ampclass", ampClass, ampClassFixedD ? 1 : 0, 1))
     return request->send(400, "text/plain", "Invalid amplifier class.");
 
-  if(!webConfigNumber(request, "uilayout", layout, 0, getTotalUILayouts() - 1) ||
-     !webConfigNumber(request, "fmregion", region, 0, getTotalFMRegions() - 1) ||
+  if(!webConfigNumber(request, "fmregion", region, 0, getTotalFMRegions() - 1) ||
      !webConfigNumber(request, "fmstereo", stereo, 0, getTotalFMStereoModes() - 1) ||
      !webConfigNumber(request, "brightness", brightness, 10, 255, 5) ||
      !webConfigNumber(request, "sleeptimer", sleepTimer, 0, 255, 5) ||
@@ -2257,7 +2255,6 @@ void webSetConfig(AsyncWebServerRequest *request)
     configSettings.rds = rds;
     configSettings.setClock = setClock;
     configSettings.epoch = setClock? epoch : 0;
-    configSettings.layout = layout;
     configSettings.region = region;
     configSettings.stereo = stereo;
     if(factor) configSettings.pendingBatteryFactor = factor;
@@ -2615,7 +2612,7 @@ static void webConfigOptions(String &out, const char *const *labels, int count, 
 
 const String webConfigPage()
 {
-  int layout, region, stereo, brightness, sleepTimer, sleepMode, offTimer;
+  int region, stereo, brightness, sleepTimer, sleepMode, offTimer;
   int usbMode, tcpMode, bleMode, rds, wifiPowerDbm, blePowerDbm;
   int utcOffset, themeIndex;
   bool clamp, classD, reverseScroll, halfStep, acceleration, zoom, autoCapacitor;
@@ -2629,7 +2626,6 @@ const String webConfigPage()
     halfStep = configSettings.pending ? configSettings.halfStep : encoderHalfStep;
     acceleration = configSettings.pending ? configSettings.acceleration : encoderAcceleration;
     rds = configSettings.pending ? configSettings.rds : rdsModeIdx;
-    layout = configSettings.pending ? configSettings.layout : uiLayoutIdx;
     region = configSettings.pending ? configSettings.region : FmRegionIdx;
     stereo = configSettings.pending ? configSettings.stereo : fmStereoIdx;
     brightness = configSettings.pending ? configSettings.brightness : currentBrt;
@@ -2696,7 +2692,6 @@ const String webConfigPage()
       }
     }},
     {"ble_options", [&](String &out) { webConfigOptions(out, bleModeDesc, getTotalBluetoothModes(), bleMode); }},
-    {"layout_options", [&](String &out) { webConfigOptions(out, uiLayoutDesc, getTotalUILayouts(), layout); }},
     {"rds_options", [&](String &out) {
       for(int i=0 ; i<getTotalRDSModes(); i++)
         pageAppend(out, pageConfigThemeOption, {
